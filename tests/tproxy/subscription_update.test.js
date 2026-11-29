@@ -586,6 +586,7 @@ test('service preserves original YAML after controller preparation and reloads i
     // DNS 兼容段在安装时会被整体升级并改写 controller 调用，比较周边时两边都先归一化。
     const stripDnsCompat = (text) => text
       .replace(/^f50_disable_unsupported_ipv6_dns_hijack\(\) \{[\s\S]*?^# KANO_IPV6_DNS_SPLIT=\d+$/gm, '')
+      .replace(/^if .*then (?:f50_retry_boot_service|echo F50_BOOT_SKIPPED=stopped).*; fi$/gm, '')
       .replace(/f50_run_controller "\$@"/g, '"$binary" "$@"')
       .replace(/\n{2,}/g, '\n');
     // TUN 兼容段同理：安装时整段替换（含新增的状态读取函数与阶段错误码）。
@@ -628,7 +629,16 @@ while [ "$#" -gt 0 ]; do
 done
 "$CLASH_ROOT/Tools/yq_linux_arm64" eval -e ${quote(uniqueYamlKeys)} "$config" >/dev/null || { echo 'yaml: duplicate mapping key' >&2; exit 1; }
 `);
-    write('Scripts/clashctl', '#!/bin/sh\ncp "$CLASH_ROOT/fixed.json" "$CLASH_ROOT/Proxy/config.yaml"\nexit "${FAIL_CONTROLLER:-0}"\n');
+    write('Scripts/clashctl', [
+      '#!/bin/sh',
+      'cp "$CLASH_ROOT/fixed.json" "$CLASH_ROOT/Proxy/config.yaml"',
+      'if [ "$1" = boot ] && [ "${RETRY_BOOT:-0}" = 1 ] && [ ! -e "$CLASH_ROOT/boot-attempted" ]; then',
+      '  touch "$CLASH_ROOT/boot-attempted"',
+      '  echo "provider: i/o timeout"',
+      '  exit 1',
+      'fi',
+      'exit "${FAIL_CONTROLLER:-0}"',
+    ].join('\n') + '\n');
     write('bin/curl', '#!/bin/sh\n[ "$1" != --version ] || exit 0\nprintf "%s\\n" "$@" > "$CLASH_ROOT/reload.args"\nif [ "${FAIL_RELOAD:-0}" != 0 ]; then printf 000; exit "$FAIL_RELOAD"; fi\ncp "$CLASH_ROOT/Proxy/config.yaml" "$CLASH_ROOT/reloaded.json"\nprintf 204\n');
     write('Proxy/WebUI/zashboard/index.html', '<title>zashboard</title>');
     write('Proxy/WebUI/zashboard/manifest.webmanifest', '{}');
@@ -671,6 +681,20 @@ done
         assert.equal(reloadArgs[reloadArgs.indexOf('--noproxy') + 1], '*', 'local reload bypasses environment proxies');
       }
     }
+    const sleep = write('bin/sleep', [
+      '#!/bin/sh',
+      '[ ! -e "$F50_OPERATION_LOCK" ] || exit 1',
+      'grep -q x-format-test "$CLASH_ROOT/Proxy/config.yaml" || exit 1',
+      'touch "$CLASH_ROOT/boot-retry-checked"',
+    ].join('\n') + '\n');
+    fs.chmodSync(sleep, 0o755);
+    write('Proxy/config.yaml', JSON.stringify(originalConfig));
+    const boot = run([service, 'boot'], { ...env, RETRY_BOOT: '1', F50_BOOT_MAX_ATTEMPTS: '2', F50_BOOT_RETRY_DELAY: '0' });
+    assert.equal(boot.status, 0, boot.stdout + boot.stderr);
+    assert.match(boot.stdout, /F50_WARNING=boot_retry_1/);
+    assert.ok(fs.existsSync(path.join(root, 'boot-retry-checked')), 'failed boot rolls back its config and releases its lease before retrying');
+    assert.equal(fs.readdirSync(path.join(root, 'Proxy')).some(name => name.includes('bootbak') || name.includes('.original.')), false);
+
     const gistConfig = plain(configApi.runtime({
       ...plain(configApi.profiles.tproxy4),
       'x-f50-gist-sync': true,

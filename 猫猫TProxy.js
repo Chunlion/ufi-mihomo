@@ -980,7 +980,7 @@ F50_SERVICE_TARGET=${service}
 if grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$F50_SERVICE_TARGET" && grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=25' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_CURL_ABSOLUTE=1' "$F50_SERVICE_TARGET" && grep -qx '# KANO_TUN_IPV6_RETURN=3' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=1' "$F50_SERVICE_TARGET" &&
-  grep -qx '# KANO_IPV6_DNS_SPLIT=6' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
+  grep -qx '# KANO_IPV6_DNS_SPLIT=8' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
   echo F50_SERVICE_PATCH_COMMITTED=1
   exit 0
 fi
@@ -1098,7 +1098,7 @@ awk -v functions="$FUNCTIONS" '
 ${patchFinish}
 fi
 if ! grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=1' "$SERVICE" ||
-   ! grep -qx '# KANO_IPV6_DNS_SPLIT=6' "$SERVICE"; then
+   ! grep -qx '# KANO_IPV6_DNS_SPLIT=8' "$SERVICE"; then
 TMP="$SERVICE.dns.$$"
 ${patchSetup}
 printf '%s' ${shellQuote(dnsCompat)} > "$FUNCTIONS" || exit 1
@@ -1110,10 +1110,20 @@ awk -v functions="$FUNCTIONS" '
     close(functions); helpers++; skipping=1; next
   }
   skipping { if($0=="}") skipping=0; next }
+  /^# KANO_ORIGINAL_CONFIG_PRESERVATION=25$/ {
+    print "if [ \\"$1\\" = boot ] && [ \\"$F50_BOOT_RETRY_ACTIVE\\" != 1 ]; then f50_retry_boot_service \\"$0\\" \\"$@\\"; exit $?; fi"
+    boot_gate++
+  }
+  $0 == "action=$1" {
+    print
+    print "if [ \\"$action\\" = boot ] && [ -f \\"$CLASH_ROOT/Policy/stopped\\" ]; then echo F50_BOOT_SKIPPED=stopped; exit 0; fi"
+    stop_gate++
+    next
+  }
   $0 == "\\"$binary\\" \\"$@\\"" { print "f50_run_controller \\"$@\\""; calls++; next }
   $0 == "f50_run_controller \\"$@\\"" { calls++ }
   { print }
-  END { if(helpers!=1 || calls!=1 || skipping || legacy) exit 1 }
+  END { if(helpers!=1 || calls!=1 || boot_gate!=1 || stop_gate!=1 || skipping || legacy) exit 1 }
 ' "$SERVICE" > "$TMP" || exit 1
 ${patchFinish}
 fi
@@ -2072,6 +2082,40 @@ f50_expand_ipv6_bypass_suffixes() {
   mv -f "$sn" "$bf" || { rm -f "$sn"; return 1; }
   echo F50_IPV6_SUFFIX_SYNCED=1
 }
+f50_retry_boot_service() (
+  f50_boot_service=$1
+  shift
+  f50_boot_root=${F50_ROOT_FALLBACK}
+  f50_boot_wait=\${F50_BOOT_WAIT_MAX:-$([ "$f50_boot_root" = /data/clash ] && echo 45 || echo 0)}
+  f50_boot_max=\${F50_BOOT_MAX_ATTEMPTS:-$([ "$f50_boot_root" = /data/clash ] && echo 6 || echo 1)}
+  f50_boot_waited=0
+  while [ "$f50_boot_waited" -lt "$f50_boot_wait" ] && [ ! -f "$f50_boot_root/Policy/stopped" ] && [ -r /proc/net/route ]; do
+    awk 'NR>1&&$2=="00000000"{f=1}END{exit !f}' /proc/net/route && break
+    sleep 3
+    f50_boot_waited=$((f50_boot_waited + 3))
+  done
+  f50_boot_attempt=1
+  export F50_BOOT_RETRY_ACTIVE=1
+  while :; do
+    if [ -f "$f50_boot_root/Policy/stopped" ]; then
+      echo F50_BOOT_SKIPPED=stopped
+      return 0
+    fi
+    f50_boot_output=$(sh "$f50_boot_service" "$@" 2>&1); f50_boot_rc=$?
+    if [ "$f50_boot_rc" -ne 0 ] && [ "$f50_boot_attempt" -lt "$f50_boot_max" ]; then
+      case "$f50_boot_output" in
+        *F50_ERROR=operation_release_unverified*) ;;
+        *timeout*|*'timed out'*|*'network is unreachable'*|*'temporary failure'*|*'connection refused'*|*'no such host'*|*F50_ERROR=operation_busy*)
+          echo "F50_WARNING=boot_retry_$f50_boot_attempt"
+          sleep "\${F50_BOOT_RETRY_DELAY:-15}"
+          f50_boot_attempt=$((f50_boot_attempt + 1))
+          continue ;;
+      esac
+    fi
+    [ -z "$f50_boot_output" ] || printf '%s\\n' "$f50_boot_output"
+    return "$f50_boot_rc"
+  done
+)
 f50_run_controller() (
   case "$1" in snapshot|status|version|--version|help|--help|profile|verify-clean|verify-stopped)
     "$binary" "$@"; exit $?;;
@@ -2111,7 +2155,7 @@ f50_run_controller() (
   echo F50_WARNING=ipv6_nat_unavailable_ipv4_dns_preserved
 )
 # KANO_IPV6_SUFFIX_LAN_ONLY=1
-# KANO_IPV6_DNS_SPLIT=6
+# KANO_IPV6_DNS_SPLIT=8
 `; }
 
 function buildF50InspectHelpers() { return `f50_inspect() {

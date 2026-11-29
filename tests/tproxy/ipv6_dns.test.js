@@ -342,3 +342,48 @@ echo "36: br0 inet6 $TEST_PREFIX/64 scope global"
     assert.doesNotMatch(bypass3, /kano-v6-suffix/);
   } finally { f.close(); }
 });
+
+
+test('boot retries only recoverable failures and stops when the user latches stop during the delay', () => {
+  const f = fixture();
+  try {
+    const service = path.join(f.dir, 'service');
+    const countFile = path.join(f.dir, 'attempts');
+    const binDir = path.join(f.dir, 'bin');
+    const latch = path.join(f.dir, 'Policy/stopped');
+    fs.writeFileSync(service, `#!/bin/sh
+[ "$F50_BOOT_RETRY_ACTIVE" = 1 ] || exit 99
+n=$(($(cat ${quote(countFile)} 2>/dev/null || echo 0) + 1))
+echo "$n" > ${quote(countFile)}
+case "$FAIL_MODE" in
+  fatal) echo F50_ERROR=original_config_invalid; exit 1;;
+  exhausted|stop) echo 'F50_ERROR=provider: i/o timeout'; exit 1;;
+  transient) [ "$n" -ge 3 ] || { echo 'F50_ERROR=provider: i/o timeout'; exit 1; };;
+esac
+echo "BOOT_SUCCESS_ATTEMPT=$n"
+`);
+    fs.writeFileSync(path.join(binDir, 'sleep'), `#!/bin/sh
+[ "$FAIL_MODE" != stop ] || touch ${quote(latch)}
+`, { mode: 0o755 });
+    const boot = mode => spawnSync('sh', ['-s'], {
+      input: `${helpers}\nexport CLASH_ROOT=${quote(f.dir)} PATH=${quote(binDir)}:"$PATH" F50_BOOT_WAIT_MAX=0 F50_BOOT_RETRY_DELAY=0 F50_BOOT_MAX_ATTEMPTS=4 FAIL_MODE=${mode}\nf50_retry_boot_service ${quote(service)} boot\n`,
+      encoding: 'utf8', timeout: 10000,
+    });
+    for (const { mode, status, attempts, output } of [
+      { mode: 'transient', status: 0, attempts: 3, output: /BOOT_SUCCESS_ATTEMPT=3/ },
+      { mode: 'fatal', status: 1, attempts: 1, output: /F50_ERROR=original_config_invalid/ },
+      { mode: 'exhausted', status: 1, attempts: 4, output: /F50_ERROR=provider/ },
+      { mode: 'stop', status: 0, attempts: 1, output: /F50_BOOT_SKIPPED=stopped/ },
+    ]) {
+      fs.rmSync(countFile, { force: true });
+      const result = boot(mode);
+      assert.equal(result.status, status, result.stdout + result.stderr);
+      assert.match(result.stdout, output);
+      assert.equal(Number(fs.readFileSync(countFile, 'utf8')), attempts);
+      if (mode === 'fatal') assert.doesNotMatch(result.stdout, /boot_retry_/);
+    }
+    fs.rmSync(countFile);
+    assert.match(boot('transient').stdout, /F50_BOOT_SKIPPED=stopped/);
+    assert.ok(!fs.existsSync(countFile));
+  } finally { f.close(); }
+});

@@ -96,7 +96,7 @@ for (const mode of ['provider', 'local']) {
       const calls = [];
       const update = subscriptionApi(slice('const updateSubProviders = async', 'const readCurrentSubSources = async') + 'updateSubProviders', {
         ensureCompatBackend: async () => true, readConfigSource: async () => 'template.yaml',
-        readYamlObject: async () => ({ ok: true, value: { 'proxy-providers': Object.fromEntries(sources.map(s => [s.name, { type: ready ? (mode === 'local' ? 'file' : 'http') : (mode === 'local' ? 'http' : 'file'), ...(ready ? (mode === 'provider' ? { url: s.url } : { path: `./proxies/${s.name}.yaml` }) : {}) }])) } }),
+        readYamlObject: async () => ({ ok: true, value: { 'proxy-providers': Object.fromEntries(sources.map(s => [s.name, { type: ready ? (mode === 'local' ? 'file' : 'http') : (mode === 'local' ? 'http' : 'file'), path: `./proxies/${s.name}.yaml`, ...(ready && mode === 'provider' ? { url: s.url } : {}) }])) } }),
         readCurrentSubSources: async () => sources,
         saveSubSources: async (...args) => { calls.push(['save', ...args]); return true; },
         forceUpdateProvidersFromConfig: async () => { calls.push(['http']); return result(); },
@@ -208,7 +208,7 @@ for (const configSource of ['uploaded_config', 'template.yaml']) {
 test('a changed subscription address rebuilds the config instead of re-downloading the old one', async () => {
   const calls = [];
   const stored = [sources[0], { ...sources[1], enabled: false }];
-  const config = { 'proxy-providers': { Provider1: { type: 'http', url: 'https://old.example/sub' } } };
+  const config = { 'proxy-providers': { Provider1: { type: 'http', url: 'https://old.example/sub', path: './proxies/Provider1.yaml' } } };
   const update = subscriptionApi(slice('const updateSubProviders = async', 'const readCurrentSubSources = async') + 'updateSubProviders', {
     ensureCompatBackend: async () => true, readConfigSource: async () => 'template.yaml',
     readYamlObject: async () => ({ ok: true, value: config }),
@@ -267,9 +267,13 @@ for (const route of ['legacy', 'empty-template', 'empty-custom']) {
   });
 }
 
-test('an unchanged address still updates the providers directly', async () => {
+test('an unchanged managed address refreshes directly alongside custom providers', async () => {
   const calls = [];
-  const config = { 'proxy-providers': { Provider1: { type: 'http', url: sources[0].url } } };
+  const config = { 'proxy-providers': {
+    Provider1: { type: 'http', url: sources[0].url, path: './proxies/Provider1.yaml' },
+    Alias: { type: 'http', url: sources[0].url, path: './proxies/Alias.yaml' },
+    Custom: { type: 'file', path: './proxies/Custom.yaml' },
+  } };
   const update = subscriptionApi(slice('const updateSubProviders = async', 'const readCurrentSubSources = async') + 'updateSubProviders', {
     ensureCompatBackend: async () => true, readConfigSource: async () => 'template.yaml',
     readYamlObject: async () => ({ ok: true, value: config }),
@@ -375,7 +379,7 @@ test('a missing pre-update snapshot falls back to the current node count', () =>
 
 test('a custom configuration update says the saved address is not the one in use', async () => {
   const toasts = [], calls = [];
-  const config = { 'proxy-providers': { Provider1: { type: 'http', url: 'https://old.example/sub' } } };
+  const config = { 'proxy-providers': { Provider1: { type: 'http', url: 'https://old.example/sub', path: './proxies/Provider1.yaml' } } };
   const update = subscriptionApi(slice('const updateSubProviders = async', 'const readCurrentSubSources = async') + 'updateSubProviders', {
     ensureCompatBackend: async () => true, readConfigSource: async () => 'uploaded_config',
     readYamlObject: async () => ({ ok: true, value: config }),
@@ -601,6 +605,7 @@ for (const { running, clear, failAt } of [{ running: true }, { running: false },
   test('all managed HTTP subscriptions pause without rewriting caches / ' + JSON.stringify({ running, clear, failAt }), async () => {
     const providers = {
       Provider1: { type: 'http', url: sources[0].url, path: './proxies/Provider1.yaml', interval: 3600 },
+      Alias: { type: 'http', url: sources[0].url, path: './proxies/Alias.yaml', interval: 1800 },
       Manual: { type: 'http', url: 'https://manual.example/sub', path: './proxies/Manual.yaml', interval: 7200 },
     };
     const c = saveCase({ disabled: true, running, failAt, httpProviders: providers, convertMode: 'provider' });
@@ -608,7 +613,10 @@ for (const { running, clear, failAt } of [{ running: true }, { running: false },
     try {
       assert.equal(await c.execute(), !failAt);
       const config = JSON.parse(fs.readFileSync(c.constants.CLASH_CONFIG, 'utf8'));
-      assert.deepEqual(config, { 'proxy-providers': { ...providers, Provider1: { ...providers.Provider1, interval: failAt ? 3600 : 0 } },
+      assert.deepEqual(config, { 'proxy-providers': { ...providers,
+        Provider1: { ...providers.Provider1, interval: failAt ? 3600 : 0 },
+        Alias: { ...providers.Alias, interval: failAt ? 1800 : 0 },
+      },
         rules: ['MATCH,DIRECT'] });
       assert.equal(fs.readFileSync(path.join(c.dir, 'Proxy/proxies/Provider1.yaml'), 'utf8'), 'old cache:Provider1');
       assert.equal(c.restarts(), failAt ? 2 : running ? 1 : 0);
@@ -735,9 +743,9 @@ for (const options of [{ legacy: true }, { legacy: true, migrateLegacy: true },
   });
 }
 
-test('an original header with no URLs prevents automatic legacy-source migration', async () => {
+for (const mode of ['original', 'template']) test(`a saved ${mode} header with no URLs prevents migration from retained providers`, async () => {
   const read = subscriptionApi(slice('const readCurrentSubSources = async', 'const saveSubSources =') + 'readCurrentSubSources', {
-    runShellWithRoot: async () => ({ success: true, content: '# KANO_SUB_RULE_MODE=original\n' }),
+    runShellWithRoot: async () => ({ success: true, content: `# KANO_SUB_RULE_MODE=${mode}\r\n` }),
     readConfigSource: async () => { throw new Error('header already identifies protected state'); },
     migrateLegacySubscriptionSources: async () => { throw new Error('must not migrate protected state'); },
   });
@@ -773,3 +781,47 @@ for (const options of [{ disabled: true }, { custom: true }, { running: false },
     } finally { fs.rmSync(c.dir, { recursive: true, force: true }); }
   });
 }
+
+test('applying an embedded template regenerates from the base before copying it to runtime', async () => {
+  const calls = [];
+  const apply = subscriptionApi(slice('const overwriteConfigByTemplate = async', 'const readEditableLocalFile = async') + 'overwriteConfigByTemplate', {
+    readConfigSource: async () => 'template.yaml', readCurrentSubSources: async () => [],
+    runShellWithRoot: async () => { calls.push('copy'); return { success: true, content: '' }; },
+    inspectConfigNodeSource: async () => ({ ok: true, source: 'template_embedded' }),
+    hasUserTemplateYaml: async () => true,
+    prepareTemplateFromBase: async (sources) => { assert.equal(sources.length, 0); calls.push('rebuild'); return true; },
+    createConfigRollbackPoint: async () => 'rollback',
+    CLASH_TEMPLATE: '/template', createRandomString: () => 'abcdef',
+    commitStagedYaml: async () => { calls.push('commit'); return { ok: true }; },
+    sanitizeConfigForTProxy: async () => true, restartClashWithConfigRollback: async () => true,
+    forceUpdateProvidersFromConfig: async () => result(), showSubscriptionUpdateSelfCheck: async () => true,
+  });
+  assert.equal(await apply({ confirm: false }), true);
+  assert.deepEqual(calls.slice(-3), ['rebuild', 'copy', 'commit']);
+});
+
+test('refresh downloads mapped custom files, excludes unmapped files, and verifies the filtered result', async () => {
+  const calls = [];
+  const { refresh, merge } = subscriptionApi(
+    slice('const buildProviderUpdateResult', 'const deriveSubscriptionUpdateOutcome')
+    + slice('const forceUpdateProvidersFromConfig', 'const formatSubscriptionDownloadError')
+    + slice('const mergeLocalConversionReloadResult', 'const reloadLocalSubscriptionProviders')
+    + '({ refresh: forceUpdateProvidersFromConfig, merge: mergeLocalConversionReloadResult })', {
+      f50Command: async (name) => { calls.push(name); return { success: true }; },
+      buildControllerInfo: async () => ({}), getCorePid: async () => '1',
+      callMihomoApi: async (path, method) => { calls.push(method + ' ' + path); return { success: true, responseText: '{"proxies":[{}]}' }; },
+    });
+  const config = {
+    'proxy-providers': {
+      Remote: { type: 'file', path: './proxies/Remote.yaml', filter: 'keep' },
+      Manual: { type: 'file', path: './proxies/Manual.yaml' },
+    },
+    'x-f50-provider-sources': { Remote: 'https://example.com/sub' },
+  };
+  const refreshed = await refresh({ config, refreshRemote: true });
+  assert.deepEqual(calls, ['refresh-remote-providers', 'GET /providers/proxies/Remote', 'PUT /providers/proxies/Remote', 'GET /providers/proxies/Remote']);
+  const converted = { providers: [{ name: 'Remote', ok: true, proxyCount: 3 }] };
+  assert.equal(merge(converted, refreshed).failed, 0);
+  delete config['proxy-providers'].Remote.filter;
+  assert.equal(merge(converted, await refresh({ config, refreshRemote: true })).providers[0].errorType, 'provider_count_mismatch');
+});

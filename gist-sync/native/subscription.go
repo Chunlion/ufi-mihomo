@@ -439,6 +439,13 @@ func (a *App) commitSubscriptionCaches(l *Lease, sources []SubscriptionSource, c
 	return nil
 }
 
+func subscriptionProviderCountMatches(definition map[string]any, loaded, downloaded int) bool {
+	if loaded == 0 {
+		return false
+	}
+	return loaded == downloaded || str(definition["filter"]) != "" || str(definition["exclude-filter"]) != "" || str(definition["exclude-type"]) != ""
+}
+
 func (a *App) updateLocalSubscriptions(ctx context.Context) (err error) {
 	l, e := a.acquireLease(ctx, false)
 	if e != nil {
@@ -534,7 +541,7 @@ func (a *App) updateLocalSubscriptions(ctx context.Context) (err error) {
 			return fail("manual_provider_empty")
 		}
 		for _, provider := range fetched.Providers {
-			if provider.Name == s.Name && len(nodes) != provider.ProxyCount {
+			if provider.Name == s.Name && !subscriptionProviderCountMatches(obj(defs[s.Name]), len(nodes), provider.ProxyCount) {
 				return fail("manual_provider_update_failed")
 			}
 		}

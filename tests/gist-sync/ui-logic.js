@@ -3,10 +3,11 @@ let state={ok:true,settings:{revision:4,generation:'g1',url:'https://gist.github
 const elements=new Map();function elem(){return {value:'',checked:false,disabled:false,placeholder:'',textContent:'',isConnected:true,classList:{add(){}}};}
 const root=elem();root.querySelector=selector=>{if(!elements.has(selector))elements.set(selector,elem());return elements.get(selector);};
 const q=id=>root.querySelector('#mm_gist_'+id),requests=[];
-let action='',confirm=false,closed=false;
+let action='',confirm=false,closed=false,left=false;
 const ctx={document:{body:{},createElement:elem},window:{confirm:()=>confirm},MutationObserver:class{observe(){} disconnect(){}},Date,Promise,Number,setTimeout,URL,TextEncoder,
  ensureAdvanced:async()=>true,createFixedToast:()=>({el:root,close:()=>{closed=true;root.isConnected=false;}}),
  bindDialogKeyboard:(_el,close)=>close,
+ f50GistLeave:async()=>left,
  f50GistMessage:c=>String(c||'unknown'),f50InstallGistComponents:async()=>true,
  f50GistExec:async args=>{
   if(args[0]==='status')return JSON.parse(JSON.stringify(state));
@@ -47,6 +48,10 @@ const checks=[];const check=(n,f)=>{f();checks.push({name:n,passed:true});};
  await q('sync').onclick();
  check('Sync uses saved settings without transmitting the pending key',()=>{assert.equal(requests.at(-1)[0],'sync');assert.equal(requests.at(-1)[1].identity,undefined);assert.equal(requests.at(-1)[1].url,undefined);});
  check('Raw download query is normalized',()=>assert(ctx.f50GistValidUrl(url+'?raw=1')));
+ await q('leave').onclick();
+ check('A blocked Gist leave does not report success',()=>assert.match(q('result').textContent,/退出 Gist 管理未完成/));
+ left=true;await q('leave').onclick();
+ check('A completed Gist leave reports success',()=>assert.match(q('result').textContent,/已退出 Gist 管理/));
  const beforeClose=requests.length;
  q('close').onclick();
  check('Close clears secret and does not cancel native task',()=>{assert(closed);assert.equal(requests.length,beforeClose);assert.equal(q('key').value,'');});

@@ -190,7 +190,7 @@ fi`,8000);
       if (!paused.success) throw Error('关闭 Gist 自动同步失败');
       delete read.value['x-f50-gist-sync'];
       const written=await writeYamlObjectAtomic(CLASH_CONFIG,read.value);
-      if (!written.ok) throw Error(written.content || '退出 Gist 管理失败');
+      if (!written.ok) throw Error('已关闭 Gist 自动同步，但清除管理标记失败');
       invalidateStatusSnapshot();
       return true;
     };

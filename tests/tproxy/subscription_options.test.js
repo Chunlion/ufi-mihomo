@@ -5,7 +5,7 @@ const { vm, assert, source, slice, subscriptionApi } = require('./optimization_h
 test('all four action groups retain independent open and closed states', () => {
   const storage = new Map();
   const document = { createElement: () => ({ open: false, classList: { add() {} }, appendChild() {}, addEventListener(name, fn) { this[name] = fn; } }) };
-  const create = () => vm.runInNewContext(slice('const appendActionGroup =', 'const coreGroup =') + 'appendActionGroup', {
+  const create = () => vm.runInNewContext(slice('const appendActionGroup =', "appendActionGroup('核心与面板'") + 'appendActionGroup', {
     document, mmBox: { appendChild() {} }, localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
   });
   const titles = ['核心与面板', '订阅与配置', '网络与诊断', '组件与维护'];
@@ -16,7 +16,7 @@ test('all four action groups retain independent open and closed states', () => {
 });
 
 test('unavailable browser storage does not block action groups', () => {
-  const append = vm.runInNewContext(slice('const appendActionGroup =', 'const coreGroup =') + 'appendActionGroup', {
+  const append = vm.runInNewContext(slice('const appendActionGroup =', "appendActionGroup('核心与面板'") + 'appendActionGroup', {
     document: { createElement: () => ({ classList: { add() {} }, appendChild() {}, addEventListener() {} }) },
     mmBox: { appendChild() {} }, localStorage: { getItem() { throw Error('blocked'); } },
   });

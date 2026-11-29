@@ -442,6 +442,9 @@ test('importSub supports multiline paste splitting and row reordering with dynam
   const ruleMode = doc.createElement('select');
   const convertMode = doc.createElement('select');
   const modeHint = doc.createElement('div');
+  const auto = doc.createElement('input');
+  const interval = doc.createElement('select');
+  let isDirty;
   const dialogEl = doc.createElement('div');
 
   const ids = {
@@ -453,6 +456,8 @@ test('importSub supports multiline paste splitting and row reordering with dynam
     '#mm_sub_rule_mode': ruleMode,
     '#mm_sub_convert_mode': convertMode,
     '#mm_sub_mode_hint': modeHint,
+    '#mm_subscription_auto': auto,
+    '#mm_subscription_interval': interval,
   };
   dialogEl.querySelector = (sel) => ids[sel] || makeFakeElement('div', doc);
   dialogEl.firstElementChild = dialogEl;
@@ -472,7 +477,7 @@ test('importSub supports multiline paste splitting and row reordering with dynam
       createFixedToast: () => ({ el: dialogEl, close() {} }),
       fitDialogWidth() {},
       bindDialogKeyboard: (_el, close) => close,
-      createDirtyCloseGuard: (close) => close,
+      createDirtyCloseGuard: (close, dirty) => { isDirty = dirty; return close; },
       askConfirm: async () => true,
       setText: (el, t) => { el.textContent = t; },
       resetChildren: (el) => { el.children.length = 0; },
@@ -484,6 +489,18 @@ test('importSub supports multiline paste splitting and row reordering with dynam
       f50GistMessage: String,
     },
   );
+
+  assert.equal(isDirty(), false);
+  auto.checked = false;
+  assert.equal(isDirty(), true);
+  auto.checked = true;
+  interval.value = '6';
+  assert.equal(isDirty(), true);
+  interval.value = '24';
+  assert.equal(isDirty(), false);
+  convertMode.value = 'local';
+  convertMode.onchange();
+  assert.equal(isDirty(), true);
 
   assert.equal(rowsEl.children.length, 1);
   const firstInput = rowsEl.children[0].querySelector('.mm_sub_url_input');
@@ -624,6 +641,8 @@ test('syncConfigIpv6Preference syncs ipv6/dns.ipv6 on toggle or template mode an
 
 test('kprSaveNetworkState syncs config ipv6 and dns.ipv6 when toggling IPv6 even if config already has false', async () => {
   const shapedInputs = [];
+  const restarts = [], writes = [];
+  let running = false, restored = false;
   const baseCode = slice('function f50IsPlainObject(', 'const PROFILE_BASE =')
     + slice('const NETWORK_RUNTIME_FIELDS =', 'async function normalizeIpv6DnsCapability(')
     + slice('function syncConfigIpv6Preference(', '  // Progress advances only at completed checkpoints');
@@ -637,15 +656,20 @@ test('kprSaveNetworkState syncs config ipv6 and dns.ipv6 when toggling IPv6 even
       readConfigSource: async () => 'uploaded_config',
       cloneJsonValue: (v) => JSON.parse(JSON.stringify(v)),
       kprShapeRuntimeConfig: async (cfg, opts) => { shapedInputs.push({ cfg, opts }); return cfg; },
-      getCorePid: async () => '',
+      getCorePid: async () => running ? '123' : '',
+      kprVerifySelection: async () => {},
+      restartClashOk: async (options) => { restarts.push({ options, restored }); return restored; },
+      restoreConfigRollbackPoint: async () => { restored = true; return true; },
+      networkRescue: async () => assert.fail('a successful rollback must not trigger network rescue'),
+      safeTextToHtml: String,
       createConfigRollbackPoint: async () => 'bak',
-      runShellWithRoot: async () => ({ success: true, content: 'NETWORK_SNAPSHOT_READY' }),
+      runShellWithRoot: async (script) => ({ success: true, content: script.includes('NETWORK_SETTINGS_RESTORED') ? 'NETWORK_SETTINGS_RESTORED' : 'NETWORK_SNAPSHOT_READY' }),
       fileSnapshotHelpersCmd: () => '',
       policyTransactionFiles: () => [],
       shellQuote: JSON.stringify,
       createRandomString: () => 'rnd',
       kprBaseSavePolicyState: async () => true,
-      kprBaseWriteYamlObjectAtomic: async () => ({ ok: true }),
+      kprBaseWriteYamlObjectAtomic: async (_path, config) => { writes.push(config); return { ok: true }; },
       invalidateStatusSnapshot() {},
       operationStage() {},
       operationFinish() {},
@@ -667,6 +691,17 @@ test('kprSaveNetworkState syncs config ipv6 and dns.ipv6 when toggling IPv6 even
   const nextTun = { options: { traffic_mode: 'tun', ipv6: 'on', dns_hijack: 'on' }, deviceBypass: '' };
   assert.equal(await save(prevSame, nextTun), true);
   assert.equal(shapedInputs[1].cfg.ipv6, false);
+
+  const nextOff = { ...prev, options: { ...prev.options, traffic_mode: 'off' } };
+  assert.equal(await save(prev, nextOff), true);
+  assert.equal(prev.options.dns_hijack, 'on');
+
+  running = true;
+  writes.length = 0;
+  assert.equal(await save(prev, next), false);
+  assert.equal(writes.length, 1);
+  assert.deepEqual(restarts.map(({ options, restored }) => [Object.keys(options), restored]), [[['skipCheck'], false], [['skipCheck'], true]]);
+  assert.equal(prev.options.traffic_mode, 'off');
 });
 
 test('showStatusDiagnostic surfaces IPv6 NAT downgrade and config.yaml ipv6:false mismatch', async () => {
@@ -829,13 +864,61 @@ test('IPv6 bypass suffix helpers normalize, extract, split on save, and merge cl
 
   const state = await api.readPolicyState();
   assert.equal(state.deviceBypass, '192.168.0.248\n::248\n::6:1\n');
+  assert.equal(state.deviceNotes['2408:8444:b591:2430::248'], undefined);
 
   const ok = await api.kprBaseSavePolicyState({
-    options: { traffic_mode: 'tproxy', ipv6: 'on', dns_hijack: 'on', tun_stack: 'auto' },
+    options: { traffic_mode: 'off', ipv6: 'on', dns_hijack: 'on', tun_stack: 'auto' },
     deviceBypass: '192.168.0.248\n::248\n::6:1\n',
-  }, { apply: false });
+  });
   assert.equal(ok, true);
   const writeCmd = scripts.find((s) => s.includes('POLICY_STATE_SAVED'));
+  assert.match(writeCmd, /traffic_mode=off.*dns_hijack=on/);
   assert.match(writeCmd, /device_bypass\.txt" 600 "192\.168\.0\.248\\n"/);
   assert.match(writeCmd, /ipv6_bypass_suffixes\.txt" 600 "::248\\n::6:1\\n"/);
+});
+
+test('local file editor protects its draft during saving and after a device-side conflict', async () => {
+  const doc = makeFakeDocument();
+  const select = doc.createElement('select');
+  const editor = doc.createElement('textarea');
+  const saveBtn = doc.createElement('button');
+  const status = doc.createElement('div');
+  const shell = doc.createElement('div');
+  const file = { path: '/config', label: 'config.yaml' };
+  select.value = file.path;
+  const controls = {
+    '#mm_local_file_select': select,
+    '#mm_local_file_reload_btn': doc.createElement('button'),
+    '#mm_local_file_text': editor,
+    '#mm_local_file_status': status,
+    '#mm_local_file_save_btn': saveBtn,
+    '#mm_local_file_close_btn': doc.createElement('button'),
+  };
+  shell.querySelector = id => controls[id];
+  let isDirty, readCount = 0;
+  const open = vm.runInNewContext(
+    slice('const showEditableLocalFilesDialog =', 'const editBtn =') + '\nshowEditableLocalFilesDialog',
+    {
+      editableLocalFiles: () => [file], findEditableLocalFile: value => value === file.path ? file : null,
+      escapeHtml: String, createFixedToast: () => ({ el: shell, close() {} }),
+      fitDialogWidth() {}, setButtonBusy() {}, bindTextareaTabIndent() {}, bindDialogKeyboard: (_el, close) => close,
+      createDirtyCloseGuard: (close, dirty) => { isDirty = dirty; return close; },
+      runCriticalButtonOperation: async (_label, _button, _busyText, action) => action(),
+      readEditableLocalFile: async () => {
+        if (readCount++ === 0) return { ok: true, content: 'original' };
+        assert.equal(editor.readOnly, true);
+        return { ok: true, content: 'changed on device' };
+      },
+      writeEditableLocalFile: async () => assert.fail('the conflicting device file must not be overwritten'),
+      createToast() {},
+    },
+  );
+  await open();
+  editor.value = 'local draft';
+  assert.equal(await saveBtn.onclick(), false);
+  assert.ok(isDirty());
+  assert.equal(editor.value, 'local draft');
+  assert.equal(editor.readOnly, false);
+  assert.ok(saveBtn.disabled);
+  assert.match(status.textContent, /重新读取/);
 });

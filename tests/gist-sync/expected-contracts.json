@@ -22,7 +22,7 @@
     },
     "disable_unsupported_ipv6_dns_hijack": {
       "before": "f53d6ebc510a149aeab3b1e898040005c88e6b3db54bcd217a01e6280e159bfb",
-      "after": "c4636cd934a68be57d8917c95d2c161084d10ee28f3dec1b09f3353021eb62f8"
+      "after": "755c4f1c887418b54d8e63ffb636f6700167952295424f4a567e32562d87da58"
     },
     "save": {
       "before": "e6ff1ae32c45f25da8a21fb2b683eb89a8e55525ea101640633c34d14816e7eb",

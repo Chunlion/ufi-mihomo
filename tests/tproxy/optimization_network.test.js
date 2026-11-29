@@ -110,7 +110,7 @@ test('saving an old network dialog preserves newer notes and merges inline edits
     saveOverrideText: async (file, text) => { stored = JSON.parse(text); return true; },
     acquireCriticalOperation: () => ({}), setButtonBusy() {}, releaseCriticalOperation: async () => {},
     kprSaveNetworkState: async () => {}, Event: class {}, safeTextToHtml: String,
-    createToast(message) { assert.fail(message); },
+    createToast(message) { assert.equal(message, '设备备注已单独保存'); },
   });
   await get('#mm_policy_save_apply').onclick();
   assert.deepEqual(stored, { '192.168.0.2': '', '192.168.0.3': 'new note', '192.168.0.4': 'inline note' });
@@ -383,7 +383,11 @@ test('network dialog validates bypass list before saving notes and retains input
   assert.match(toasts[0], /直连设备列表格式错误/);
   get('#mm_policy_device').value = '192.168.0.5';
   await get('#mm_policy_save_apply').onclick();
+  assert.equal(noteSaves, 0, 'a network-only edit must not rewrite the notes');
+  get('#mm_policy_device').value = '192.168.0.5 # workstation';
+  await get('#mm_policy_save_apply').onclick();
   assert.equal(noteSaves, 1);
+  assert.match(toasts.at(-1), /设备备注已单独保存/);
+  assert.equal(get('#mm_policy_device').value, '192.168.0.5 # workstation');
   assert.equal(get('#mm_policy_traffic_mode').value, 'tun');
-  assert.equal(get('#mm_policy_device').value, '192.168.0.5');
 });

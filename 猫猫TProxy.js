@@ -979,6 +979,7 @@ F50_SERVICE_TARGET=${service}
 # All patch segments carry their final marker and the script still parses: nothing to rebuild.
 if grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$F50_SERVICE_TARGET" && grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=25' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_CURL_ABSOLUTE=1' "$F50_SERVICE_TARGET" && grep -qx '# KANO_TUN_IPV6_RETURN=3' "$F50_SERVICE_TARGET" &&
+  grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=1' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_IPV6_DNS_SPLIT=6' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
   echo F50_SERVICE_PATCH_COMMITTED=1
   exit 0
@@ -1096,7 +1097,8 @@ awk -v functions="$FUNCTIONS" '
 ' "$SERVICE" > "$TMP" || exit 1
 ${patchFinish}
 fi
-if ! grep -qx '# KANO_IPV6_DNS_SPLIT=6' "$SERVICE"; then
+if ! grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=1' "$SERVICE" ||
+   ! grep -qx '# KANO_IPV6_DNS_SPLIT=6' "$SERVICE"; then
 TMP="$SERVICE.dns.$$"
 ${patchSetup}
 printf '%s' ${shellQuote(dnsCompat)} > "$FUNCTIONS" || exit 1
@@ -1932,6 +1934,7 @@ function buildF50Ipv6DnsCompatFunctions() { return `f50_disable_unsupported_ipv6
   [ -r "$compat_options" ] || return 0
   grep -qx 'ipv6=on' "$compat_options" || return 0
   grep -qx 'dns_hijack=on' "$compat_options" || return 0
+  if grep -qx 'traffic_mode=off' "$compat_options"; then return 0; fi
   f50_ipv6_nat_unavailable || return 0
   echo F50_WARNING=ipv6_nat_unavailable_ipv4_dns_preserved
 }
@@ -2035,8 +2038,7 @@ f50_expand_ipv6_bypass_suffixes() {
   sl=$(tr -d '\\r' < "$sf" 2>/dev/null | sed 's/#.*//;s/[[:space:]]//g;/^$/d')
   pa=""
   if [ -n "$sl" ]; then
-    pa=$(ip -6 -o addr show dev br0 scope global 2>/dev/null | awk '$3=="inet6"{a=$4;sub(/\\/.*/,"",a);if(a~/^[0-9a-fA-F:]+$/&&tolower(a)!~/^(fe[89ab]|fc|fd|ff|::)/){print a;exit}}')
-    [ -n "$pa" ] || pa=$(ip -6 -o addr show scope global 2>/dev/null | awk '$2!~/^(lo|KanoTun|tun|utun|tailscale|dummy)/&&$3=="inet6"{a=$4;sub(/\\/.*/,"",a);if(a~/^[0-9a-fA-F:]+$/&&tolower(a)!~/^(fe[89ab]|fc|fd|ff|::)/){print a;exit}}')
+    pa=$(ip -6 -o addr show dev br0 scope global 2>/dev/null | awk '$3=="inet6"&&$4~/\\/64$/{a=$4;sub(/\\/.*/,"",a);if(a~/^[0-9a-fA-F:]+$/&&tolower(a)!~/^(fe[89ab]|fc|fd|ff|::)/){print a;exit}}')
   fi
   if [ -z "$pa" ]; then
     if [ -f "$bf" ] && grep -q '#[[:space:]]*kano-v6-suffix[[:space:]]*$' "$bf" 2>/dev/null; then
@@ -2108,6 +2110,7 @@ f50_run_controller() (
   case "$1:$2" in policy:verify) f50_ipv4_dns_rules verify;; *) f50_ipv4_dns_rules apply;; esac || exit 1
   echo F50_WARNING=ipv6_nat_unavailable_ipv4_dns_preserved
 )
+# KANO_IPV6_SUFFIX_LAN_ONLY=1
 # KANO_IPV6_DNS_SPLIT=6
 `; }
 
@@ -3452,7 +3455,7 @@ function networkStateKey(state, { runtimeOnly = false } = {}) {
 }
 
 async function normalizeIpv6DnsCapability(state) {
-  if (!state?.options || state.options.ipv6 !== 'on' || state.options.dns_hijack !== 'on') return false;
+  if (!state?.options || state.options.traffic_mode === 'off' || state.options.ipv6 !== 'on' || state.options.dns_hijack !== 'on') return false;
   const probe = await runShellWithRoot("probe=$(ip6tables -w 5 -t nat -S 2>&1); rc=$?; if [ \"$rc\" = 0 ]; then echo F50_IPV6_NAT=1; elif printf '%s\\n' \"$probe\" | grep -Eiq \"can't initialize ip6tables table.*nat|Table does not exist\"; then echo F50_IPV6_NAT=0; else echo F50_IPV6_NAT=unknown; fi", 7000);
   if (!probe?.success || !/^F50_IPV6_NAT=0$/m.test(String(probe.content || ''))) return false;
   createToast('当前内核不支持 IPv6 NAT；已保留 IPv4 DNS 劫持，IPv6 接管仍保持开启。', 'yellow', 10000);
@@ -3516,12 +3519,11 @@ async function kprSaveNetworkState(previous, next) {
     next.options.private_route_cidrs = feature.cidrs.join(' ');
     next.options.private_route_policy = feature.policy;
     next.options.transparent = next.options.traffic_mode === 'tproxy' ? 'on' : 'off';
-    if (next.options.traffic_mode === 'off') next.options.dns_hijack = 'off';
     await normalizeIpv6DnsCapability(next);
     if (networkStateKey(previous) === networkStateKey(next)) {
-      operationFinish(true, '设置未变更，未写入任何配置');
-      if (activeCriticalOperation) activeCriticalOperation.finalToast = ['设置未变更，未写入任何配置', 'green'];
-      else createToast('设置未变更，未写入任何配置', 'green');
+      operationFinish(true, '网络设置未变更');
+      if (activeCriticalOperation) activeCriticalOperation.finalToast = ['网络设置未变更', 'green'];
+      else createToast('网络设置未变更', 'green');
       return true;
     }
     configChanged = networkStateKey(previous, { runtimeOnly: true }) !== networkStateKey(next, { runtimeOnly: true });
@@ -3557,7 +3559,7 @@ echo NETWORK_SNAPSHOT_READY`, 20000);
     if (!snapshot.success || !/^NETWORK_SNAPSHOT_READY$/m.test(String(snapshot.content || ''))) throw new Error('网络设置快照创建失败；新设置未保存');
     operationStage('写入设置与运行配置', 1, 4);
     saved = true;
-    if (!(await kprBaseSavePolicyState(next, { apply: false }))) throw new Error('网络设置未保存');
+    if (!(await kprBaseSavePolicyState(next))) throw new Error('网络设置未保存');
     if (configChanged) {
       const written = await kprBaseWriteYamlObjectAtomic(CLASH_CONFIG, prepared, { label: 'config.yaml', backup: false });
       if (!written.ok) throw new Error(written.content || 'config.yaml 写入失败');
@@ -3566,7 +3568,7 @@ echo NETWORK_SNAPSHOT_READY`, 20000);
       operationStage('同步内核模式与接管规则', 2, 4);
       restartAttempted = true;
       const ok = configChanged
-        ? await restartClashOk({ skipCheck: true, preparedConfig: prepared })
+        ? await restartClashOk({ skipCheck: true })
         : await reapplyPolicyRulesSilent({ ensureScript: false });
       if (!ok) throw new Error('新设置未通过运行检查');
       await kprVerifySelection(next.options);
@@ -3605,7 +3607,7 @@ echo NETWORK_SETTINGS_RESTORED`, 20000);
       if (recovered && wasRunning && restartAttempted) {
         try {
           recovered = configChanged
-            ? await restartClashOk({ skipCheck: true, preparedConfig: prepared })
+            ? await restartClashOk({ skipCheck: true })
             : await reapplyPolicyRulesSilent({ ensureScript: false });
         } catch (_) { recovered = false; }
       }
@@ -4207,7 +4209,7 @@ fi`,8000);
       if (!paused.success) throw Error('关闭 Gist 自动同步失败');
       delete read.value['x-f50-gist-sync'];
       const written=await writeYamlObjectAtomic(CLASH_CONFIG,read.value);
-      if (!written.ok) throw Error(written.content || '退出 Gist 管理失败');
+      if (!written.ok) throw Error('已关闭 Gist 自动同步，但清除管理标记失败');
       invalidateStatusSnapshot();
       return true;
     };
@@ -4712,16 +4714,16 @@ exit "$kano_task_rc"`;
   ];
 
   const editableLocalFiles = () => [
-    { label: 'config.yaml', path: CLASH_CONFIG, restart: true, allowEmpty: false },
-    { label: 'subscription_urls.txt', path: CLASH_SUB_URLS, restart: false, allowEmpty: true },
-    { label: 'template.yaml', path: CLASH_TEMPLATE, restart: false, allowEmpty: true },
-    { label: 'template.base.yaml', path: CLASH_TEMPLATE_BASE, restart: false, allowEmpty: true },
-    { label: 'override.js', path: CLASH_OVERRIDE_JS, restart: false, allowEmpty: true },
-    { label: 'rule_override.json', path: CLASH_RULE_OVERRIDE_JSON, restart: false, allowEmpty: true },
-    { label: 'rule_override_applied.json', path: CLASH_RULE_OVERRIDE_APPLIED_JSON, restart: false, allowEmpty: true },
-    { label: 'sub_rule_mode.conf', path: CLASH_SUB_RULE_MODE_FILE, restart: false, allowEmpty: true },
-    { label: 'options.conf', path: CLASH_POLICY_OPTIONS_FILE, restart: false, allowEmpty: true },
-    { label: 'config_source.conf', path: CLASH_CONFIG_SOURCE_FILE, restart: false, allowEmpty: true },
+    { label: 'config.yaml', path: CLASH_CONFIG, allowEmpty: false },
+    { label: 'subscription_urls.txt', path: CLASH_SUB_URLS, allowEmpty: true },
+    { label: 'template.yaml', path: CLASH_TEMPLATE, allowEmpty: false },
+    { label: 'template.base.yaml', path: CLASH_TEMPLATE_BASE, allowEmpty: false },
+    { label: 'override.js', path: CLASH_OVERRIDE_JS, allowEmpty: true },
+    { label: 'rule_override.json', path: CLASH_RULE_OVERRIDE_JSON, allowEmpty: true },
+    { label: 'rule_override_applied.json', path: CLASH_RULE_OVERRIDE_APPLIED_JSON, allowEmpty: true },
+    { label: 'sub_rule_mode.conf', path: CLASH_SUB_RULE_MODE_FILE, allowEmpty: true },
+    { label: 'options.conf', path: CLASH_POLICY_OPTIONS_FILE, allowEmpty: true },
+    { label: 'config_source.conf', path: CLASH_CONFIG_SOURCE_FILE, allowEmpty: true },
   ];
 
   const findEditableLocalFile = (path = '') =>
@@ -6751,13 +6753,15 @@ ${buildF50YamlCommitBody(withBase)}
     const res = await runShellWithRoot(`
         if [ -f ${shellQuote(CLASH_RULE_OVERRIDE_JSON)} ]; then timeout 5s cat ${shellQuote(CLASH_RULE_OVERRIDE_JSON)}; fi
         `);
-    const text = res.success ? String(res.content || '').trim() : '';
+    if (!res.success) throw new Error('无法读取图形规则，请重试');
+    const text = String(res.content || '').trim();
     if (!text) return defaultRuleOverrideConfig();
     try {
-      return normalizeRuleOverrideConfig(JSON.parse(text));
-    } catch (e) {
-      console.error(e);
-      return defaultRuleOverrideConfig();
+      const parsed = JSON.parse(text);
+      if (!isPlainYamlObject(parsed)) throw new Error();
+      return normalizeRuleOverrideConfig(parsed);
+    } catch (_) {
+      throw new Error('图形规则文件无效，请在“配置文件”中修复');
     }
   };
 
@@ -6819,11 +6823,12 @@ ${buildF50YamlCommitBody(withBase)}
   // 静态层只拦"能在 Worker 内重新获得执行能力"的写法。浏览器/网络能力（fetch、WebSocket、
   // importScripts、document、location 等）由 Worker 运行时逐个 defineProperty 成 undefined，
   // 静态层再拦它们只会误伤正常内容：规则里的 `.top` 域名、注释里的 document/fetch 都会被判违规。
+  const OVERRIDE_JS_MAX_BYTES = 60000;
   const validateOverrideJsSafety = (code = '') => {
     const safeCode = normalizeOverrideJs(code);
     const blockedPattern = /\b(eval|Function|WebAssembly|import|importScripts|self|globalThis|constructor|__proto__|prototype|runShellWithRoot|KANO_baseURL|common_headers)\b/;
-    if (safeCode.length > 20000) {
-      throw new Error('JS 覆写内容过长；请精简后保存');
+    if (utf8ByteLength(safeCode.trim() ? safeCode.trimEnd() + '\n' : '') > OVERRIDE_JS_MAX_BYTES) {
+      throw new Error('JS 覆写内容超过 60,000 字节，请精简后保存');
     }
     const decoded = safeCode.replace(/\\(?:u([0-9a-fA-F]{4})|u\{([0-9a-fA-F]{1,6})\}|x([0-9a-fA-F]{2}))/g,
       (match, utf16, point, byte) => {
@@ -6840,8 +6845,8 @@ ${buildF50YamlCommitBody(withBase)}
     const res = await runShellWithRoot(`
         if [ -f ${shellQuote(CLASH_OVERRIDE_JS)} ]; then timeout 5s cat ${shellQuote(CLASH_OVERRIDE_JS)}; fi
         `);
-    const text = res.success ? String(res.content || '') : '';
-    return text.trim() ? text : buildDefaultOverrideJs();
+    if (!res.success) throw new Error('无法读取 JS 覆写，请重试');
+    return String(res.content || '');
   };
 
   const saveJsOverrideText = async (text = '') => {
@@ -6859,6 +6864,7 @@ ${buildF50YamlCommitBody(withBase)}
 
   const hasSavedJsOverride = async () => {
     const res = await runShellWithRoot(`[ -s ${shellQuote(CLASH_OVERRIDE_JS)} ] && echo 1 || echo 0`);
+    if (!res.success) throw new Error('无法检查 JS 覆写，请重试');
     return String(res.content || '').trim() == '1';
   };
 
@@ -6998,7 +7004,7 @@ fi`, 20000);
         const base = await runShellWithRoot(`[ -s ${shellQuote(baseCandidate)} ] || cp ${shellQuote(candidate)} ${shellQuote(baseCandidate)}`, 10000);
         if (!base.success) throw new Error(base.content || '无法准备基础模板');
       }
-      if (!(await applyJsOverrideToTemplate({ sources: cleanSources, prepareTemplate: false, templatePath: candidate, backup: false }))) return false;
+      if (!(await applyJsOverrideToTemplate(candidate))) return false;
       const committed = await commitStagedYaml({ targetPath: templatePath, stagePath: candidate,
         label: 'template.yaml', backup, backupTag: 'template',
         baseStagePath: newBase ? baseCandidate : null, basePath: templateBasePath });
@@ -7012,35 +7018,11 @@ fi`, 20000);
     }
   };
 
-  const applyJsOverrideToTemplate = async ({
-    showToast = false,
-    restart = false,
-    sources = null,
-    prepareTemplate = true,
-    templateBasePath = CLASH_TEMPLATE_BASE,
-    templatePath = CLASH_TEMPLATE,
-    backup = true,
-  } = {}) => {
+  const applyJsOverrideToTemplate = async (templatePath) => {
     const saved = await hasSavedJsOverride();
     const ruleOverrideConfig = await readRuleOverrideConfig();
     const hasUiOverride = hasActiveRuleOverride(ruleOverrideConfig);
-    if (!saved && !hasUiOverride) {
-      if (showToast) createToast('尚未保存图形规则或 JS 覆写', 'yellow', 5000);
-      return true;
-    }
-
-    const templateRes = await runShellWithRoot(`[ -s ${shellQuote(templatePath)} ] && echo 1 || echo 0`);
-    if (String(templateRes.content || '').trim() != '1') {
-      if (showToast) createToast('没有 template.yaml；覆写未应用', 'yellow', 6000);
-      return true;
-    }
-
-    const cleanSources = sources ? normalizeSubSourceList(sources) : await readSavedSubSourcesForTemplate();
-    if (prepareTemplate) {
-      if (!(await prepareTemplateFromBase(cleanSources, { templateBasePath, templatePath }))) return false;
-      if (showToast) createToast('覆写已写入 template.yaml', 'green', 7000);
-      return restart ? restartClashOk({ skipCheck: true }) : true;
-    }
+    if (!saved && !hasUiOverride) return true;
 
     const read = await readYamlObject(templatePath, 'template.yaml');
     if (!read.ok) {
@@ -7071,17 +7053,13 @@ fi`, 20000);
     const write = await writeYamlObjectAtomic(templatePath, outputObj, {
       label: 'template.yaml',
       marker: generated ? GENERATED_TEMPLATE_MARKER : '',
-      backup,
+      backup: false,
       backupTag: 'override',
     });
     if (!write.ok) {
       createToast(`覆写结果写入失败；原模板未被覆盖<br>${safeTextToHtml(write.content || '')}`, 'red', 10000);
       return false;
     }
-    if (showToast) {
-      createToast('覆写已写入 template.yaml', 'green', 7000);
-    }
-    if (restart) return await restartClashOk({ skipCheck: true });
     return true;
   };
 
@@ -7212,7 +7190,8 @@ KANO_WRITE_CHECK_EOF
 
   const inspectTemplateNodeSources = async () => {
     const res = await runShellWithRoot(`
-        TEMPLATE=${shellQuote(CLASH_TEMPLATE)}
+        TEMPLATE=${shellQuote(CLASH_TEMPLATE_BASE)}
+        [ -s "$TEMPLATE" ] || TEMPLATE=${shellQuote(CLASH_TEMPLATE)}
         YQ=${shellQuote(`${CLASH_DIR}/Tools/yq_linux_arm64`)}
         ${prepareYqRuntimeCmd()}
         if [ ! -s "$TEMPLATE" ]; then
@@ -7764,7 +7743,7 @@ KANO_WRITE_CHECK_EOF
     const results = Array.isArray(providers) ? providers : [];
     const success = results.filter((item) => item.ok).length;
     const total = results.length;
-    return { ...metadata, total, success, failed: total - success, providers: results, okCount: success, results };
+    return { ...metadata, total, success, failed: total - success, providers: results };
   };
 
   const mapWithConcurrency = async (items = [], limit = 2, worker = async (item) => item) => {
@@ -7843,11 +7822,13 @@ KANO_WRITE_CHECK_EOF
   if (!read.ok) return buildProviderUpdateResult([{name:'config.yaml',ok:false,proxyCount:null,errorType:'config_read_failed',message:read.message || 'config read failed'}]);
   const defs = read.value['proxy-providers'] || {};
   // 自定义配置的 HTTP 订阅可以使用任意名称和缓存路径。
+  const remoteSources = read.value['x-f50-provider-sources'] || {};
   const names = Object.keys(defs).filter(name =>
-    (isManagedProviderEntry(name, defs[name]) || (refreshRemote && defs[name]?.type === 'http')) &&
+    (isManagedProviderEntry(name, defs[name]) || (refreshRemote &&
+      (defs[name]?.type === 'http' || (defs[name]?.type === 'file' && Object.prototype.hasOwnProperty.call(remoteSources, name) && remoteSources[name])))) &&
     (!providerNames || providerNames.includes(name)));
   if (!names.length) return buildProviderUpdateResult([{name:'config.yaml',ok:false,proxyCount:null,errorType:'provider_missing',message:'当前配置没有可更新的节点来源'}]);
-  if (refreshRemote && Object.keys(read.value['x-f50-provider-sources'] || {}).some(name=>names.includes(name))) {
+  if (refreshRemote && names.some(name => Object.prototype.hasOwnProperty.call(remoteSources, name) && remoteSources[name])) {
     const refreshed=await f50Command('refresh-remote-providers',100000);
     if (!refreshed.success) return buildProviderUpdateResult(names.map(name=>({name,ok:false,proxyCount:null,errorType:'remote_refresh_failed',message:f50Error(refreshed.content)})));
   }
@@ -7879,6 +7860,7 @@ KANO_WRITE_CHECK_EOF
     const errorType=ok ? '' : pending ? 'update_pending' : upstream390 ? 'upstream_390' : !updated.success ? (updated.statusCode===404 ? 'provider_missing' : updated.errorType || 'provider_update_failed')
       : !snap.success ? snap.errorType || 'provider_snapshot_failed' : parseFailed ? 'provider_parse_failed' : 'provider_empty';
     return {type:'proxy-provider',name,ok,attempts:1,proxyCount:count,previousProxyCount:previousCount,
+       filtersNodes: Boolean(defs[name]?.filter || defs[name]?.['exclude-filter'] || defs[name]?.['exclude-type']),
       countUnchanged:previousCount!==null && count===previousCount,
       cacheAvailable:count>0,
       updateSucceeded:updated.success===true,loadObserved:snap.success===true && !parseFailed,connectivity:'unverified',
@@ -7978,7 +7960,7 @@ KANO_WRITE_CHECK_EOF
         ? reloaded.proxyCount
         : null;
       const emptyProvider = reloaded.ok && proxyCount === 0;
-      const countMismatch = reloaded.ok && Number.isInteger(converted.proxyCount) && reloaded.proxyCount !== converted.proxyCount;
+      const countMismatch = reloaded.ok && !reloaded.filtersNodes && Number.isInteger(converted.proxyCount) && reloaded.proxyCount !== converted.proxyCount;
       const ok = reloaded.ok && !emptyProvider && !countMismatch;
       return {
         ...converted,
@@ -9658,7 +9640,7 @@ btn_disabled.onclick = async () => {
         deviceNotesCorrupted = true;
       }
     }
-    const deviceNotes = { ...Object.fromEntries(readDeviceBypassNotes(deviceBypass)), ...savedNotes };
+    const deviceNotes = { ...Object.fromEntries(readDeviceBypassNotes(staticDeviceLines.join('\n'))), ...savedNotes };
     return {
       options: parsePolicyOptionsText(sections.options.join('\n')),
       deviceBypass: deviceRows.join('\n') + (deviceRows.length ? '\n' : ''),
@@ -9812,7 +9794,7 @@ btn_disabled.onclick = async () => {
     return rows.join('\n') + (rows.length ? '\n' : '');
   };
 
-  const kprBaseSavePolicyState = async (state, { apply = true } = {}) => {
+  const kprBaseSavePolicyState = async (state) => {
     if (!state.options || !['tproxy', 'tun', 'off'].includes(state.options.traffic_mode) || !['auto', 'mixed', 'gvisor', 'system', 'mips'].includes(state.options.tun_stack || 'auto')) {
       createToast('流量模式或 TUN 协议栈无效', 'red', 8000);
       return false;
@@ -9836,7 +9818,7 @@ btn_disabled.onclick = async () => {
     const transparent = trafficMode == 'tproxy' ? 'on' : 'off';
     const ipv6 = state.options.ipv6 == 'on' ? 'on' : 'off';
     const quicBlock = state.options.quic_block == 'on' ? 'on' : 'off';
-    const dnsHijack = ['tproxy', 'tun'].includes(trafficMode) && state.options.dns_hijack == 'on' ? 'on' : 'off';
+    const dnsHijack = state.options.dns_hijack === 'on' ? 'on' : 'off';
     // DNS 端口由插件固定，不接受配置；见 parsePolicyOptionsText。
     const dnsPort = String(F50_PORTS.dns);
     const proxyGroup = String(state.options.proxy_group || 'Proxy').replace(/[\r\n]/g, '').trim() || 'Proxy';
@@ -9924,45 +9906,10 @@ btn_disabled.onclick = async () => {
         write_policy_file ${shellQuote(CLASH_SUB_RULE_MODE_FILE)} 600 ${shellQuote(`KANO_SUB_RULE_MODE=${subRuleMode}\n`)}
         ${bootEnabled ? addBootLinesCmd() : ''}
         echo POLICY_STATE_COMMITTED
-        ${apply ? `
-        set +e
-        ${shellQuote(CLASH_POLICY_SCRIPT)} apply
-        policy_apply_rc=$?
-        if [ "$policy_apply_rc" -eq 0 ]; then
-          touch "$TX/committed"
-          echo POLICY_RULES_APPLIED
-          trap - EXIT
-          rm -rf "$TX" 2>/dev/null || true
-          exit 0
-        fi
-        echo "KANO_ERROR_STAGE=policy_apply"
-        echo "KANO_ERROR_CODE=policy_apply_failed"
-        trap - EXIT
-        restore_policy_transaction
-        policy_restore_rc=$?
-        policy_recovery_rc=1
-        if [ "$policy_restore_rc" -eq 0 ]; then
-          ${shellQuote(CLASH_POLICY_SCRIPT)} apply
-          policy_recovery_rc=$?
-        fi
-        if [ "$policy_restore_rc" -eq 0 ]; then
-          echo "POLICY_APPLY_ROLLBACK=restored"
-        else
-          echo "POLICY_APPLY_ROLLBACK=restore_failed"
-        fi
-        if [ "$policy_recovery_rc" -eq 0 ]; then
-          echo "POLICY_APPLY_RECOVERY=reapplied"
-        else
-          echo "POLICY_APPLY_RECOVERY=failed"
-        fi
-        if [ "$policy_restore_rc" -eq 0 ]; then rm -rf "$TX" 2>/dev/null || true; fi
-        exit 1
-        ` : `
         touch "$TX/committed"
         trap - EXIT
         rm -rf "$TX" 2>/dev/null || true
         echo POLICY_STATE_SAVED
-        `}
         `, 60 * 1000);
     const policyOutput = String(res.content || '');
     if (!policyOutput.includes('POLICY_STATE_COMMITTED')) {
@@ -9970,22 +9917,6 @@ btn_disabled.onclick = async () => {
       return false;
     }
     invalidateBinarySnapshot();
-    if (apply) {
-      if (res.success && policyOutput.includes('POLICY_RULES_APPLIED')) {
-        createToast('策略规则已应用并生效', 'green', 7000);
-        return true;
-      }
-      const recoveryOk = policyOutput.includes('POLICY_APPLY_ROLLBACK=restored')
-        && policyOutput.includes('POLICY_APPLY_RECOVERY=reapplied');
-      createToast(
-        recoveryOk
-          ? '新策略应用失败；已恢复并重新应用上一版策略'
-          : `新策略应用失败，且上一版策略恢复不完整<br>${safeTextToHtml(policyOutput)}`,
-        recoveryOk ? 'yellow' : 'red',
-        10000,
-      );
-      return false;
-    }
     if (!res.success || !policyOutput.includes('POLICY_STATE_SAVED')) {
       createToast(`策略配置保存失败<br>${safeTextToHtml(policyOutput)}`, 'red', 8000);
       return false;
@@ -10602,8 +10533,12 @@ exit 1`, 10000);
         const selected = KPR.normalize({ enabled: get('#kpr_enabled').checked, cidrs: get('#kpr_cidrs').value, policy: get('#kpr_policy').value });
         const bypassCheck = normalizeDeviceBypassText(get('#mm_policy_device').value);
         if (bypassCheck.invalid.length) throw new Error('直连设备列表格式错误：' + bypassCheck.invalid.join('; '));
-        const nextNotes = { ...(await readPolicyState()).deviceNotes, ...Object.fromEntries(readDeviceBypassNotes(get('#mm_policy_device').value)) };
-        if (!(await saveDeviceNotes(nextNotes))) return;
+        const currentNotes = (await readPolicyState()).deviceNotes;
+        const nextNotes = { ...currentNotes, ...Object.fromEntries(readDeviceBypassNotes(get('#mm_policy_device').value)) };
+        if (JSON.stringify(currentNotes) !== JSON.stringify(nextNotes)) {
+          if (!(await saveDeviceNotes(nextNotes))) return;
+          createToast('设备备注已单独保存', 'green');
+        }
         state.deviceNotes = deviceNotes = nextNotes;
         const next = { ...state, options: { ...state.options,
           traffic_mode: get('#mm_policy_traffic_mode').value,
@@ -10639,14 +10574,9 @@ exit 1`, 10000);
   };
 
 
-  const restartClash = async ({ skipCheck = false, preparedConfig = null } = {}) => {
+  const restartClash = async ({ skipCheck = false } = {}) => {
   if (!skipCheck && !(await ensureReady())) return f50StartResult({success:false,content:'F50_START_CODE=backend_not_ready'});
   operationStage('验证固定配置并启动核心');
-  if (preparedConfig) {
-    // preparedConfig 已由 kprShapeRuntimeConfig 整形，直接落盘，避免二次整形与重复 Core -t。
-    const write = await kprBaseWriteYamlObjectAtomic(CLASH_CONFIG, preparedConfig, {label:'config.yaml',backup:false});
-    if (!write.ok) return f50StartResult({success:false,content:'F50_START_CODE=config_write_failed\n' + (write.content || '')});
-  }
   const result = await startClashServiceClean({stopFirst:true});
   invalidateStatusSnapshot(); invalidateBinarySnapshot(); runtimePreflightCache = null; runtimePreflightLoadPromise = null;
   if (!result.ok) {
@@ -10755,6 +10685,7 @@ exit 1`, 10000);
     const restoreCommitFilesCmd = restoreFiles.map((item) => `
         commit_restore_file ${shellQuote(item.label)} ${shellQuote(item.path)} || exit 1
         `).join('');
+    const cleanupStagedFilesCmd = restoreFiles.map((item) => `rm -f ${shellQuote(item.path)}.kano_restore.$$ || true`).join('\n');
     const restoreRollbackFilesCmd = restoreFiles.slice().reverse().map((item) => `
         rollback_restore_file ${shellQuote(item.label)} ${shellQuote(item.path)} || restore_failed=1
         `).join('');
@@ -10800,6 +10731,7 @@ exit 1`, 10000);
             if [ "$restore_failed" = 0 ]; then echo RESTORE_TRANSACTION_ROLLED_BACK
             else echo "F50_RECOVERY_PACKAGE=$ROLLBACK_DIR"; echo RESTORE_TRANSACTION_INCOMPLETE; fi
           fi
+          ${cleanupStagedFilesCmd}
           rm -rf "$STAGE" 2>/dev/null || true
           if [ "$rc" -ne 0 ]; then
             if [ "$COMMIT_STARTED" = 0 ] || { [ "$COMMIT_DONE" != 1 ] && [ "\${restore_failed:-0}" = 0 ]; }; then
@@ -10891,9 +10823,8 @@ EOF_F50_RESTORE_MEMBERS
             "$YQ" e -e 'type == "!!map"' "$json_file" >/dev/null 2>&1 || { echo "RESTORE_FAILED: invalid JSON object in $(basename "$json_file")"; exit 1; }
           fi
         done
-        override_size="$(wc -c < "$STAGE/override.js" 2>/dev/null || echo 0)"
-        echo "$override_size" | grep -Eq '^[0-9]+$' || override_size=0
-        [ "$override_size" -le 20000 ] || { echo "RESTORE_FAILED: override.js exceeds 20 KiB"; exit 1; }
+        override_size="$(wc -c < "$STAGE/override.js")" || exit 1
+        [ "$override_size" -le ${OVERRIDE_JS_MAX_BYTES} ] || { echo "RESTORE_FAILED: override.js exceeds ${OVERRIDE_JS_MAX_BYTES} bytes"; exit 1; }
         stage_restore_file() {
           name="$1"
           dst="$2"
@@ -11122,7 +11053,12 @@ EOF_F50_RESTORE_MEMBERS
             override.js)
               printf '%s' ${shellQuote(defaultOverrideJsForBackup)} > "$PKG_DIR/$name" || return 1
               ;;
-            sub_user_agent.conf|mac_bypass.txt|device_bypass.txt|ipv6_bypass_suffixes.txt|direct_domain.list|direct_ip.list|proxy_domain.list|reject_domain.list)
+             sub_rule_mode.conf)
+               mode=$(sed -n 's/^# KANO_SUB_RULE_MODE=//p' "$PKG_DIR/subscription_urls.txt" | head -n 1 | tr -d '\\r')
+               case "$mode" in original) ;; *) mode=template ;; esac
+               printf 'KANO_SUB_RULE_MODE=%s\\n' "$mode" > "$PKG_DIR/$name" || return 1
+               ;;
+             config_source.conf|sub_user_agent.conf|mac_bypass.txt|device_bypass.txt|ipv6_bypass_suffixes.txt|direct_domain.list|direct_ip.list|proxy_domain.list|reject_domain.list)
               : > "$PKG_DIR/$name" || return 1
               ;;
             rule_override.json|rule_override_applied.json)
@@ -12213,8 +12149,9 @@ EOF_F50_RESTORE_MEMBERS
     return synced && ok;
   }
   const expectedType = cleanConvertMode === SUB_CONVERT_MODE_LOCAL ? 'file' : 'http';
-  const modeReady = Object.keys(definitions).length === cleanSources.length && cleanSources.every(s =>
-    definitions[s.name]?.type === expectedType && (expectedType !== 'file' || definitions[s.name].path === `./proxies/${s.name}.yaml`));
+  const managedNames = Object.keys(definitions).filter(name => isManagedProviderEntry(name, definitions[name]));
+  const modeReady = managedNames.length === cleanSources.length && cleanSources.every(s =>
+    managedNames.includes(s.name) && definitions[s.name].type === expectedType);
   const addressChanged = modeReady && expectedType === 'http' && cleanSources.some(source =>
     String(definitions[source.name].url || '') !== source.url);
   if (!modeReady || addressChanged) {
@@ -12260,6 +12197,7 @@ EOF_F50_RESTORE_MEMBERS
         return includeDisabled ? sourceItems : normalizeSubSourceList(sourceItems);
       }
       if (parseSubRuleModeFromText(source.content || '') === 'original'
+        || /^# KANO_SUB_RULE_MODE=template[ \t]*\r?$/m.test(source.content || '')
         || ['subscription_original', 'uploaded_config'].includes(await readConfigSource())) return [];
 
       const res = await runShellWithRoot(`
@@ -12359,8 +12297,11 @@ echo SUBSCRIPTION_TRANSACTION_READY`, 20000);
       if (pauseHttpProviders) {
         const config = await readYamlObject(CLASH_CONFIG, 'config.yaml');
         if (!config.ok) throw Error(config.message || '无法读取运行配置');
-        const providers = Object.entries(config.value['proxy-providers'] || {})
-          .filter(([name, provider]) => isManagedProviderEntry(name, provider) && provider.type === 'http' && provider.interval !== 0);
+        const entries = Object.entries(config.value['proxy-providers'] || {});
+        const managedUrls = new Set(entries.filter(([name, provider]) =>
+          isManagedProviderEntry(name, provider) && provider.type === 'http' && provider.url).map(([, provider]) => provider.url));
+        const providers = entries.filter(([name, provider]) => provider?.type === 'http' && provider.interval !== 0
+          && (isManagedProviderEntry(name, provider) || managedUrls.has(provider.url)));
         if (providers.length) {
           for (const [, provider] of providers) provider.interval = 0;
           const written = await kprBaseWriteYamlObjectAtomic(CLASH_CONFIG, config.value, { label: 'config.yaml', backup: false });
@@ -12522,12 +12463,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
         return await saveSubSources(storedSources, currentMode, currentConvertMode, { applyToCustom: true, applyTemplate: true });
       }
 
-      if (!(await applyJsOverrideToTemplate({
-        showToast: false,
-        restart: false,
-        sources,
-        prepareTemplate: true,
-      }))) return false;
+      if (!(await prepareTemplateFromBase(sources))) return false;
       const rollbackPath = await createConfigRollbackPoint('template_rebuild_embedded');
       if (rollbackPath === null) {
         createToast('无法创建 config.yaml 回滚点；模板未应用。', 'red', 9000);
@@ -12701,7 +12637,16 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
         return false;
       }
       if (allowedFile.path == CLASH_CONFIG) return await saveConfig(content);
-      if (allowedFile.path == CLASH_TEMPLATE || allowedFile.path == CLASH_TEMPLATE_BASE) {
+      if (allowedFile.path === CLASH_TEMPLATE) {
+        const staged = await stageTextBesideTarget(CLASH_TEMPLATE, content, 'template.yaml');
+        const written = staged.ok
+          ? await commitStagedYaml({ targetPath: CLASH_TEMPLATE, stagePath: staged.stagePath, label: 'template.yaml' })
+          : staged;
+        if (!written.ok) createToast(safeTextToHtml(written.content || written.message || '模板保存失败'), 'red', 9000);
+        else createToast('template.yaml 已保存。应用模板时会从 template.base.yaml 重新生成。', 'green', 7000);
+        return written.ok;
+      }
+      if (allowedFile.path === CLASH_TEMPLATE_BASE) {
         return await saveTemplate(new File([content], allowedFile.label, { type: 'text/yaml;charset=utf-8' }), opener);
       }
       if (allowedFile.path == CLASH_OVERRIDE_JS) return await saveJsOverrideText(content);
@@ -12799,13 +12744,14 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
       const textarea = el.querySelector('#mm_local_file_text');
       const status = el.querySelector('#mm_local_file_status');
       bindTextareaTabIndent(textarea);
-      let readGeneration = 0, editorClosed = false, readyPath = '', loadedContent = '';
-      const isEditorDirty = () => !!readyPath && textarea.value !== loadedContent;
+      let readGeneration = 0, editorClosed = false, readyPath = '', loadedContent = '', conflicted = false;
+      const isEditorDirty = () => !!readyPath && textarea.value !== loadedContent.replace(/\r\n?/g, '\n');
       const loadSelected = async () => {
         const fileInfo = findEditableLocalFile(select.value);
         if (!fileInfo || editorClosed) return;
         const generation = ++readGeneration;
         readyPath = '';
+        conflicted = false;
         saveBtn.disabled = true;
         setButtonBusy(reloadBtn, true, '读取中\u2026');
         textarea.disabled = true;
@@ -12842,22 +12788,25 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
       closeBtn.onclick = createDirtyCloseGuard(() => { editorClosed = true; readGeneration++; close(); }, isEditorDirty, closeBtn);
       saveBtn.onclick = async () => {
         const fileInfo = findEditableLocalFile(select.value);
-        if (!fileInfo || editorClosed || readyPath !== fileInfo.path) return;
+        if (!fileInfo || editorClosed || conflicted || readyPath !== fileInfo.path) return;
         const content = textarea.value, expectedContent = loadedContent;
-        return runCriticalButtonOperation(`保存 ${fileInfo.label}`, saveBtn, '保存中\u2026', async () => {
-          select.disabled = true; reloadBtn.disabled = true;
+        const saved = await runCriticalButtonOperation(`保存 ${fileInfo.label}`, saveBtn, '保存中\u2026', async () => {
+          select.disabled = true; reloadBtn.disabled = true; textarea.readOnly = true;
           try {
             const current = await readEditableLocalFile(fileInfo);
             if (!current.ok || current.content !== expectedContent) {
-              readyPath = '';
+              conflicted = true;
+              status.textContent = '文件已变化或无法读取，请重新读取后保存';
               createToast('文件已变化或无法读取；未覆盖原文件，请重新读取后编辑','yellow',9000);
               return false;
             }
             const saved = await writeEditableLocalFile(fileInfo, content, saveBtn);
             if (saved && !editorClosed) await loadSelected();
             return saved;
-          } finally { select.disabled = false; reloadBtn.disabled = false; }
+          } finally { select.disabled = false; reloadBtn.disabled = false; textarea.readOnly = false; }
         });
+        if (conflicted) saveBtn.disabled = true;
+        return saved;
       };
       await loadSelected();
     };
@@ -12918,7 +12867,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
                         <option value="${SUB_RULE_MODE_TEMPLATE}">使用本地模板</option>
                       </select>
                     </label>
-                    ${!gist && configSource == 'uploaded_config' ? '<label style="font-size:.64rem;"><input type="checkbox" id="mm_sub_replace_custom"> 将所选订阅配置应用到当前自定义配置（不勾选则只保存订阅设置）</label>' : ''}
+                    ${!gist && configSource == 'uploaded_config' ? '<label style="font-size:.64rem;"><input type="checkbox" id="mm_sub_replace_custom"> 使用本地模板重建当前自定义配置（不勾选则只保存订阅设置）</label>' : ''}
                     <div id="mm_sub_mode_hint" role="status" style="font-size:.64rem;line-height:1.6;color:#a6c8ee"></div>
                     <label id="mm_sub_convert_label" style="display:${gist ? 'none' : 'flex'};align-items:center;gap:8px;font-size:.64rem;">
                       <span>节点处理</span>
@@ -12988,7 +12937,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
           optionsEl.disabled = !preferences || customUnchanged;
           setText(el.querySelector('#mm_sub_options_hint'), !preferences
             ? (preferencesError || '请先更新组件，再设置自动更新和备用节点。')
-            : customUnchanged ? '当前为自定义配置；勾选“将所选订阅配置应用到当前自定义配置”后可设置自动更新和备用节点。' : '');
+            : customUnchanged ? '当前为自定义配置；勾选“使用本地模板重建当前自定义配置”后可设置自动更新和备用节点。' : '');
           const rescue = !optionsEl.disabled && (option('node').value || option('rescue').value.trim() || (preferences.rescueConfigured && !option('rescue_clear').checked));
           convertModeSelect.disabled = !!rescue;
           convertModeSelect.value = rescue ? SUB_CONVERT_MODE_LOCAL : preferredConvertMode;
@@ -13186,9 +13135,13 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
           enabled: row.dataset.enabled != 'false',
         })).filter((item) => item.url),
       );
-      const initialSubSnapshot = snapshotSubSources();
-      const isSubDirty = () => snapshotSubSources() !== initialSubSnapshot
-        || !!(optionsEl && (option('rescue')?.value.trim() || option('node')?.value || option('rescue_clear')?.checked));
+      const snapshotSubOptions = () => JSON.stringify([
+        preferredConvertMode, ruleModeSelect.value, !!el.querySelector('#mm_sub_replace_custom')?.checked,
+        option('auto')?.checked, option('interval')?.value, option('rescue')?.value.trim(),
+        option('node')?.value, option('rescue_clear')?.checked,
+      ]);
+      const initialSubSnapshot = snapshotSubSources(), initialOptions = snapshotSubOptions();
+      const isSubDirty = () => snapshotSubSources() !== initialSubSnapshot || snapshotSubOptions() !== initialOptions;
 
       const closeBtn = el.querySelector('#mm_sub_close_btn');
       const closeSubDialog = bindDialogKeyboard(el, closeToast, opener, closeBtn, rowsEl.querySelector('.mm_sub_url_input'));
@@ -13778,11 +13731,13 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
       restorePackageBtn.onclick = () => { close(); packageUploadEl.click(); };
       rulesBtn.onclick = async () => {
         close();
-        await showRuleOverrideDialog(templateOverrideBtn);
+        try { await showRuleOverrideDialog(templateOverrideBtn); }
+        catch (error) { createToast(safeTextToHtml(error.message || error), 'red', 9000); }
       };
       jsBtn.onclick = async () => {
         close();
-        await showJsOverrideDialog(templateOverrideBtn);
+        try { await showJsOverrideDialog(templateOverrideBtn); }
+        catch (error) { createToast(safeTextToHtml(error.message || error), 'red', 9000); }
       };
       airportDnsBtn.onclick = async () => {
         close();
@@ -13942,7 +13897,8 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
       q('leave').onclick=async()=>{
         if(!window.confirm('退出 Gist 管理并关闭自动同步？保留当前配置及已保存私钥。'))return;
         busy(true);
-        try {await f50GistLeave();result('已退出 Gist 管理，可使用普通订阅设置。');await refresh(true);}
+        try {if (await f50GistLeave()) { result('已退出 Gist 管理，可使用普通订阅设置。'); await refresh(true); }
+          else result('退出 Gist 管理未完成，请查看设备任务状态后重试。');}
         catch(error){result(error.message || '退出 Gist 管理失败');}
         finally{if(opened)busy(false);}
       };
@@ -13989,7 +13945,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
         return ['核心与面板', '订阅与配置', '网络与诊断', '组件与维护'].some((name) => localStorage.getItem('kano_mm_group:' + name) !== null);
       } catch (_) { return false; }
     })();
-    const coreGroup = appendActionGroup('核心与面板', [quickRunBtn, btn_restart, stopBtn, boot_on, webPanelToggleBtn, refresh, open, controllerSettingsBtn], !hasSavedGroupState);
+    appendActionGroup('核心与面板', [quickRunBtn, btn_restart, stopBtn, boot_on, webPanelToggleBtn, refresh, open, controllerSettingsBtn], !hasSavedGroupState);
     appendActionGroup('订阅与配置', [subBtn, updateSubBtn, userAgentBtn, templateOverrideBtn, editBtn, backupBtn, gistSyncBtn], false);
     appendActionGroup('网络与诊断', [policyToolsBtn, rescueBtn, showLogBtn], false);
     appendActionGroup('组件与维护', [btn_enabled, localPackageBtn, clearCacheBtn, btn_disabled], false);

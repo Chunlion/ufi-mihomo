@@ -25,7 +25,7 @@ const copyBackupFile = () => {
   assert.ok(from > 0 && to > from, 'missing copy_backup_file markers');
   // 模板里的 JS 插值在设备端才求值，这里换成 no-op，只跑分支逻辑。
   return source.slice(from, to).split('\n')
-    .map(line => (/\$\{shellQuote\(/.test(line) ? '            :' : line)).join('\n');
+    .map(line => (/\$\{shellQuote\(/.test(line) ? '            :' : line.replaceAll('\\\\', '\\'))).join('\n');
 };
 
 const runPacked = (calls) => {
@@ -60,4 +60,16 @@ test('config.yaml stays a hard requirement', { skip: !canRunSh && 'sh unavailabl
       return true;
     },
   );
+});
+
+test('export defaults missing provenance files while retaining the saved subscription mode', { skip: !canRunSh && 'sh unavailable' }, () => {
+  const out = runPacked([
+    'printf "%s\\n" "# KANO_SUB_RULE_MODE=original" > "$PKG_DIR/subscription_urls.txt"',
+    'copy_backup_file /nonexistent/mode sub_rule_mode.conf',
+    'copy_backup_file /nonexistent/source config_source.conf',
+    'grep -qx KANO_SUB_RULE_MODE=original "$PKG_DIR/sub_rule_mode.conf"',
+    'test -f "$PKG_DIR/config_source.conf" && test ! -s "$PKG_DIR/config_source.conf"',
+    'echo COUNT=$packed_count',
+  ]);
+  assert.match(out, /COUNT=2/);
 });

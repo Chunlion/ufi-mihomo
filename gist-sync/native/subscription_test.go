@@ -362,3 +362,17 @@ func TestSubscriptionDaemonStopsWithoutSettings(t *testing.T) {
 		t.Fatal("scheduler kept running without a settings file")
 	}
 }
+
+func TestSubscriptionProviderCountsRespectFilters(t *testing.T) {
+	for _, key := range []string{"filter", "exclude-filter", "exclude-type"} {
+		if !subscriptionProviderCountMatches(map[string]any{key: "value"}, 1, 3) {
+			t.Fatalf("%s should allow a smaller loaded set", key)
+		}
+		if subscriptionProviderCountMatches(map[string]any{key: "value"}, 0, 3) {
+			t.Fatalf("%s should not allow an empty loaded set", key)
+		}
+	}
+	if subscriptionProviderCountMatches(nil, 1, 3) || !subscriptionProviderCountMatches(nil, 3, 3) {
+		t.Fatal("unfiltered providers must match the download count")
+	}
+}

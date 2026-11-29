@@ -112,7 +112,8 @@
       q('leave').onclick=async()=>{
         if(!window.confirm('退出 Gist 管理并关闭自动同步？保留当前配置及已保存私钥。'))return;
         busy(true);
-        try {await f50GistLeave();result('已退出 Gist 管理，可使用普通订阅设置。');await refresh(true);}
+        try {if (await f50GistLeave()) { result('已退出 Gist 管理，可使用普通订阅设置。'); await refresh(true); }
+          else result('退出 Gist 管理未完成，请查看设备任务状态后重试。');}
         catch(error){result(error.message || '退出 Gist 管理失败');}
         finally{if(opened)busy(false);}
       };

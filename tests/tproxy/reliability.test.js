@@ -332,7 +332,7 @@ for (const name of ['../escape', '..', '/absolute', 'dir/../escape', 'dir\\escap
         getCorePid: async () => '', buildControllerInfo: async () => ({}),
         createConfigRollbackPoint: async () => '', uploadFileToDevice: async () => path.join(dir, 'upload.zip'),
         shellQuote: productionQuote, CLASH_DIR: path.join(dir, 'clash'), CLASH_PROXY_DIR: path.join(dir, 'clash/Proxy'), CLASH_CONFIG: path.join(dir, 'config.yaml'),
-        F50_DEFAULT_SECRET: '123456', prepareYqRuntimeCmd: () => '', yqExecutableCheckCmd: () => '', pruneKanoBackupsCmd: () => '',
+        F50_DEFAULT_SECRET: '123456', OVERRIDE_JS_MAX_BYTES: 60000, prepareYqRuntimeCmd: () => '', yqExecutableCheckCmd: () => '', pruneKanoBackupsCmd: () => '',
         runShellWithRoot: async value => { script = value; return { success: false, content: 'captured' }; },
       });
       assert.equal(await restore({ name: 'backup.zip', size: 1 }), false);
@@ -501,7 +501,7 @@ for (const failure of ['', 'normalize', 'override', 'commit']) test('template re
       normalizeSubSourceList: items => items, createRandomString: () => 'fixture', createToast() {}, safeTextToHtml: String,
       runShellWithRoot: async script => { const r = shell(script); return { success: r.status === 0, content: r.stdout + r.stderr }; },
       ensureTemplateForF50: async (items, options) => { assert.notEqual(options.templatePath, template); return failure !== 'normalize'; },
-      applyJsOverrideToTemplate: async options => { overrideCalls++; assert.equal(options.prepareTemplate, false); if (failure === 'override') return false; fs.writeFileSync(options.templatePath, '{"new":"overridden"}'); return true; },
+      applyJsOverrideToTemplate: async candidate => { overrideCalls++; assert.notEqual(candidate, template); if (failure === 'override') return false; fs.writeFileSync(candidate, '{"new":"overridden"}'); return true; },
       commitStagedYaml: async options => { if (failure === 'commit') return { ok: false }; fs.renameSync(options.stagePath, options.targetPath); return { ok: true }; },
     });
     assert.equal(await prepare([]), !failure);
@@ -526,7 +526,8 @@ function overrideApi() {
     terminate() { this.worker.terminate(); }
   }
   const URL = { createObjectURL(blob) { const key = String(++sequence); blobs.set(key, blob.text); return key; }, revokeObjectURL(url) { blobs.delete(url); } };
-  return run(slice('const normalizeOverrideJs', 'const readJsOverrideText')
+  return run(slice('const utf8ByteLength', 'const yqExecutableCheckCmd')
+    + slice('const normalizeOverrideJs', 'const readJsOverrideText')
     + slice('const runJsOverrideOnConfig', 'const prepareTemplateFromBase')
     + '({validate:validateOverrideJsSafety,apply:runJsOverrideOnConfig})', { Blob, Worker, URL, setTimeout, clearTimeout });
 }
@@ -1387,5 +1388,106 @@ test('writeEditableLocalFile rejects symlink targets and invalidates status snap
     assert.equal(await saveOk({ path: target, label: 'options.conf', allowEmpty: true }, 'a=2\n'), true);
     assert.equal(invalidated, 1);
     assert.equal(fs.readFileSync(target, 'utf8'), 'a=2\n');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('editing the generated template commits only that file', async () => {
+  const commits = [];
+  const save = run(slice('const writeEditableLocalFile =', 'const showEditableLocalFilesDialog =') + 'writeEditableLocalFile', {
+    findEditableLocalFile: path => ({ path, label: 'template.yaml', allowEmpty: false }),
+    CLASH_CONFIG: '/config', CLASH_TEMPLATE: '/template', CLASH_TEMPLATE_BASE: '/base',
+    createToast() {}, safeTextToHtml: String,
+    stageTextBesideTarget: async (path, content) => {
+      assert.equal(path, '/template');
+      assert.equal(content, 'rules: []');
+      return { ok: true, stagePath: '/stage' };
+    },
+    commitStagedYaml: async args => { commits.push(plain(args)); return { ok: true }; },
+  });
+  assert.equal(await save({ path: '/template' }, 'rules: []'), true);
+  assert.deepEqual(commits, [{ targetPath: '/template', stagePath: '/stage', label: 'template.yaml' }]);
+});
+
+test('override readers distinguish empty files, invalid JSON and failed reads', async () => {
+  let reply = { success: true, content: '' };
+  const read = run(slice('const readRuleOverrideConfig', 'const saveOverrideText')
+    + slice('const readJsOverrideText', 'const saveJsOverrideText')
+    + '({ rules:readRuleOverrideConfig, js:readJsOverrideText })', {
+      runShellWithRoot: async () => reply, shellQuote: quote, CLASH_RULE_OVERRIDE_JSON: '/rules', CLASH_OVERRIDE_JS: '/override',
+      defaultRuleOverrideConfig: () => ({ rules: [] }), isPlainYamlObject: value => value && typeof value === 'object' && !Array.isArray(value),
+    });
+  assert.equal(await read.js(), '');
+  assert.deepEqual(await read.rules(), { rules: [] });
+  reply = { success: true, content: '[' };
+  await assert.rejects(read.rules(), /图形规则文件无效/);
+  reply = { success: false, content: 'read failed' };
+  await assert.rejects(read.rules(), /无法读取图形规则/);
+  await assert.rejects(read.js(), /无法读取 JS 覆写/);
+});
+
+test('UTF-8 override limit preserves Chinese scripts that were valid under the prior editor limit', () => {
+  const validate = run(slice('const utf8ByteLength', 'const yqExecutableCheckCmd')
+    + slice('const normalizeOverrideJs', 'const readJsOverrideText') + 'validateOverrideJsSafety');
+  const code = '// ' + '字'.repeat(19000);
+  assert.ok(Buffer.byteLength(code, 'utf8') > 20000);
+  assert.equal(validate(code), code);
+  assert.throws(() => validate('// ' + '字'.repeat(20000)), /60,000 字节/);
+});
+
+test('IPv6 bypass suffixes wait for a LAN /64 instead of using an uplink', () => {
+  const dir = temp();
+  const bypass = write(dir, 'Policy/device_bypass.txt', '192.0.2.10\n2001:db8:1::248 # kano-v6-suffix\n');
+  write(dir, 'Policy/ipv6_bypass_suffixes.txt', '::248\n');
+  const helpers = run(slice('function buildF50Ipv6DnsCompatFunctions', 'function buildF50InspectHelpers')
+    + 'buildF50Ipv6DnsCompatFunctions()', { F50_ROOT_FALLBACK: dir });
+  try {
+    const cmd = (lan) => helpers + '\n' + [
+      'ip() { case "$*" in *"dev br0"*) ' + (lan ? 'echo "7: br0 inet6 2001:db8:2::1/56 scope global"' : ':') +
+        ';; *) echo "8: rmnet0 inet6 2001:db8:3::1/64 scope global";; esac; }',
+      'f50_expand_ipv6_bypass_suffixes ' + quote(dir),
+    ].join('\n');
+    for (const lan of [false, true]) {
+      const result = shell(cmd(lan));
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /ipv6_bypass_prefix_unavailable/);
+      assert.equal(fs.readFileSync(bypass, 'utf8'), '192.0.2.10\n');
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('config-package cleanup removes neighbor stages even if commit never started', async () => {
+  const dir = temp(), target = write(dir, 'config.yaml', 'original'), input = write(dir, 'upload.zip', 'archive');
+  let script = '';
+  const restore = run(slice('const restoreConfigPackageFromFile =', 'const packageUploadEl =')
+    + 'restoreConfigPackageFromFile', {
+    createRandomString: () => 'fixture',
+    configPackageBackupFiles: () => [{ label: 'config.yaml', path: target }],
+    CLASH_CONFIG: target, CLASH_DIR: dir, CLASH_PROXY_DIR: dir, F50_DEFAULT_SECRET: 'fixture',
+    askConfirm: async () => true, textToHtml: String, safeTextToHtml: String, escapeHtml: String, createToast() {},
+    getCorePid: async () => '', createConfigRollbackPoint: async () => 'old', uploadFileToDevice: async () => input,
+    shellQuote: quote, prepareYqRuntimeCmd: () => '', yqExecutableCheckCmd: () => '', pruneKanoBackupsCmd: () => '',
+    OVERRIDE_JS_MAX_BYTES: 60000,
+    runShellWithRoot: async (command) => { script = command; return { success: false, content: '' }; },
+    hostRunShellWithRoot: async () => ({ success: true }),
+  });
+  try {
+    assert.equal(await restore({ name: 'config.zip', size: 10 }), false);
+    const start = script.indexOf('        cleanup_restore_transaction()');
+    const end = script.indexOf('        trap cleanup_restore_transaction EXIT', start);
+    assert.ok(start >= 0 && end > start);
+    const result = shell([
+      'STAGE=' + quote(path.join(dir, 'stage')),
+      'SRC=' + quote(input),
+      'ROLLBACK_DIR=' + quote(path.join(dir, 'rollback')),
+      'COMMIT_STARTED=0',
+      'COMMIT_DONE=0',
+      script.slice(start, end),
+      'trap cleanup_restore_transaction EXIT',
+      'touch ' + quote(target) + '.kano_restore.$$',
+      'exit 1',
+    ].join('\n'));
+    assert.equal(result.status, 1, result.stderr);
+    assert.deepEqual(fs.readdirSync(dir), ['config.yaml']);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'original');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

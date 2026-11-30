@@ -403,6 +403,15 @@ test('Service patch is idempotent and preserves file permissions', () => {
     assert.equal(fs.readFileSync(file, 'utf8'), before);
     assert.equal(fs.statSync(file).ino, stat.ino);
     if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o700);
+
+    const dnsUpgraded = write(dir, 'Clash.Service.dns', before.replace(
+      /^# KANO_IPV6_DNS_SPLIT=(\d+)$/m,
+      (_, current) => `# KANO_IPV6_DNS_SPLIT=${Number(current) - 1}`
+    ));
+    assert.equal(shell(api.patch(quote(dnsUpgraded))).status, 0);
+    const upgradedText = fs.readFileSync(dnsUpgraded, 'utf8');
+    assert.equal(upgradedText.match(/f50_retry_boot_service "\$0" "\$@"/g)?.length, 1);
+    assert.equal(upgradedText.match(/F50_BOOT_SKIPPED=stopped/g)?.length, 2);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -359,6 +359,10 @@ case "$FAIL_MODE" in
   fatal) echo F50_ERROR=original_config_invalid; exit 1;;
   exhausted|stop) echo 'F50_ERROR=provider: i/o timeout'; exit 1;;
   transient) [ "$n" -ge 3 ] || { echo 'F50_ERROR=provider: i/o timeout'; exit 1; };;
+  case_insensitive)
+    if [ "$n" -eq 1 ]; then echo 'Network is unreachable'; exit 1; fi
+    if [ "$n" -eq 2 ]; then echo 'context deadline exceeded'; exit 1; fi
+    if [ "$n" -eq 3 ]; then echo 'Could not resolve host: example.com'; exit 1; fi ;;
 esac
 echo "BOOT_SUCCESS_ATTEMPT=$n"
 `);
@@ -371,6 +375,7 @@ echo "BOOT_SUCCESS_ATTEMPT=$n"
     });
     for (const { mode, status, attempts, output } of [
       { mode: 'transient', status: 0, attempts: 3, output: /BOOT_SUCCESS_ATTEMPT=3/ },
+      { mode: 'case_insensitive', status: 0, attempts: 4, output: /BOOT_SUCCESS_ATTEMPT=4/ },
       { mode: 'fatal', status: 1, attempts: 1, output: /F50_ERROR=original_config_invalid/ },
       { mode: 'exhausted', status: 1, attempts: 4, output: /F50_ERROR=provider/ },
       { mode: 'stop', status: 0, attempts: 1, output: /F50_BOOT_SKIPPED=stopped/ },

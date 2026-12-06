@@ -356,7 +356,14 @@ test('boot retries only recoverable failures and stops when the user latches sto
 n=$(($(cat ${quote(countFile)} 2>/dev/null || echo 0) + 1))
 echo "$n" > ${quote(countFile)}
 case "$FAIL_MODE" in
-  fatal) echo F50_ERROR=original_config_invalid; exit 1;;
+  fatal)
+    echo F50_ERROR=original_config_invalid
+    echo 'F50_CONFIG_TEST_DETAIL=proxy group: timeout not found'
+    exit 1;;
+  release_unverified)
+    echo 'F50_ERROR=provider: i/o timeout'
+    echo F50_ERROR=operation_release_unverified
+    exit 1;;
   exhausted|stop) echo 'F50_ERROR=provider: i/o timeout'; exit 1;;
   transient) [ "$n" -ge 3 ] || { echo 'F50_ERROR=provider: i/o timeout'; exit 1; };;
   case_insensitive)
@@ -377,6 +384,7 @@ echo "BOOT_SUCCESS_ATTEMPT=$n"
       { mode: 'transient', status: 0, attempts: 3, output: /BOOT_SUCCESS_ATTEMPT=3/ },
       { mode: 'case_insensitive', status: 0, attempts: 4, output: /BOOT_SUCCESS_ATTEMPT=4/ },
       { mode: 'fatal', status: 1, attempts: 1, output: /F50_ERROR=original_config_invalid/ },
+      { mode: 'release_unverified', status: 1, attempts: 1, output: /F50_ERROR=operation_release_unverified/ },
       { mode: 'exhausted', status: 1, attempts: 4, output: /F50_ERROR=provider/ },
       { mode: 'stop', status: 0, attempts: 1, output: /F50_BOOT_SKIPPED=stopped/ },
     ]) {

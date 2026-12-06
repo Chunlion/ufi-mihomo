@@ -440,7 +440,7 @@ func (a *App) commitSubscriptionCaches(l *Lease, sources []SubscriptionSource, c
 }
 
 func subscriptionProviderCountMatches(definition map[string]any, loaded, downloaded int) bool {
-	if loaded == 0 {
+	if loaded == 0 || loaded > downloaded {
 		return false
 	}
 	return loaded == downloaded || str(definition["filter"]) != "" || str(definition["exclude-filter"]) != "" || str(definition["exclude-type"]) != ""

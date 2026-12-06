@@ -365,11 +365,15 @@ func TestSubscriptionDaemonStopsWithoutSettings(t *testing.T) {
 
 func TestSubscriptionProviderCountsRespectFilters(t *testing.T) {
 	for _, key := range []string{"filter", "exclude-filter", "exclude-type"} {
-		if !subscriptionProviderCountMatches(map[string]any{key: "value"}, 1, 3) {
+		definition := map[string]any{key: "value"}
+		if !subscriptionProviderCountMatches(definition, 1, 3) {
 			t.Fatalf("%s should allow a smaller loaded set", key)
 		}
-		if subscriptionProviderCountMatches(map[string]any{key: "value"}, 0, 3) {
+		if subscriptionProviderCountMatches(definition, 0, 3) {
 			t.Fatalf("%s should not allow an empty loaded set", key)
+		}
+		if subscriptionProviderCountMatches(definition, 4, 3) {
+			t.Fatalf("%s should not allow more loaded nodes than downloaded", key)
 		}
 	}
 	if subscriptionProviderCountMatches(nil, 1, 3) || !subscriptionProviderCountMatches(nil, 3, 3) {

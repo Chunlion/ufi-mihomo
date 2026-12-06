@@ -10078,46 +10078,65 @@ btn_disabled.onclick = async () => {
 
   const readClientListText = async () => {
     const res = await runShellWithRoot(`
-        echo "IP MAC SOURCE"
-        awk 'NR>1 && $3!="0x0" && $4!="00:00:00:00:00:00" {print $1, $4, "arp"}' /proc/net/arp 2>/dev/null
+        for bridge_dir in /sys/class/net/*/brif; do
+          [ -d "$bridge_dir" ] || continue
+          bridge="\${bridge_dir%/brif}"; bridge="\${bridge##*/}"
+          for port_path in "$bridge_dir"/*; do
+            [ -r "$port_path/port_no" ] || continue
+            read -r port_no < "$port_path/port_no"
+            printf 'PORT %s %s %s\\n' "$bridge" "\${port_path##*/}" "$port_no"
+          done
+          od -An -v -tu1 "\${bridge_dir%/brif}/brforward" 2>/dev/null | awk -v bridge="$bridge" '
+            NF == 16 && $8 == 0 {
+              printf "FDB %s %02X:%02X:%02X:%02X:%02X:%02X %d\\n", bridge, $1, $2, $3, $4, $5, $6, $7 + 256*$13
+            }'
+        done
+        awk 'NR>1 && $3!="0x0" && $4!="00:00:00:00:00:00" {print $1, "dev", $6, "lladdr", $4}' /proc/net/arp 2>/dev/null
         ip -4 neigh show 2>/dev/null || exit 1
         if [ -f /proc/net/if_inet6 ]; then ip -6 neigh show 2>/dev/null || exit 1; fi
         `, 8000);
-    if (!res.success) throw new Error('无法读取客户端列表（邻居表）');
-    const seen = new Set(), rows = ['IP MAC SOURCE'];
-    for (const line of String(res.content || '').split('\n')) {
-      if (/\b(?:FAILED|INCOMPLETE)\b/.test(line)) continue;
-      const parts = line.trim().split(/\s+/), macAt = parts.indexOf('lladdr'), devAt = parts.indexOf('dev');
-      const iface = devAt >= 0 ? String(parts[devAt + 1] || '') : '';
-      if (iface && /^(?:lo|KanoTun|tun\d*|utun\d*|rmnet.*|ccmni.*|seth.*|dummy.*)$/i.test(iface)) continue;
-      const ip = normalizeIpLike(parts[0]) || normalizeIpv6Like(parts[0]);
-      const mac = normalizeMac(macAt >= 0 ? parts[macAt + 1] : parts[1]);
-      if (!ip || !mac) continue;
-      const key = ip + ' ' + mac;
-      if (!seen.has(key)) { seen.add(key); rows.push(key + (macAt >= 0 ? ' neigh' : ' arp')); }
-    }
-    return rows.join('\n');
+    if (!res.success) throw new Error('无法读取网络邻居');
+    return String(res.content || '');
   };
 
-  // 邻居表按 IP 逐条列出：同一台设备的 IPv4、全局 IPv6、fe80 链路本地地址会散成多行，
-  // 直接铺开会被误读成「这么多设备」。按 MAC 归并成一台设备一条记录，供面板分组展示。
   const isLinkLocalAddress = (ip) => /^fe[89ab][0-9a-f]:/i.test(String(ip || '')) || ip === '::1';
   const readClientDevices = (text) => {
-    const devices = new Map();
+    const devices = new Map(), bridgePorts = new Map(), macPorts = new Map();
     for (const line of String(text || '').split('\n')) {
-      const [ip, mac] = line.trim().split(/\s+/);
-      const normalizedIp = normalizeIpLike(ip) || normalizeIpv6Like(ip);
-      const normalizedMac = normalizeMac(mac);
-      if (!normalizedIp || !normalizedMac) continue;
-      if (!devices.has(normalizedMac)) devices.set(normalizedMac, { mac: normalizedMac, ips: [] });
-      const device = devices.get(normalizedMac);
-      if (!device.ips.includes(normalizedIp)) device.ips.push(normalizedIp);
+      const parts = line.trim().split(/\s+/);
+      const [kind, bridge, name, portNo] = parts;
+      if (kind === 'PORT') {
+        bridgePorts.set(bridge + ' ' + Number(portNo), name);
+        continue;
+      }
+      if (kind === 'FDB') {
+        macPorts.set(bridge + ' ' + normalizeMac(name), Number(portNo));
+        continue;
+      }
+      const devAt = parts.indexOf('dev'), macAt = parts.indexOf('lladdr');
+      if (devAt < 0 || macAt < 0 || parts.includes('FAILED') || parts.includes('INCOMPLETE')) continue;
+      const iface = parts[devAt + 1];
+      if (/^(?:lo|KanoTun|tun\d*|utun\d*|rmnet.*|ccmni.*|seth.*|dummy.*)$/i.test(iface)) continue;
+      const ip = normalizeIpLike(kind) || normalizeIpv6Like(kind);
+      const mac = normalizeMac(parts[macAt + 1]);
+      if (!ip || !mac) continue;
+      const port = bridgePorts.get(iface + ' ' + macPorts.get(iface + ' ' + mac)) || iface;
+      // 同一个路由器 MAC 可能代答多个邻居地址。
+      const key = mac + ' ' + port;
+      if (!devices.has(key)) devices.set(key, { mac, ips: [], port, router: false });
+      const device = devices.get(key);
+      if (!device.ips.includes(ip)) device.ips.push(ip);
+      device.router ||= parts.includes('router');
     }
     for (const device of devices.values()) {
       // IPv4 在前、全局 IPv6 居中、链路本地最后：一眼能看到可路由地址。
       device.ips.sort((a, b) => isLinkLocalAddress(a) - isLinkLocalAddress(b));
       device.linkLocal = device.ips.filter(isLinkLocalAddress).length;
       device.routable = device.ips.length - device.linkLocal;
+      const usb = /^(?:usb|rndis|ncm|ecm)\d*$/i.test(device.port);
+      const wifi = /^(?:wlan|ap)\d+$/i.test(device.port);
+      const label = usb ? (device.router ? '经 USB 路由器发现' : 'USB 邻居') : wifi ? 'Wi-Fi 邻居' : '接入方式未确认';
+      device.source = label + '（' + device.port + '）';
     }
     return Array.from(devices.values()).sort((a, b) => a.mac.localeCompare(b.mac));
   };
@@ -10251,7 +10270,7 @@ btn_disabled.onclick = async () => {
                   <textarea id="mm_policy_device" spellcheck="false" placeholder="192.168.0.50 # 客厅电视&#10;::248 # 动态补全 IPv6 前缀&#10;AA:BB:CC:DD:EE:FF # 我的手机"></textarea>
                   <div class="kp-mini kp-suffix-preview" hidden></div>
                   <div class="kp-actions" style="margin-top:9px;">
-                    <button type="button" id="mm_policy_scan_clients">扫描客户端</button>
+                    <button type="button" id="mm_policy_scan_clients">扫描邻居</button>
                   </div>
                   <div id="mm_policy_clients" class="kp-mini" aria-live="polite"></div>
                 </div>
@@ -10406,7 +10425,7 @@ btn_disabled.onclick = async () => {
         const devices = readClientDevices(text);
         resetChildren(box);
         if (devices.length == 0) {
-          setText(box, '未扫描到客户端；设备产生流量后才会出现在 ARP 表中。');
+          setText(box, '未扫描到网络邻居。设备产生流量后可能出现在列表中。');
           return;
         }
         const syncNotes = () => {
@@ -10436,10 +10455,8 @@ btn_disabled.onclick = async () => {
         summary.className = 'kp-scan-summary';
         const totalIps = devices.reduce((sum, device) => sum + device.ips.length, 0);
         const linkLocalIps = devices.reduce((sum, device) => sum + device.linkLocal, 0);
-        const hasRoutableIpv6 = devices.some((device) => device.ips.some((ip) => ip.includes(':') && !isLinkLocalAddress(ip)));
-        summary.textContent = `共 ${devices.length} 台设备 · ${totalIps} 个地址`
-          + (linkLocalIps ? ` · 其中 ${linkLocalIps} 个链路本地地址已折叠` : '')
-          + (hasRoutableIpv6 ? ' · 含 IPv6 设备建议优先添加 MAC（防止临时隐私地址轮换失效）' : '');
+        summary.textContent = `找到 ${totalIps} 个邻居地址。列表可能包含离线缓存。`
+          + (linkLocalIps ? ` ${linkLocalIps} 个链路本地地址已折叠。` : '');
         box.appendChild(summary);
         devices.forEach((device) => {
           const row = document.createElement('div');
@@ -10455,6 +10472,9 @@ btn_disabled.onclick = async () => {
           const tagEl = document.createElement('span');
           tagEl.className = 'kp-client-tag';
           tagEl.textContent = device.linkLocal ? `${device.routable} 可用 · ${device.linkLocal} 链路本地` : `${device.ips.length} 个地址`;
+          const sourceEl = document.createElement('span');
+          sourceEl.className = 'kp-client-tag';
+          sourceEl.textContent = device.source;
           const macNoteBtn = document.createElement('button');
           macNoteBtn.className = 'kp-note-btn';
           macNoteBtn.textContent = '备注';
@@ -10471,6 +10491,7 @@ btn_disabled.onclick = async () => {
           };
           head.appendChild(macEl);
           head.appendChild(macNote);
+          head.appendChild(sourceEl);
           head.appendChild(tagEl);
           head.appendChild(macNoteBtn);
           head.appendChild(addMac);

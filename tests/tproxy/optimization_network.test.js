@@ -404,25 +404,30 @@ test('device bypass parser rejects non-bypassable special IPv6 addresses', () =>
   assert.equal(good.text, '2408:8444::2\n::248\n');
 });
 
-test('client scan excludes loopback, TUN, and cellular uplink interfaces', async () => {
-  const scan = run(deviceNoteHelpers + slice('const readClientListText =', 'const isLinkLocalAddress =') + 'readClientListText', {
-    ...deviceNoteContext,
-    runShellWithRoot: async () => ({
-      success: true,
-      content: [
-        'IP MAC SOURCE',
-        '192.168.0.10 aa:bb:cc:dd:ee:01 arp',
-        '10.0.0.2 dev lo lladdr 00:00:00:00:00:00 PERMANENT',
-        'fe80::1 dev KanoTun lladdr 02:00:00:00:00:01 REACHABLE',
-        '2408:1111::2 dev rmnet_data0 lladdr aa:bb:cc:dd:ee:02 STALE',
-        '2408:1111::3 dev br0 lladdr aa:bb:cc:dd:ee:03 REACHABLE',
-      ].join('\n'),
-    }),
-  });
-  const list = await scan();
-  assert.match(list, /192\.168\.0\.10 AA:BB:CC:DD:EE:01 arp/);
-  assert.match(list, /2408:1111::3 AA:BB:CC:DD:EE:03 neigh/);
-  assert.doesNotMatch(list, /10\.0\.0\.2|fe80::1|2408:1111::2/);
+test('neighbor scan distinguishes USB routers and Wi-Fi within the same bridge', () => {
+  const parse = run(deviceNoteHelpers + slice('const isLinkLocalAddress =', 'const showPolicyStatus =') + 'readClientDevices', deviceNoteContext);
+  const devices = plain(parse([
+    'PORT br0 usb0 0x1',
+    'PORT br0 wlan0 0x2',
+    'FDB br0 AA:BB:CC:DD:EE:01 1',
+    'FDB br0 AA:BB:CC:DD:EE:02 2',
+    '192.168.0.10 dev br0 lladdr aa:bb:cc:dd:ee:01',
+    '192.168.0.10 dev br0 lladdr aa:bb:cc:dd:ee:01 STALE',
+    '2408:1111::3 dev br0 lladdr aa:bb:cc:dd:ee:01 router STALE',
+    'fe80::1 dev br0 lladdr aa:bb:cc:dd:ee:01 router REACHABLE',
+    '2408:1111::4 dev br0 lladdr aa:bb:cc:dd:ee:02 REACHABLE',
+    '2408:1111::5 dev br0 lladdr aa:bb:cc:dd:ee:03 STALE',
+    '192.168.0.11 dev usb0 lladdr aa:bb:cc:dd:ee:04 REACHABLE',
+    '10.0.0.2 dev lo lladdr aa:bb:cc:dd:ee:05 PERMANENT',
+    'fe80::2 dev KanoTun lladdr aa:bb:cc:dd:ee:06 REACHABLE',
+    '2408:1111::2 dev rmnet_data0 lladdr aa:bb:cc:dd:ee:07 STALE',
+  ].join('\n')));
+  assert.deepEqual(devices.map(({ source, ips }) => ({ source, ips })), [
+    { source: '经 USB 路由器发现（usb0）', ips: ['192.168.0.10', '2408:1111::3', 'fe80::1'] },
+    { source: 'Wi-Fi 邻居（wlan0）', ips: ['2408:1111::4'] },
+    { source: '接入方式未确认（br0）', ips: ['2408:1111::5'] },
+    { source: 'USB 邻居（usb0）', ips: ['192.168.0.11'] },
+  ]);
 });
 
 test('ensurePolicyToolsScript ensures both compat backend and original service script', async () => {

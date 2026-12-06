@@ -4047,6 +4047,7 @@ exit "$delete_rc"
   const CLASH_POLICY_SCRIPT = `${CLASH_DIR}/Scripts/Clash.PolicyTools`;
   const CLASH_DEVICE_BYPASS_FILE = `${CLASH_POLICY_DIR}/device_bypass.txt`;
   const CLASH_IPV6_BYPASS_SUFFIXES_FILE = `${CLASH_POLICY_DIR}/ipv6_bypass_suffixes.txt`;
+  const CLASH_IPV6_SNAT_MAPPINGS_FILE = `${CLASH_POLICY_DIR}/ipv6_snat_mappings.txt`;
   const CLASH_DEVICE_NOTES_FILE = `${CLASH_DIR}/Tools/device_notes.json`;
   const CLASH_DIRECT_DOMAIN_FILE = `${CLASH_POLICY_DIR}/direct_domain.list`;
   const CLASH_DIRECT_IP_FILE = `${CLASH_POLICY_DIR}/direct_ip.list`;
@@ -10078,6 +10079,8 @@ btn_disabled.onclick = async () => {
 
   const readClientListText = async () => {
     const res = await runShellWithRoot(`
+        mappings=${shellQuote(CLASH_IPV6_SNAT_MAPPINGS_FILE)}
+        if [ -f "$mappings" ]; then sed 's/^/SNAT /' "$mappings" || exit 1; fi
         for bridge_dir in /sys/class/net/*/brif; do
           [ -d "$bridge_dir" ] || continue
           bridge="\${bridge_dir%/brif}"; bridge="\${bridge##*/}"
@@ -10093,7 +10096,13 @@ btn_disabled.onclick = async () => {
         done
         awk 'NR>1 && $3!="0x0" && $4!="00:00:00:00:00:00" {print $1, "dev", $6, "lladdr", $4}' /proc/net/arp 2>/dev/null
         ip -4 neigh show 2>/dev/null || exit 1
-        if [ -f /proc/net/if_inet6 ]; then ip -6 neigh show 2>/dev/null || exit 1; fi
+        if [ -f /proc/net/if_inet6 ]; then
+          if [ -f "$mappings" ]; then
+            addresses=$(ip -6 -o addr show scope global) || exit 1
+            printf '%s\\n' "$addresses" | awk '$3=="inet6" && $4~/\\/64$/ {print "PREFIX", $2, $4}'
+          fi
+          ip -6 neigh show 2>/dev/null || exit 1
+        fi
         `, 8000);
     if (!res.success) throw new Error('无法读取网络邻居');
     return String(res.content || '');
@@ -10102,9 +10111,20 @@ btn_disabled.onclick = async () => {
   const isLinkLocalAddress = (ip) => /^fe[89ab][0-9a-f]:/i.test(String(ip || '')) || ip === '::1';
   const readClientDevices = (text) => {
     const devices = new Map(), bridgePorts = new Map(), macPorts = new Map();
+    const snat = new Map(), prefixes = new Set(), mappings = new Map();
     for (const line of String(text || '').split('\n')) {
+      if (line.startsWith('SNAT ')) {
+        const [iface, rawMac, rawSuffix, label] = line.slice(5).split('|').map(value => value.trim());
+        const mac = normalizeMac(rawMac), suffix = normalizeIpv6SuffixLike(rawSuffix);
+        if (iface && mac && suffix && label) snat.set(iface + ' ' + mac + ' ' + suffix, label);
+        continue;
+      }
       const parts = line.trim().split(/\s+/);
       const [kind, bridge, name, portNo] = parts;
+      if (kind === 'PREFIX') {
+        prefixes.add(bridge + ' ' + KPR.cidr(name).bits.slice(0, 64));
+        continue;
+      }
       if (kind === 'PORT') {
         bridgePorts.set(bridge + ' ' + Number(portNo), name);
         continue;
@@ -10120,6 +10140,15 @@ btn_disabled.onclick = async () => {
       const ip = normalizeIpLike(kind) || normalizeIpv6Like(kind);
       const mac = normalizeMac(parts[macAt + 1]);
       if (!ip || !mac) continue;
+      if (snat.size && ip.includes(':') && !isLinkLocalAddress(ip)) {
+        const suffix = extractIpv6SuffixCandidate(ip);
+        const label = snat.get(iface + ' ' + mac + ' ' + suffix);
+        // 邻居缓存可能比网桥转发表保留更久，按核验过的网桥、对端 MAC 和本地前缀识别。
+        if (label && prefixes.has(iface + ' ' + KPR.cidr(ip).bits.slice(0, 64))) {
+          mappings.set(ip, { ip, suffix, label });
+          continue;
+        }
+      }
       const port = bridgePorts.get(iface + ' ' + macPorts.get(iface + ' ' + mac)) || iface;
       // 同一个路由器 MAC 可能代答多个邻居地址。
       const key = mac + ' ' + port;
@@ -10138,7 +10167,10 @@ btn_disabled.onclick = async () => {
       const label = usb ? (device.router ? '经 USB 路由器发现' : 'USB 邻居') : wifi ? 'Wi-Fi 邻居' : '接入方式未确认';
       device.source = label + '（' + device.port + '）';
     }
-    return Array.from(devices.values()).sort((a, b) => a.mac.localeCompare(b.mac));
+    return {
+      devices: Array.from(devices.values()).sort((a, b) => a.mac.localeCompare(b.mac)),
+      mappings: Array.from(mappings.values()).sort((a, b) => a.suffix.localeCompare(b.suffix)),
+    };
   };
 
   const showPolicyStatus = async (opener) => {
@@ -10422,9 +10454,9 @@ btn_disabled.onclick = async () => {
       try {
         const text = await readClientListText();
         if (get('#mm_policy_traffic_mode').value !== 'tproxy') return;
-        const devices = readClientDevices(text);
+        const { devices, mappings } = readClientDevices(text);
         resetChildren(box);
-        if (devices.length == 0) {
+        if (!devices.length && !mappings.length) {
           setText(box, '未扫描到网络邻居。设备产生流量后可能出现在列表中。');
           return;
         }
@@ -10451,6 +10483,72 @@ btn_disabled.onclick = async () => {
             return true;
           });
         };
+        const appendIpRow = (list, ip, linkLocal = false, label = '') => {
+          const ipRow = document.createElement('div');
+          ipRow.className = 'kp-ip' + (linkLocal ? ' kp-link-local' : '');
+          const ipEl = document.createElement('span');
+          ipEl.className = 'kp-ip-addr';
+          ipEl.textContent = ip;
+          if (label) {
+            const mappingLabel = document.createElement('span');
+            mappingLabel.className = 'kp-client-tag';
+            mappingLabel.textContent = label;
+            ipRow.appendChild(mappingLabel);
+          }
+          const ipNote = document.createElement('span');
+          ipNote.className = 'kp-ip-note';
+          ipNote.dataset.noteFor = ip.toUpperCase();
+          const noteBtn = document.createElement('button');
+          noteBtn.className = 'kp-note-btn';
+          noteBtn.textContent = '备注';
+          noteBtn.onclick = () => editDeviceNote(ip, noteBtn);
+          ipRow.appendChild(ipEl);
+          ipRow.appendChild(ipNote);
+          ipRow.appendChild(noteBtn);
+          if (!linkLocal) {
+            const addIp = document.createElement('button');
+            addIp.className = 'add_ip';
+            addIp.dataset.ip = ip;
+            addIp.textContent = '添加 IP';
+            addIp.onclick = () => appendDeviceBypassValue(ip);
+            ipRow.appendChild(addIp);
+          }
+          if (!linkLocal && ip.includes(':') && !/^f[cd]/i.test(ip)) {
+            const suffix = extractIpv6SuffixCandidate(ip);
+            if (suffix) {
+              const addSuffix = document.createElement('button');
+              addSuffix.type = 'button';
+              addSuffix.className = 'add_suffix';
+              addSuffix.title = `按固定后缀 ${suffix} 绕过，前缀变化时自动补全`;
+              addSuffix.textContent = '按后缀';
+              addSuffix.addEventListener('click', () => appendDeviceBypassValue(suffix));
+              ipRow.appendChild(addSuffix);
+            }
+          }
+          list.appendChild(ipRow);
+        };
+        if (mappings.length) {
+          const section = document.createElement('section');
+          section.className = 'kp-client kp-snat-mappings';
+          const title = document.createElement('div');
+          title.className = 'kp-card-title';
+          title.textContent = '固定 IPv6 SNAT 映射';
+          section.setAttribute('aria-label', title.textContent);
+          const hint = document.createElement('p');
+          hint.className = 'kp-mini';
+          hint.textContent = '这些是路由器的对外地址。终端在线状态以路由器的接入列表为准。';
+          const list = document.createElement('div');
+          list.className = 'kp-ip-list';
+          mappings.forEach(({ ip, label }) => appendIpRow(list, ip, false, label));
+          section.appendChild(title);
+          section.appendChild(hint);
+          section.appendChild(list);
+          box.appendChild(section);
+        }
+        if (!devices.length) {
+          syncNotes();
+          return;
+        }
         const summary = document.createElement('div');
         summary.className = 'kp-scan-summary';
         const totalIps = devices.reduce((sum, device) => sum + device.ips.length, 0);
@@ -10498,48 +10596,9 @@ btn_disabled.onclick = async () => {
           const list = document.createElement('div');
           list.className = 'kp-ip-list';
           const linkLocalRows = [];
-          const appendIpRow = (ip, linkLocal) => {
-            const ipRow = document.createElement('div');
-            ipRow.className = 'kp-ip' + (linkLocal ? ' kp-link-local' : '');
-            const ipEl = document.createElement('span');
-            ipEl.className = 'kp-ip-addr';
-            ipEl.textContent = ip;
-            const ipNote = document.createElement('span');
-            ipNote.className = 'kp-ip-note';
-            ipNote.dataset.noteFor = ip.toUpperCase();
-            const noteBtn = document.createElement('button');
-            noteBtn.className = 'kp-note-btn';
-            noteBtn.textContent = '备注';
-            noteBtn.onclick = () => editDeviceNote(ip, noteBtn);
-            ipRow.appendChild(ipEl);
-            ipRow.appendChild(ipNote);
-            ipRow.appendChild(noteBtn);
-            if (!linkLocal) {
-              const addIp = document.createElement('button');
-              addIp.className = 'add_ip';
-              addIp.dataset.ip = ip;
-              addIp.textContent = '添加 IP';
-              addIp.onclick = () => appendDeviceBypassValue(ip);
-              ipRow.appendChild(addIp);
-            }
-            if (!linkLocal && ip.includes(':') && !/^f[cd]/i.test(ip)) {
-              const suffix = extractIpv6SuffixCandidate(ip);
-              if (suffix) {
-                const addSuffix = document.createElement('button');
-                addSuffix.type = 'button';
-                addSuffix.className = 'add_suffix';
-                addSuffix.title = `按固定后缀 ${suffix} 绕过，前缀变化时自动补全`;
-                addSuffix.textContent = '按后缀';
-                addSuffix.addEventListener('click', () => appendDeviceBypassValue(suffix));
-                ipRow.appendChild(addSuffix);
-              }
-            }
-            list.appendChild(ipRow);
-            return ipRow;
-          };
           device.ips.forEach((ip) => {
             if (isLinkLocalAddress(ip)) linkLocalRows.push(ip);
-            else appendIpRow(ip, false);
+            else appendIpRow(list, ip);
           });
           if (linkLocalRows.length) {
             const toggle = document.createElement('button');
@@ -10550,7 +10609,7 @@ btn_disabled.onclick = async () => {
             toggle.onclick = () => {
               expanded = !expanded;
               Array.from(list.querySelectorAll('.kp-ip.kp-link-local')).forEach((node) => node.remove());
-              if (expanded) linkLocalRows.forEach((ip) => appendIpRow(ip, true));
+              if (expanded) linkLocalRows.forEach((ip) => appendIpRow(list, ip, true));
               toggle.textContent = expanded ? '收起链路本地地址' : label;
             };
             row.appendChild(head);

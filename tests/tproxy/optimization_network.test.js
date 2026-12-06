@@ -51,7 +51,7 @@ test('editing and clearing notes leave bypass membership unchanged; adding an ad
   let answer = 'phone';
   const edit = run(deviceNoteHelpers
     + slice('const appendDeviceBypassValue', "get('#mm_policy_scan_clients').onclick")
-    + slice('const editDeviceNote =', 'const summary = document.createElement')
+    + slice('const editDeviceNote =', 'const appendIpRow =')
     + '({edit:editDeviceNote,add:appendDeviceBypassValue})', {
     ...deviceNoteContext, state, deviceNotes: {}, get: () => textarea, escapeHtml: String, syncNotes() {},
     askText: async () => answer, runCriticalButtonOperation: async (label, button, busy, action) => action(),
@@ -79,7 +79,7 @@ test('editing and clearing notes leave bypass membership unchanged; adding an ad
 test('two open device editors preserve each other\'s notes and cleared values', async () => {
   let stored = {};
   const editor = answer => run(deviceNoteHelpers
-    + slice('const editDeviceNote =', 'const summary = document.createElement') + 'editDeviceNote', {
+    + slice('const editDeviceNote =', 'const appendIpRow =') + 'editDeviceNote', {
     ...deviceNoteContext, state: {}, deviceNotes: {}, escapeHtml: String, syncNotes() {},
     askText: async () => answer, runCriticalButtonOperation: async (label, button, busy, action) => action(),
     readPolicyState: async () => ({ deviceNotes: { ...stored } }),
@@ -406,7 +406,7 @@ test('device bypass parser rejects non-bypassable special IPv6 addresses', () =>
 
 test('neighbor scan distinguishes USB routers and Wi-Fi within the same bridge', () => {
   const parse = run(deviceNoteHelpers + slice('const isLinkLocalAddress =', 'const showPolicyStatus =') + 'readClientDevices', deviceNoteContext);
-  const devices = plain(parse([
+  const { devices } = plain(parse([
     'PORT br0 usb0 0x1',
     'PORT br0 wlan0 0x2',
     'FDB br0 AA:BB:CC:DD:EE:01 1',
@@ -428,6 +428,35 @@ test('neighbor scan distinguishes USB routers and Wi-Fi within the same bridge',
     { source: '接入方式未确认（br0）', ips: ['2408:1111::5'] },
     { source: 'USB 邻居（usb0）', ips: ['192.168.0.11'] },
   ]);
+});
+
+test('known SNAT aliases stay out of neighbors even when the bridge FDB entry expired', () => {
+  const parse = run(deviceNoteHelpers + slice('const isLinkLocalAddress =', 'const showPolicyStatus =') + 'readClientDevices', deviceNoteContext);
+  const inventory = [
+    'SNAT br0|aa:bb:cc:dd:ee:01|::249|手机 IPv6',
+    'PREFIX br0 2408:1111::1/64',
+    'PREFIX br0 2409:2222::1/64',
+  ];
+  const scan = plain(parse([...inventory,
+    '2409:2222::249 dev br0 lladdr aa:bb:cc:dd:ee:01 router STALE',
+    '2408:1111::249 dev br0 lladdr aa:bb:cc:dd:ee:01 router STALE',
+    '2408:3333::249 dev br0 lladdr aa:bb:cc:dd:ee:01 STALE',
+    '2408:1111::1234 dev br0 lladdr aa:bb:cc:dd:ee:01 REACHABLE',
+    '2408:1111::249 dev br1 lladdr aa:bb:cc:dd:ee:01 REACHABLE',
+  ].join('\n')));
+  assert.deepEqual(scan.mappings, [
+    { ip: '2409:2222::249', suffix: '::249', label: '手机 IPv6' },
+    { ip: '2408:1111::249', suffix: '::249', label: '手机 IPv6' },
+  ]);
+  assert.deepEqual(scan.devices.map(({ port, ips }) => ({ port, ips })), [
+    { port: 'br0', ips: ['2408:3333::249', '2408:1111::1234'] },
+    { port: 'br1', ips: ['2408:1111::249'] },
+  ]);
+  const differentMac = plain(parse([...inventory,
+    '2408:1111::249 dev br0 lladdr aa:bb:cc:dd:ee:02 REACHABLE',
+  ].join('\n')));
+  assert.deepEqual(differentMac.mappings, []);
+  assert.deepEqual(differentMac.devices[0].ips, ['2408:1111::249']);
 });
 
 test('ensurePolicyToolsScript ensures both compat backend and original service script', async () => {

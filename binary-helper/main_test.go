@@ -382,3 +382,44 @@ func TestReadLimitedAndTailFile(t *testing.T) {
 		t.Fatal("expected size limit error")
 	}
 }
+
+func TestRunNetworkStatusIncludesIPv6Probes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell scripts in PATH")
+	}
+	binDir := t.TempDir()
+	for name, script := range map[string]string{
+		"ip":        "#!/bin/sh\necho \"mock $1 rule\"\n",
+		"iptables":  "#!/bin/sh\necho \"v4 $*\"\n",
+		"ip6tables": "#!/bin/sh\necho \"v6 $*\"\n",
+	} {
+		p := filepath.Join(binDir, name)
+		if err := os.WriteFile(p, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origStdout := os.Stdout
+	os.Stdout = w
+	runNetworkStatus([]string{"--clash-dir", "/data/clash"})
+	_ = w.Close()
+	os.Stdout = origStdout
+	raw, err := io.ReadAll(r)
+	_ = r.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out textResult
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal: %v (%s)", err, raw)
+	}
+	for _, want := range []string{"[IPv4 firewall:", "[IPv6 firewall:", "[ip -4 rule]", "[ip -6 rule]", "v6 -t filter -S"} {
+		if !strings.Contains(out.Text, want) {
+			t.Fatalf("missing %q in output:\n%s", want, out.Text)
+		}
+	}
+}

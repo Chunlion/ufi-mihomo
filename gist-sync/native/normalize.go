@@ -201,12 +201,22 @@ func normalizeConfig(config map[string]any, options map[string]string, connected
 	out := clone(profiles[key]).(map[string]any)
 	for k, v := range source {
 		switch k {
-		case "bind-address", "allow-lan", "external-controller", "tproxy-port", "external-ui-name", "dns", "tun", "sniffer", "profile":
+		case "bind-address", "allow-lan", "external-controller", "tproxy-port",
+			"external-ui-name", "external-controller-tls", "external-controller-unix", "external-controller-pipe",
+			"interface-name", "routing-mark",
+			"dns", "tun", "sniffer", "profile":
 			continue
 		}
 		out[k] = clone(v)
 	}
 	applySourceNetwork(out, source)
+	if tun := obj(out["tun"]); tun != nil && has(tun, "mtu") {
+		mtu, err := strconv.ParseFloat(strings.TrimSpace(fmt.Sprint(tun["mtu"])), 64)
+		if err != nil || mtu != float64(int(mtu)) || mtu < 1280 || mtu > 65535 {
+			return nil, fail("invalid_tun_mtu")
+		}
+		tun["mtu"] = int(mtu)
+	}
 	for _, name := range []string{"port", "socks-port", "mixed-port"} {
 		if has(source, name) {
 			continue
@@ -249,6 +259,11 @@ func normalizeConfig(config map[string]any, options map[string]string, connected
 		}
 		obj(out["tun"])["stack"] = stack
 	}
+	if mode == "tun" && options["ipv6"] != "on" {
+		if tun := obj(out["tun"]); tun != nil {
+			delete(tun, "inet6-address")
+		}
+	}
 	for _, k := range []string{"proxies", "proxy-groups", "rules"} {
 		if has(out, k) {
 			if out[k] == nil {
@@ -285,7 +300,7 @@ func normalizeConfig(config map[string]any, options map[string]string, connected
 				delete(o, "interface-name")
 				delete(o, "routing-mark")
 			}
-			if k == "rule-providers" && p["type"] == "http" && !has(p, "proxy") {
+			if k == "rule-providers" && p["type"] == "http" && (!has(p, "proxy") || p["proxy"] == nil || strings.TrimSpace(fmt.Sprint(p["proxy"])) == "") {
 				p["proxy"] = "DIRECT"
 			}
 		}
@@ -304,6 +319,16 @@ func normalizeConfig(config map[string]any, options map[string]string, connected
 		}
 	}
 	out["x-f50-profile"] = "8.0.0-compat.2.3"
+	if mode == "tun" && options["ipv6"] == "on" && options["private_route_enabled"] == "on" {
+		addresses, err := stringList(obj(out["tun"])["inet6-address"])
+		if err != nil {
+			return nil, err
+		}
+		if len(addresses) == 0 {
+			addresses, _ = stringList(obj(obj(profiles["tun6"])["tun"])["inet6-address"])
+		}
+		connected = append(append([]string(nil), connected...), addresses...)
+	}
 	return applyPrivate(out, options, connected)
 }
 func prefix(s string) (netip.Prefix, error) {

@@ -156,7 +156,7 @@ test('TUN6 does not report readiness when rebuilt routing verification fails', (
 const tunRouteMock = `ip() {
   printf '%s\\n' "$*" >> "$CLASH_ROOT/ip-calls"
   case "$*" in
-    '-6 -o addr show dev KanoTun scope global')
+    '-6 -o addr show scope global')
       printf '%s\\n' '95: KanoTun inet6 fdfe:dcba:9876::1/126 scope global' '95: KanoTun inet6 fe80::1/64 scope link';;
     '-6 route replace fdfe:dcba:9876::1/126 dev KanoTun table 17667 proto 242')
       [ "\${ROUTE_FAIL:-0}" = 0 ] || return 7
@@ -399,4 +399,123 @@ echo "BOOT_SUCCESS_ATTEMPT=$n"
     assert.match(boot('transient').stdout, /F50_BOOT_SKIPPED=stopped/);
     assert.ok(!fs.existsSync(countFile));
   } finally { f.close(); }
+});
+
+test('IPv6 bypass suffix expansion skips deprecated/tentative, supports multiple prefixes, and falls back to a single bridge', () => {
+  const f = fixture();
+  try {
+    fs.mkdirSync(path.join(f.dir, 'sys/net/usb0'), { recursive: true });
+    fs.mkdirSync(path.join(f.dir, 'sys/net/br1/bridge'), { recursive: true });
+    fs.writeFileSync(path.join(f.dir, 'Policy/ipv6_bypass_suffixes.txt'), '::0248\n');
+    fs.writeFileSync(path.join(f.dir, 'Policy/device_bypass.txt'), '');
+    fs.writeFileSync(path.join(f.dir, 'bin/ip'), `#!/bin/sh
+case "$TEST_CASE" in
+  multi)
+    echo "36: br0 inet6 2408:1111:2222:3333::1/64 scope global deprecated"
+    echo "36: br0 inet6 2408:4444:5555:6666::1/64 scope global tentative"
+    echo "36: br0 inet6 2408:aaaa:bbbb:cccc::1/64 scope global"
+    echo "36: br0 inet6 2409:dddd:eeee:ffff::1/64 scope global"
+    ;;
+  bridge)
+    case "$*" in
+      '-6 route show table all') echo 'default dev rmnet0';;
+      '-6 -o addr show dev br1 scope global') echo "37: br1 inet6 2408:9999:8888:7777::1/64 scope global";;
+    esac
+    ;;
+esac
+`);
+    fs.chmodSync(path.join(f.dir, 'bin/ip'), 0o755);
+    const expand = 'f50_expand_ipv6_bypass_suffixes ' + quote(f.dir);
+    const run = (testCase, snippet, command = expand) => spawnSync('sh', ['-s'], {
+      encoding: 'utf8',
+      env: { ...process.env, TEST_CASE: testCase, CLASH_ROOT: f.dir, PATH: `${path.join(f.dir, 'bin')}:${process.env.PATH}` },
+      input: `${snippet}\n${command}\n`,
+      timeout: 10000,
+    });
+    const multi = run('multi', helpers);
+    assert.equal(multi.status, 0, multi.stderr);
+    const bypassMulti = f.read('Policy/device_bypass.txt');
+    assert.doesNotMatch(bypassMulti, /2408:1111:2222:3333|2408:4444:5555:6666/);
+    assert.match(bypassMulti, /^2408:aaaa:bbbb:cccc::248 # kano-v6-suffix$/m);
+    assert.match(bypassMulti, /^2409:dddd:eeee:ffff::248 # kano-v6-suffix$/m);
+
+    const patchedHelpers = helpers.replace('/sys/class/net/*/bridge', `${f.dir.replace(/\\/g, '/')}/sys/net/*/bridge`);
+    const bridge = run('bridge', patchedHelpers);
+    assert.equal(bridge.status, 0, bridge.stderr);
+    const bypassBridge = f.read('Policy/device_bypass.txt');
+    assert.match(bypassBridge, /^2408:9999:8888:7777::248 # kano-v6-suffix$/m);
+
+    fs.writeFileSync(path.join(f.dir, 'bin/sleep'), '#!/bin/sh\necho waited >> "$CLASH_ROOT/boot-waits"\n', { mode: 0o755 });
+    const service = path.join(f.dir, 'service');
+    fs.writeFileSync(service, '#!/bin/sh\necho BOOT_STARTED\n');
+    const boot = run('bridge', patchedHelpers, 'F50_BOOT_WAIT_MAX=12 f50_retry_boot_service ' + quote(service) + ' boot');
+    assert.equal(boot.status, 0, boot.stderr);
+    assert.match(boot.stdout, /^BOOT_STARTED$/m);
+    assert.ok(!fs.existsSync(path.join(f.dir, 'boot-waits')), 'ready fallback bridge should avoid waiting');
+  } finally { f.close(); }
+});
+
+test('IPv6 TUN return-route repair waits for KanoTun to appear and ignores other interfaces', () => {
+  const f = tunFixture(0, 'v1.19.32', 'system');
+  try {
+    const countFile = path.join(f.dir, 'addr-polls');
+    fs.writeFileSync(path.join(f.dir, 'bin/sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const delayedIp = `ip() {
+  printf '%s\\n' "$*" >> "$CLASH_ROOT/ip-calls"
+  case "$*" in
+    '-6 -o addr show scope global')
+      n=$(($(cat ${quote(countFile)} 2>/dev/null || echo 0) + 1))
+      echo "$n" > ${quote(countFile)}
+      printf '%s\\n' '12: br0 inet6 fd00::1/64 scope global'
+      if [ "$n" -ge 2 ]; then printf '%s\\n' '95: KanoTun inet6 fdfe:dcba:9876::1/126 scope global'; fi;;
+    '-6 route replace fdfe:dcba:9876::1/126 dev KanoTun table 17667 proto 242')
+      echo 'fdfe:dcba:9876::/126 dev KanoTun proto 242 metric 1024' > "$CLASH_ROOT/return-route";;
+    *) return 9;;
+  esac
+}`;
+    const result = spawnSync('sh', ['-s'], {
+      encoding: 'utf8',
+      env: { ...process.env, CLASH_ROOT: f.dir, PATH: `${path.join(f.dir, 'bin')}:${process.env.PATH}` },
+      input: `${tunHelpers}\n${delayedIp}\nf50_prepare_tun_stack policy apply\n`,
+      timeout: 10000,
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(Number(fs.readFileSync(countFile, 'utf8')), 2);
+    assert.match(f.read('ip-calls'), /route replace fdfe:dcba:9876::1\/126/);
+    assert.doesNotMatch(f.read('ip-calls'), /route replace fd00::1\/64/);
+  } finally { f.close(); }
+});
+
+test('f50_table_absent recognizes ip6tables initialization and missing module errors', () => {
+  const netHelpers = vm.runInNewContext(
+    source.slice(source.indexOf('function buildF50NetworkHelpers()'), source.indexOf('function buildF50Tun6CompatFunctions()')) + '\nbuildF50NetworkHelpers()',
+    { F50_PORTS: { tproxy: 7892, mixed: 7890, dns: 1053 } }
+  );
+  for (const [errText, expectedStatus] of [
+    ["can't initialize ip6tables table `nat': Table does not exist", 0],
+    ['ip6tables: No such file or directory', 0],
+    ['ip6tables: Protocol not supported', 0],
+    ["can't initialize ip6tables table 'nat': Permission denied", 1],
+    ['timeout: failed to run ip6tables: No such file or directory', 1],
+    ['xtables lock is busy', 1],
+  ]) {
+    const result = spawnSync('sh', ['-s'], {
+      encoding: 'utf8',
+      input: `${netHelpers}\nf50_table_absent ${quote(errText)}\n`,
+      timeout: 10000,
+    });
+    assert.equal(result.status, expectedStatus, errText + ': ' + result.stderr);
+  }
+});
+
+test('syncConfigIpv6Preference toggles fallback IPv6 default-nameservers safely', () => {
+  const fn = vm.runInNewContext(
+    source.slice(source.indexOf('function syncConfigIpv6Preference('), source.indexOf('\nasync function kprSaveNetworkState(')) + '\nsyncConfigIpv6Preference',
+    { f50IsPlainObject: value => Boolean(value && typeof value === 'object' && !Array.isArray(value)) }
+  );
+  const cfg = { ipv6: false, dns: { ipv6: false, 'default-nameserver': ['223.5.5.5', '119.29.29.29'] } };
+  fn(cfg, { ipv6: 'on' }, { force: true });
+  assert.deepEqual(Array.from(cfg.dns['default-nameserver']), ['223.5.5.5', '119.29.29.29', '2400:3200::1', '2402:4e00::']);
+  fn(cfg, { ipv6: 'off' }, { force: true });
+  assert.deepEqual(Array.from(cfg.dns['default-nameserver']), ['223.5.5.5', '119.29.29.29']);
 });

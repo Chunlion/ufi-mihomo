@@ -219,7 +219,7 @@ function createPrivateRouteLogic() {
     for (const key of F50_ORIGINAL_MANAGED_KEYS) out[key] = clone(profile[key]);
   } else {
     for (const key of Object.keys(source)) {
-      if (F50_ORIGINAL_MANAGED_KEYS.includes(key) || ['dns', 'tun', 'sniffer', 'profile', 'external-ui-name'].includes(key)) continue;
+      if (F50_ORIGINAL_MANAGED_KEYS.includes(key) || ['dns', 'tun', 'sniffer', 'profile', 'external-ui-name', 'external-controller-tls', 'external-controller-unix', 'external-controller-pipe', 'interface-name', 'routing-mark'].includes(key)) continue;
       out[key] = clone(source[key]);
     }
   }
@@ -250,6 +250,14 @@ function createPrivateRouteLogic() {
     if (!f50IsPlainObject(out.dns)) throw new Error('dns must be a mapping');
   }
   if (mode === 'tun') out.tun.stack = f50TunStack(options);
+  if (mode === 'tun' && options.ipv6 !== 'on' && f50IsPlainObject(out.tun)) {
+    delete out.tun['inet6-address'];
+  }
+  if (f50IsPlainObject(out.tun) && own(out.tun, 'mtu')) {
+    const mtu = Number(out.tun.mtu);
+    if (!Number.isInteger(mtu) || mtu < 1280 || mtu > 65535) throw new Error('tun.mtu 需为 1280~65535 的整数');
+    out.tun.mtu = mtu;
+  }
   if (own(out,'proxies') && !Array.isArray(out.proxies)) throw new Error('proxies must be a list');
   if (!own(out,'proxies')) out.proxies = [];
   if (own(out,'proxy-groups') && !Array.isArray(out['proxy-groups'])) throw new Error('proxy-groups must be a list');
@@ -262,7 +270,7 @@ function createPrivateRouteLogic() {
   for(const key of ['proxy-providers','rule-providers']) for(const provider of Object.values(out[key]||{})) {
     if(provider && typeof provider==='object'){
       if(provider.override){delete provider.override['interface-name'];delete provider.override['routing-mark'];}
-      if(!preserveConfig && key==='rule-providers' && provider.type==='http')provider.proxy='DIRECT';
+      if(!preserveConfig && key==='rule-providers' && provider.type==='http' && !String(provider.proxy ?? '').trim())provider.proxy='DIRECT';
     }
   }
   for (const name of ['cn_domain', 'private_domain', 'add_direct_domain']) {

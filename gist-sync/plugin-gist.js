@@ -100,7 +100,6 @@ printf '\\nF50_GIST_END_${tag}=%s\\n' "$rc"
   }
 
   const F50_GIST_MESSAGES = {
-    subscription_settings_invalid:'无法读取自动更新与备用节点设置。',
     subscription_conversion_failed:'节点内容无法转换，请检查格式。',
     subscription_empty:'订阅没有可用节点。',
     subscription_managed_by_gist:'当前配置由 Gist 管理，使用 Gist 自动同步。',
@@ -203,7 +202,11 @@ fi`,8000);
     const read = await readYamlObject(CLASH_CONFIG, 'config.yaml');
     if (!read.ok) throw Error(read.message || '读取配置失败');
     if (read.value['x-f50-gist-sync'] === true || (st.ok && st.state?.applied?.config && st.state.applied.config === st.currentFingerprint?.config)) {
-      if (window.confirm('Gist 同步不可用。退出 Gist 管理并保留当前配置，继续普通订阅操作？')) {
+      const leaveMsg = 'Gist 同步不可用。退出 Gist 管理并保留当前配置，继续普通订阅操作？';
+      const confirmed = typeof confirmWithDialog === 'function' && typeof activeUiConfirm === 'function'
+        ? await confirmWithDialog('mm_gist_leave_confirm', 'Gist 同步不可用', (typeof escapeHtml === 'function' ? escapeHtml : String)(leaveMsg), leaveMsg, '退出并继续', '取消')
+        : window.confirm(leaveMsg);
+      if (confirmed) {
         if (await f50GistLeave()) return null;
       }
       throw Error(f50GistMessage(st.ok ? 'component_version_mismatch' : st.code));

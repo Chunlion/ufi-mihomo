@@ -265,3 +265,46 @@ func TestFinalReviewConfigBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeStripsForbiddenTopKeysAndTunIpv6OnIPv4(t *testing.T) {
+	cfg := map[string]any{
+		"interface-name":          "eth0",
+		"routing-mark":            100,
+		"external-controller-tls": "0.0.0.0:9999",
+		"external-ui-name":        "zashboard",
+		"tun":                     map[string]any{"inet6-address": []any{"fd00::1/126"}, "mtu": 1450},
+		"rule-providers":          map[string]any{"blank": map[string]any{"type": "http", "proxy": "   "}},
+	}
+	got, err := normalizeConfig(cfg, map[string]string{"traffic_mode": "tun", "ipv6": "off"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"interface-name", "routing-mark", "external-controller-tls", "external-ui-name"} {
+		if has(got, k) {
+			t.Fatalf("forbidden top key %q was retained", k)
+		}
+	}
+	if has(obj(got["tun"]), "inet6-address") {
+		t.Fatal("tun.inet6-address must be removed when IPv6 is off")
+	}
+	if obj(obj(got["rule-providers"])["blank"])["proxy"] != "DIRECT" {
+		t.Fatal("blank rule-provider proxy must default to DIRECT")
+	}
+	badMtu := map[string]any{"tun": map[string]any{"mtu": 900}}
+	if _, err := normalizeConfig(badMtu, map[string]string{"traffic_mode": "tun", "ipv6": "off"}, nil); err == nil {
+		t.Fatal("expected invalid tun.mtu error")
+	}
+}
+
+func TestNormalizeRejectsPrivateRouteOverlappingTunIPv6(t *testing.T) {
+	cfg := map[string]any{
+		"tun": map[string]any{"inet6-address": []any{"fd00:1234::1/126"}},
+	}
+	opts := map[string]string{
+		"traffic_mode": "tun", "ipv6": "on", "private_route_enabled": "on",
+		"private_route_cidrs": "fd00:1234::/126", "private_route_policy": "Proxy",
+	}
+	if _, err := normalizeConfig(cfg, opts, []string{"192.168.0.1/24"}); code(err) != "private_route_connected_overlap" {
+		t.Fatalf("expected a TUN overlap, got %v", err)
+	}
+}

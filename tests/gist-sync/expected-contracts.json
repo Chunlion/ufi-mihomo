@@ -39,24 +39,28 @@
     "final_probe": {
       "before": "4d3f085d159b904414fbad53f04b5bda9465aaf1e3ab7fd1b76f7efbbb79f966",
       "after": "c7e56999b8998b29337d26afdc01759443f9f54c0313b8103a9143066ab66d95"
+    },
+    "table_absent": {
+      "before": "741da00352226f08e30426fa1765aafde9a9a920c37f0a6874630d66431da2a6",
+      "after": "f24127676c0882978b3f7228ac09897c375e914a8b1f1ea6071484e691cba5ae"
     }
   },
   "operations": {
     "inspect": {
       "before": "a16eb3d7e45f1874a5559f7b8d3646629d5c9eeb0fc67ba50ab0105b52dfb7c8",
-      "after": "5e39c8c6b731f0e2d234bf86718aa4219b56262708bfe3015687b4c57a3b26a6"
+      "after": "5fb847c7de6d69f321e07600663b2a4f660168eb8e404fbe14bdeef58cf2b485"
     },
     "cleanup": {
       "before": "f49d8fbbd313ba4e77cc97bffd269d516ac2625583f07261fa7cf281f62afbb2",
-      "after": "edc00512028a9f201d8361d19626c4ccdca0cd2fe5fadaf6f2b62249a957caf7"
+      "after": "8e0d20afaaa7e8257c6564becbb75a73cf4e12090c5c7400353890c8819f9f29"
     },
     "final": {
       "before": "b42c7d9ba116c2aba0c4a043b6b9b16d8a10464ea4895719faf8781b5d2df1e0",
-      "after": "1c6cc4368092c899a6ef0fb277688df203eade010bfcd0f9083b8b38ea32cc3b"
+      "after": "c11b69a207514d4483791e5f054eba3afd1ea47759b399c3435abcd4148f3733"
     },
     "uninstall": {
       "before": "7e7378f896aaf8b8b504fddabd8d0fc8a0ee13d8f1889af6458c907831f89827",
-      "after": "d0b4290bb0e90408b021cdda3750e71d56b640179a44afeb11edacad10b6ba3e"
+      "after": "45c39f2fa08051d4a8c6e24273c40d61811a9e7c056f4735a16c98f7d0a2bfc6"
     }
   },
   "labels": {

@@ -391,3 +391,76 @@ test('network dialog validates bypass list before saving notes and retains input
   assert.equal(get('#mm_policy_device').value, '192.168.0.5 # workstation');
   assert.equal(get('#mm_policy_traffic_mode').value, 'tun');
 });
+
+test('device bypass parser rejects non-bypassable special IPv6 addresses', () => {
+  const parser = run(deviceNoteHelpers + 'normalizeDeviceBypassText', deviceNoteContext);
+  const bad = ['::', '::1', 'fe80::1', 'ff02::1', '::ffff:192.168.0.1', '::0:ffff:c0a8:1'];
+  for (const addr of bad) {
+    const out = parser(addr);
+    assert.equal(out.invalid.length, 1, `expected ${addr} to be rejected`);
+  }
+  const good = parser('2408:8444::2\n::0248');
+  assert.equal(good.invalid.length, 0);
+  assert.equal(good.text, '2408:8444::2\n::248\n');
+});
+
+test('client scan excludes loopback, TUN, and cellular uplink interfaces', async () => {
+  const scan = run(deviceNoteHelpers + slice('const readClientListText =', 'const isLinkLocalAddress =') + 'readClientListText', {
+    ...deviceNoteContext,
+    runShellWithRoot: async () => ({
+      success: true,
+      content: [
+        'IP MAC SOURCE',
+        '192.168.0.10 aa:bb:cc:dd:ee:01 arp',
+        '10.0.0.2 dev lo lladdr 00:00:00:00:00:00 PERMANENT',
+        'fe80::1 dev KanoTun lladdr 02:00:00:00:00:01 REACHABLE',
+        '2408:1111::2 dev rmnet_data0 lladdr aa:bb:cc:dd:ee:02 STALE',
+        '2408:1111::3 dev br0 lladdr aa:bb:cc:dd:ee:03 REACHABLE',
+      ].join('\n'),
+    }),
+  });
+  const list = await scan();
+  assert.match(list, /192\.168\.0\.10 AA:BB:CC:DD:EE:01 arp/);
+  assert.match(list, /2408:1111::3 AA:BB:CC:DD:EE:03 neigh/);
+  assert.doesNotMatch(list, /10\.0\.0\.2|fe80::1|2408:1111::2/);
+});
+
+test('ensurePolicyToolsScript ensures both compat backend and original service script', async () => {
+  const calls = [];
+  const fn = run(slice('const ensurePolicyToolsScript =', 'const readPolicyState =') + 'ensurePolicyToolsScript', {
+    ensureCompatBackend: async () => { calls.push('compat'); return true; },
+    ensureOriginalSubscriptionService: async () => { calls.push('service'); return true; },
+  });
+  assert.equal(await fn(), true);
+  assert.deepEqual(calls, ['compat', 'service']);
+});
+
+test('kprReadConnected includes KanoTun IPv6 prefix so overlapping private CIDR is rejected', async () => {
+  const readConnected = run(slice('async function kprReadConnected(', '\nasync function kprShapeRuntimeConfig(') + 'kprReadConnected', {
+    F50_FIXED_PROFILES: current.profiles,
+    runShellWithRoot: async () => ({
+      success: true,
+      content: '2: br0 inet 192.168.0.1/24\n95: KanoTun inet6 fdfe:dcba:9876::1/126\n',
+    }),
+  });
+  const options = { traffic_mode: 'tun', ipv6: 'on', tun_stack: 'mixed', quic_block: 'off', dns_hijack: 'on', private_route_enabled: 'on', private_route_cidrs: 'fdfe:dcba:9876::/126', private_route_policy: 'PROXY' };
+  const connected = await readConnected({ tun: { device: 'KanoTun', 'inet6-address': ['fdfe:dcba:9876::1/126'] } }, options);
+  assert.equal(connected.some(item => item.iface === 'KanoTun' && item.cidr === 'fdfe:dcba:9876::1/126'), true);
+  assert.throws(() => current.runtime({ mode: 'rule', proxies: [{ name: 'node', type: 'ss', server: '1.1.1.1', port: 443 }], 'proxy-groups': [{ name: 'PROXY', type: 'select', proxies: ['node'] }], rules: ['MATCH,PROXY'] }, options, connected, false, current.fromOptions(options)), /直连网段.*重叠/);
+});
+
+test('forbidden top-level routing/controller keys are stripped and reported in both runtime modes', () => {
+  for (const preserve of [false, true]) {
+    const out = current.runtime({
+      proxies: [], 'proxy-groups': [], rules: ['MATCH,DIRECT'],
+      'interface-name': 'rmnet0', 'routing-mark': 42,
+      'external-controller-tls': '0.0.0.0:9999', 'external-controller-unix': '/tmp/clash.sock',
+      'external-controller-pipe': '\\\\.\\pipe\\clash', 'external-ui-name': 'custom',
+    }, { traffic_mode: 'tproxy', ipv6: 'off' }, [], preserve);
+    for (const key of ['interface-name', 'routing-mark', 'external-controller-tls', 'external-controller-unix', 'external-controller-pipe', 'external-ui-name']) {
+      assert.equal(out[key], undefined);
+      assert.ok(out['x-f50-overridden'].includes(key), `preserve=${preserve} missing notice for ${key}`);
+    }
+  }
+  assert.throws(() => current.runtime({ proxies: [], 'proxy-groups': [], rules: ['MATCH,DIRECT'], tun: { mtu: 900 } }, { traffic_mode: 'tun' }, [], true), /tun\.mtu/);
+});

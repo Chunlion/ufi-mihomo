@@ -375,37 +375,65 @@ func runNetworkStatus(args []string) {
 		name string
 		args []string
 	}
-	probes := []probe{{name: "ip", args: []string{"rule", "show"}}}
-	var firewallStart, firewallEnd int
-	if ipt := selectExecutable([]string{"iptables", "iptables-legacy", "iptables-nft", "/system/bin/iptables", "/system/xbin/iptables", "/vendor/bin/iptables"}); ipt != "" {
-		fmt.Fprintf(&b, "\n[IPv4 firewall: %s]\n", ipt)
-		firewallStart = len(probes)
+	probes := []probe{
+		{name: "ip", args: []string{"-4", "rule", "show"}},
+		{name: "ip", args: []string{"-6", "rule", "show"}},
+	}
+	ipt := selectExecutable([]string{"iptables", "iptables-legacy", "iptables-nft", "/system/bin/iptables", "/system/xbin/iptables", "/vendor/bin/iptables"})
+	var fw4Start, fw4End int
+	if ipt != "" {
+		fw4Start = len(probes)
 		for _, spec := range [][]string{{"-t", "mangle", "-S", "PREROUTING"}, {"-t", "mangle", "-S", "OUTPUT"}, {"-t", "nat", "-S"}} {
 			probes = append(probes, probe{name: ipt, args: spec})
 		}
-		firewallEnd = len(probes)
-	} else {
-		b.WriteString("\n[IPv4 firewall]\nunavailable\n")
+		fw4End = len(probes)
+	}
+	ip6t := selectExecutable([]string{"ip6tables", "ip6tables-legacy", "ip6tables-nft", "/system/bin/ip6tables", "/system/xbin/ip6tables", "/vendor/bin/ip6tables"})
+	var fw6Start, fw6End int
+	if ip6t != "" {
+		fw6Start = len(probes)
+		for _, spec := range [][]string{{"-t", "mangle", "-S", "PREROUTING"}, {"-t", "mangle", "-S", "OUTPUT"}, {"-t", "filter", "-S"}, {"-t", "nat", "-S"}} {
+			probes = append(probes, probe{name: ip6t, args: spec})
+		}
+		fw6End = len(probes)
 	}
 	requests := make([]commandRequest, len(probes))
 	for i, item := range probes {
 		requests[i] = commandRequest{name: item.name, args: item.args}
 	}
 	outputs := commandOutputBatch(2*time.Second, requests)
-	for _, out := range outputs[firewallStart:firewallEnd] {
-		if out != "" {
+	appendSection := func(title string, lines []string) {
+		b.WriteString("\n" + title + "\n")
+		wrote := false
+		for _, out := range lines {
+			if out == "" {
+				continue
+			}
 			b.WriteString(out)
 			if !strings.HasSuffix(out, "\n") {
 				b.WriteByte('\n')
 			}
+			wrote = true
+		}
+		if !wrote {
+			b.WriteString("none\n")
 		}
 	}
+	if ipt != "" {
+		appendSection(fmt.Sprintf("[IPv4 firewall: %s]", ipt), outputs[fw4Start:fw4End])
+	} else {
+		b.WriteString("\n[IPv4 firewall]\nunavailable\n")
+	}
+	if ip6t != "" {
+		appendSection(fmt.Sprintf("[IPv6 firewall: %s]", ip6t), outputs[fw6Start:fw6End])
+	} else {
+		b.WriteString("\n[IPv6 firewall]\nunavailable\n")
+	}
 	if out := outputs[0]; out != "" {
-		b.WriteString("\n[ip rule]\n")
-		b.WriteString(out)
-		if !strings.HasSuffix(out, "\n") {
-			b.WriteByte('\n')
-		}
+		appendSection("[ip -4 rule]", []string{out})
+	}
+	if out := outputs[1]; out != "" {
+		appendSection("[ip -6 rule]", []string{out})
 	}
 	if *logPath != "" {
 		b.WriteString("\n[log tail]\n")

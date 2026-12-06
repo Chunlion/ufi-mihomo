@@ -69,11 +69,12 @@ const F50_ORIGINAL_TUN_KEYS = [...new Set(Object.values(PROFILE_DELTA).flatMap((
 const CONTROLLED_TOP_KEYS = F50_ORIGINAL_MANAGED_KEYS;
 const CONTROLLED_DNS_KEYS = F50_ORIGINAL_DNS_KEYS;
 const CONTROLLED_TUN_KEYS = ['enable', 'device', 'auto-route', 'auto-redirect', 'strict-route', 'dns-hijack', 'stack'];
+const F50_FORBIDDEN_TOP_KEYS = ['external-controller-tls', 'external-controller-unix', 'external-controller-pipe', 'external-ui-name', 'interface-name', 'routing-mark'];
 // Service 恢复用户配置时不能反向覆盖的部分：受控键、插件元信息、以及由订阅/模板生成的节点、规则与来源。
 const F50_RESTORE_EXCLUDED_KEYS = [...new Set([
   ...CONTROLLED_TOP_KEYS,
-  'external-ui-name', 'external-controller-tls', 'external-controller-unix', 'external-controller-pipe',
-  'interface-name', 'routing-mark', 'secret', 'x-f50-profile', 'x-f50-gist-sync',
+  ...F50_FORBIDDEN_TOP_KEYS,
+  'secret', 'x-f50-profile', 'x-f50-gist-sync',
   'x-f50-provider-sources', 'x-kano-private-route',
   'proxies', 'proxy-groups', 'rules', 'proxy-providers', 'rule-providers',
   'dns', 'tun', 'sniffer', 'profile',
@@ -857,7 +858,7 @@ f50_restore_original_config() {
       ((select($uploaded) | pick(${JSON.stringify([...CONTROLLED_TOP_KEYS, 'secret', 'x-f50-profile'])})), select($uploaded | not))) |
     .dns = (($original.dns // $runtime.dns) * ($runtime.dns | pick(${JSON.stringify(F50_ORIGINAL_DNS_KEYS)}))) |
     .tun = (($runtime.tun // {}) + (($original.tun // {}) | omit(${JSON.stringify(CONTROLLED_TUN_KEYS)}))) |
-    del(."external-controller-tls", ."external-controller-unix", ."external-controller-pipe", ."external-ui-name", ."interface-name", ."routing-mark") |
+    del(${F50_FORBIDDEN_TOP_KEYS.map((key) => `.${JSON.stringify(key)}`).join(', ')}) |
     select(strenv(F50_CONFIG_SOURCE) == "subscription_original" or $uploaded)),
     (($original | omit(${JSON.stringify(F50_RESTORE_EXCLUDED_KEYS)})) as $user |
     ($runtime + $user) |
@@ -980,8 +981,8 @@ F50_SERVICE_TARGET=${service}
 [ -f "$F50_SERVICE_TARGET" ] && [ ! -L "$F50_SERVICE_TARGET" ] || { echo F50_ERROR=service_patch_unsafe; exit 1; }
 # All patch segments carry their final marker and the script still parses: nothing to rebuild.
 if grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$F50_SERVICE_TARGET" && grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=25' "$F50_SERVICE_TARGET" &&
-  grep -qx '# KANO_CURL_ABSOLUTE=1' "$F50_SERVICE_TARGET" && grep -qx '# KANO_TUN_IPV6_RETURN=3' "$F50_SERVICE_TARGET" &&
-  grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=1' "$F50_SERVICE_TARGET" &&
+  grep -qx '# KANO_CURL_ABSOLUTE=1' "$F50_SERVICE_TARGET" && grep -qx '# KANO_TUN_IPV6_RETURN=4' "$F50_SERVICE_TARGET" &&
+  grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_IPV6_DNS_SPLIT=10' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
   echo F50_SERVICE_PATCH_COMMITTED=1
   exit 0
@@ -1079,7 +1080,7 @@ awk -v functions="$FUNCTIONS" -v panel_guarded="$panel_guarded" -v panel_skip="$
 ${patchFinish}
 fi
 ${buildF50ServiceCurlPatchScript('"$SERVICE"')} || exit 1
-if ! grep -qx '# KANO_TUN_IPV6_RETURN=3' "$SERVICE"; then
+if ! grep -qx '# KANO_TUN_IPV6_RETURN=4' "$SERVICE"; then
 TMP="$SERVICE.tun6.$$"
 ${patchSetup}
 printf '%s' ${shellQuote(buildF50Tun6CompatFunctions())} > "$FUNCTIONS" || exit 1
@@ -1087,7 +1088,7 @@ awk -v functions="$FUNCTIONS" '
   /^f50_prepare_tun6_stack\\(\\) \\{/ { skipping=1 }
   /^f50_check_mips_version\\(\\) \\{/ { skipping=1 }
   skipping { if($0=="# KANO_TUN6_STACK_COMPAT=1" || $0=="# KANO_TUN_STACK_COMPAT=1") skipping=0; next }
-  $0 == "# KANO_TUN_AUTO_MIPS=1" || $0 == "# KANO_TUN_IPV6_RETURN=1" || $0 == "# KANO_TUN_IPV6_RETURN=2" || $0 == "# KANO_TUN_IPV6_RETURN=3" { next }
+  $0 == "# KANO_TUN_AUTO_MIPS=1" || $0 == "# KANO_TUN_IPV6_RETURN=1" || $0 == "# KANO_TUN_IPV6_RETURN=2" || $0 == "# KANO_TUN_IPV6_RETURN=3" || $0 == "# KANO_TUN_IPV6_RETURN=4" { next }
   $0 == "f50_prepare_tun6_stack \\"$action\\" || exit 1" || $0 == "    f50_finish_tun6_stack || exit 1" { next }
   $0 == "f50_check_tun_stack \\"$action\\" || exit 1" || $0 == "f50_prepare_tun_stack \\"$action\\" || exit 1" || $0 == "f50_prepare_tun_stack \\"$@\\" || exit 1" || $0 == "    f50_finish_tun_stack || exit 1" { next }
   $0 == "action=$1" { while ((getline line < functions) > 0) print line; close(functions); helpers++ }
@@ -1099,7 +1100,7 @@ awk -v functions="$FUNCTIONS" '
 ' "$SERVICE" > "$TMP" || exit 1
 ${patchFinish}
 fi
-if ! grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=1' "$SERVICE" ||
+if ! grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$SERVICE" ||
    ! grep -qx '# KANO_IPV6_DNS_SPLIT=10' "$SERVICE"; then
 TMP="$SERVICE.dns.$$"
 ${patchSetup}
@@ -1653,7 +1654,10 @@ f50_install_lock_idle() {
 }
 `; }
 function buildF50NetworkHelpers() { return `f50_table_absent() {
-  case "$1" in *'Table does not exist'*|*'table does not exist'*|*'Address family not supported'*|*'address family not supported'*|*'FIB table does not exist'*) return 0 ;; esac
+  case "$1" in
+    *'Table does not exist'*|*'table does not exist'*|*'Address family not supported'*|*'address family not supported'*) return 0 ;;
+    ip6tables*:*'No such file or directory'*|ip6tables*:*'Protocol not supported'*) return 0 ;;
+  esac
   return 1
 }
 f50_save() {
@@ -1837,6 +1841,11 @@ f50_drop_detached_tun_rules() {
 ${dnsCompat}`; }
 function buildF50Tun6CompatFunctions() {
   const [major, minor, patch] = F50_MIPS_MIN_VERSION.split('.').map(Number);
+  // Notes: f50_load_tun_state reads traffic_mode/ipv6/tun_stack once for reuse;
+  // f50_prepare_tun_stack re-resolves F50_TUN_ROOT for standalone calls and
+  // restores the selected stack when the legacy controller writes mixed;
+  // f50_finish_tun_stack re-runs policy/route hooks after TUN reload;
+  // f50_tun6_return_route reloads state when invoked before f50_check_tun_stack.
   return `f50_check_mips_version() {
   mips_root=${F50_ROOT_FALLBACK}
   mips_banner=$("$mips_root/Proxy/Clash.Core" -v 2>&1) || { echo F50_ERROR=mips_core_version_unavailable; return 2; }
@@ -1851,7 +1860,6 @@ f50_load_tun_state() {
   F50_TUN_FILE="$F50_TUN_ROOT/Policy/options.conf"
   F50_TUN_MODE=''; F50_TUN_IPV6=''; F50_TUN_STACK=''
   [ -r "$F50_TUN_FILE" ] || return 1
-  # 一次读完三个字段，后续函数复用这些变量，避免反复读 options.conf。
   f50_tun_lines=$(awk '/^(traffic_mode|ipv6|tun_stack)=/' "$F50_TUN_FILE" 2>/dev/null)
   while IFS='=' read -r f50_tun_key f50_tun_value; do
     case "$f50_tun_key" in
@@ -1884,7 +1892,6 @@ f50_check_tun_stack() {
   esac
 }
 f50_prepare_tun_stack() {
-  # 不依赖 f50_check_tun_stack 留下的全局变量，单独调用时也能拿到正确根目录。
   F50_TUN_ROOT=${F50_ROOT_FALLBACK}
   case "$1:$2" in
     policy:apply|policy:boot-apply|policy:verify) f50_tun6_return_route "$2"; return $?;;
@@ -1897,7 +1904,6 @@ f50_prepare_tun_stack() {
   }
   F50_TUN_STACK="$F50_SELECTED_TUN_STACK" "$tun6_yq" eval -e '.tun.stack == strenv(F50_TUN_STACK)' "$tun6_cfg" >/dev/null 2>&1 && return 0
   tun6_candidate="$tun6_cfg.tun6.$$"
-  # The legacy controller always writes mixed; restore the selected stack before reload.
   F50_TUN_STACK="$F50_SELECTED_TUN_STACK" "$tun6_yq" eval -P -o=yaml -I=2 '.tun.stack = strenv(F50_TUN_STACK)' "$tun6_cfg" > "$tun6_candidate" &&
     "$F50_TUN_ROOT/Proxy/Clash.Core" -t -d "$F50_TUN_ROOT/Proxy" -f "$tun6_candidate" >/dev/null 2>&1 &&
     chmod 600 "$tun6_candidate" && mv -f "$tun6_candidate" "$tun6_cfg" || {
@@ -1907,7 +1913,6 @@ f50_prepare_tun_stack() {
 }
 f50_finish_tun_stack() {
   [ -n "$F50_SELECTED_TUN_STACK" ] || return 0
-  # Reloading a TUN recreates its interface and removes controller-owned routes.
   f50_run_controller policy apply || { echo F50_ERROR=tun_policy_apply_failed; return 1; }
   f50_tun6_return_route apply || { echo F50_ERROR=tun_return_route_apply_failed; return 1; }
   f50_run_controller policy verify || { echo F50_ERROR=tun_policy_verify_failed; return 1; }
@@ -1915,13 +1920,17 @@ f50_finish_tun_stack() {
   echo F50_TUN_STACK_READY="$F50_SELECTED_TUN_STACK"
 }
 f50_tun6_return_route() {
-  # 这里可能先于 f50_check_tun_stack 被调用，需要自行读取策略状态。
   [ -n "$F50_TUN_FILE" ] || f50_load_tun_state || return 0
   [ "$F50_TUN_MODE" = tun ] && [ "$F50_TUN_IPV6" = on ] || return 0
   case "$F50_TUN_STACK" in mixed|system) ;; *) return 0;; esac
   # Android policy routing otherwise sends the system stack's SYN-ACK to the cellular interface.
-  tun6_addresses=$(ip -6 -o addr show dev KanoTun scope global) || { echo F50_ERROR=tun6_address_query_failed; return 1; }
-  tun6_prefixes=$(printf '%s\\n' "$tun6_addresses" | awk '$3=="inet6" && $4 ~ /^[0-9a-fA-F:]+\\/[0-9]+$/ && $4 !~ /^[fF][eE]80:/ && !seen[$4]++ {print $4}') || { echo F50_ERROR=tun6_address_parse_failed; return 1; }
+  tun6_waited=0
+  while :; do
+    tun6_addresses=$(ip -6 -o addr show scope global) || { echo F50_ERROR=tun6_address_query_failed; return 1; }
+    tun6_prefixes=$(printf '%s\\n' "$tun6_addresses" | awk '$2=="KanoTun" && $3=="inet6" && $4 ~ /^[0-9a-fA-F:]+\\/[0-9]+$/ && $4 !~ /^[fF][eE]80:/ && !seen[$4]++ {print $4}') || { echo F50_ERROR=tun6_address_parse_failed; return 1; }
+    if [ -n "$tun6_prefixes" ] || [ "$1" = verify ] || [ "$tun6_waited" -ge 2 ]; then break; fi
+    sleep 1; tun6_waited=$((tun6_waited + 1))
+  done
   [ -n "$tun6_prefixes" ] || { echo F50_ERROR=tun6_address_missing; return 1; }
   for tun6_prefix in $tun6_prefixes; do
     if [ "$1" = verify ]; then
@@ -1940,7 +1949,7 @@ f50_tun6_return_route() {
 }
 # KANO_TUN_STACK_COMPAT=1
 # KANO_TUN_AUTO_MIPS=1
-# KANO_TUN_IPV6_RETURN=3
+# KANO_TUN_IPV6_RETURN=4
 `; }
 function buildF50Ipv6DnsCompatFunctions() { return `f50_disable_unsupported_ipv6_dns_hijack() {
   compat_options="${F50_ROOT_FALLBACK}/Policy/options.conf"
@@ -2044,15 +2053,29 @@ f50_ipv4_dns_rules() {
   fi
   echo F50_IPV4_DNS_VERIFIED=1
 }
+f50_ipv6_interface_addresses() {
+  ip -6 -o addr show dev "$1" scope global 2>/dev/null | awk '$3=="inet6"&&$4~/\\/64$/&&$0!~/(^|[[:space:]])(deprecated|tentative|dadfailed)([[:space:]]|$)/{a=$4;sub(/\\/.*/,"",a);if(a~/^[0-9a-fA-F:]+$/&&tolower(a)!~/^(fe[89ab]|fc|fd|ff|::)/&&!s[a]++)print a}'
+}
+f50_ipv6_lan_addresses() {
+  lan_addresses=$(f50_ipv6_interface_addresses br0)
+  if [ -n "$lan_addresses" ]; then printf '%s\\n' "$lan_addresses"; return; fi
+  lan_bridge=''
+  for lan_path in /sys/class/net/*/bridge; do
+    [ -d "$lan_path" ] || continue
+    lan_name=\${lan_path%/bridge}; lan_name=\${lan_name##*/}
+    case "$lan_name" in br0|KanoTun) continue ;; esac
+    [ -z "$lan_bridge" ] || return 0
+    lan_bridge=$lan_name
+  done
+  if [ -n "$lan_bridge" ]; then f50_ipv6_interface_addresses "$lan_bridge"; fi
+}
 f50_expand_ipv6_bypass_suffixes() {
   r=\${1:-${F50_ROOT_FALLBACK}}; sf="$r/Policy/ipv6_bypass_suffixes.txt"; bf="$r/Policy/device_bypass.txt"
   [ -f "$sf" ] && [ ! -L "$sf" ] || return 0
   [ ! -L "$bf" ] || { echo F50_ERROR=invalid_device_bypass_path; return 1; }
   sl=$(tr -d '\\r' < "$sf" 2>/dev/null | sed 's/#.*//;s/[[:space:]]//g;/^$/d')
   pa=""
-  if [ -n "$sl" ]; then
-    pa=$(ip -6 -o addr show dev br0 scope global 2>/dev/null | awk '$3=="inet6"&&$4~/\\/64$/{a=$4;sub(/\\/.*/,"",a);if(a~/^[0-9a-fA-F:]+$/&&tolower(a)!~/^(fe[89ab]|fc|fd|ff|::)/){print a;exit}}')
-  fi
+  if [ -n "$sl" ]; then pa=$(f50_ipv6_lan_addresses); fi
   if [ -z "$pa" ]; then
     if [ -f "$bf" ] && grep -q '#[[:space:]]*kano-v6-suffix[[:space:]]*$' "$bf" 2>/dev/null; then
       tf="$bf.sfx.$$"
@@ -2075,8 +2098,8 @@ f50_expand_ipv6_bypass_suffixes() {
       for(i=1;i<=8;i++){if(bl&&i==bs){o=o "::";i+=bl-1;continue};o=o (o==""||substr(o,length(o)-1)=="::"?"":":") sprintf("%x",a[i])}
       return o
     }
-    BEGIN{if(!e6(pa,p))exit 1}
-    /^::[0-9a-fA-F:]+$/{if(!e6($0,s)||s[1]||s[2]||s[3]||s[4]||(!s[5]&&!s[6]&&!s[7]&&s[8]<2))next;for(i=1;i<=4;i++)s[i]=p[i];ip=f6(s);if(!u[ip]++)print ip " # kano-v6-suffix"}
+    BEGIN{np=split(pa,plist,"\\n");pc=0;for(j=1;j<=np;j++){if(plist[j]=="")continue;if(!e6(plist[j],pt))exit 1;pc++;for(i=1;i<=4;i++)px[pc,i]=pt[i]}if(!pc)exit 1}
+    /^::[0-9a-fA-F:]+$/{if(!e6($0,s)||s[1]||s[2]||s[3]||s[4]||(!s[5]&&!s[6]&&!s[7]&&s[8]<2))next;for(j=1;j<=pc;j++){for(i=1;i<=4;i++)s[i]=px[j,i];ip=f6(s);if(!u[ip]++)print ip " # kano-v6-suffix"}}
   ') || { echo F50_ERROR=ipv6_bypass_suffix_expand_failed; return 1; }
   mkdir -p "$r/Policy" || return 1
   sb=""; [ -f "$bf" ] && sb=$(tr -d '\\r' < "$bf" | awk '!/#[[:space:]]*kano-v6-suffix[[:space:]]*$/&&!/^[[:space:]]*$/')
@@ -2091,18 +2114,20 @@ f50_retry_boot_service() (
   f50_boot_root=${F50_ROOT_FALLBACK}
   f50_boot_wait=\${F50_BOOT_WAIT_MAX:-$([ "$f50_boot_root" = /data/clash ] && echo 45 || echo 0)}
   f50_boot_max=\${F50_BOOT_MAX_ATTEMPTS:-$([ "$f50_boot_root" = /data/clash ] && echo 6 || echo 1)}
-  f50_boot_waited=0
-  while [ "$f50_boot_waited" -lt "$f50_boot_wait" ] && [ ! -f "$f50_boot_root/Policy/stopped" ]; do
-    { [ -r /proc/net/route ] && awk 'NR>1&&$2=="00000000"{f=1}END{exit !f}' /proc/net/route; } ||
-      ip -6 route show default 2>/dev/null | grep -q '^default ' && break
+  waited=0; wait_lan_v6=0; policy="$f50_boot_root/Policy"
+  if grep -q '^[[:space:]]*::' "$policy/ipv6_bypass_suffixes.txt" 2>/dev/null &&
+     awk '/^ipv6=on$/{v=1}/^traffic_mode=tproxy$/{t=1}END{exit !(v&&t)}' "$policy/options.conf" 2>/dev/null; then wait_lan_v6=1; fi
+  while [ "$waited" -lt "$f50_boot_wait" ] && [ ! -f "$policy/stopped" ]; do
+    if { [ -r /proc/net/route ] && awk 'NR>1&&$2=="00000000"{f=1}END{exit !f}' /proc/net/route; } || ip -6 route show table all 2>/dev/null | grep -qE '^default '; then
+      [ "$wait_lan_v6" = 0 ] || [ "$waited" -ge 12 ] || [ -n "$(f50_ipv6_lan_addresses)" ] && break
+    fi
     [ -r /proc/net/route ] || command -v ip >/dev/null 2>&1 || break
-    sleep 3
-    f50_boot_waited=$((f50_boot_waited + 3))
+    sleep 3; waited=$((waited + 3))
   done
   f50_boot_attempt=1
   export F50_BOOT_RETRY_ACTIVE=1
   while :; do
-    if [ -f "$f50_boot_root/Policy/stopped" ]; then
+    if [ -f "$policy/stopped" ]; then
       echo F50_BOOT_SKIPPED=stopped
       return 0
     fi
@@ -2161,7 +2186,7 @@ f50_run_controller() (
   case "$1:$2" in policy:verify) f50_ipv4_dns_rules verify;; *) f50_ipv4_dns_rules apply;; esac || exit 1
   echo F50_WARNING=ipv6_nat_unavailable_ipv4_dns_preserved
 )
-# KANO_IPV6_SUFFIX_LAN_ONLY=1
+# KANO_IPV6_SUFFIX_LAN_ONLY=2
 # KANO_IPV6_DNS_SPLIT=10
 `; }
 
@@ -3289,6 +3314,12 @@ function createPrivateRouteLogic() {
     for (const key of CONTROLLED_DNS_KEYS) merged[key] = clone(profileDns[key]);
     return merged;
   }
+  function normalizeTunMtu(tun) {
+    if (!own(tun, 'mtu')) return;
+    const mtu = Number(tun.mtu);
+    if (!Number.isInteger(mtu) || mtu < 1280 || mtu > 65535) throw new Error('tun.mtu 需为 1280~65535 的整数');
+    tun.mtu = mtu;
+  }
   function mergeTunValue(profileTun, userTun) {
     if (!userTun || typeof userTun !== 'object' || Array.isArray(userTun)) return clone(profileTun);
     const merged = mergePlain(profileTun, userTun);
@@ -3296,11 +3327,7 @@ function createPrivateRouteLogic() {
       if (own(profileTun, key)) merged[key] = clone(profileTun[key]);
       else delete merged[key];
     }
-    if (own(userTun, 'mtu')) {
-      const mtu = Number(userTun.mtu);
-      if (!Number.isInteger(mtu) || mtu < 1280 || mtu > 65535) throw new Error('tun.mtu 需为 1280~65535 的整数');
-      merged.mtu = mtu;
-    }
+    normalizeTunMtu(merged);
     return merged;
   }
   // 用户只写了一个端口时，插件补齐的另外两个默认监听器若撞车就关掉，并记入 overridden 让面板可见。
@@ -3349,7 +3376,8 @@ function createPrivateRouteLogic() {
         if (own(profile.tun, key)) out.tun[key] = clone(profile.tun[key]);
         else delete out.tun[key];
       }
-      for (const key of ['external-controller-tls', 'external-controller-unix', 'external-controller-pipe', 'external-ui-name', 'interface-name', 'routing-mark']) delete out[key];
+      normalizeTunMtu(out.tun);
+      for (const key of F50_FORBIDDEN_TOP_KEYS) delete out[key];
     } else {
       // 固定 profile 打底，用户显式写入的非受控键全部保留；
       // 缺失的键仍由 profile 补齐，因此默认行为与之前一致。
@@ -3358,7 +3386,7 @@ function createPrivateRouteLogic() {
         if (key === 'dns') { out.dns = mergeDnsValue(out.dns, source.dns); continue; }
         if (key === 'tun') { out.tun = mergeTunValue(out.tun, source.tun); continue; }
         if (key === 'sniffer' || key === 'profile') { out[key] = source[key] === null ? null : mergePlain(out[key], source[key]); continue; }
-        if (CONTROLLED_TOP_KEYS.includes(key) || key === 'external-ui-name') continue;
+        if (CONTROLLED_TOP_KEYS.includes(key) || F50_FORBIDDEN_TOP_KEYS.includes(key)) continue;
         Object.defineProperty(out, key, { value: clone(source[key]), enumerable: true, writable: true, configurable: true });
       }
       checkLocalPorts(out, profile, source, overridden);
@@ -3403,6 +3431,9 @@ function createPrivateRouteLogic() {
   }
   for (const key of CONTROLLED_TUN_KEYS) {
     if (own(source.tun || {}, key) && !equal(source.tun[key], (out.tun || {})[key])) overridden.push('tun.' + key);
+  }
+  for (const key of F50_FORBIDDEN_TOP_KEYS) {
+    if (own(source, key)) overridden.push(key);
   }
   if (overridden.length) out['x-f50-overridden'] = overridden;
   // 没有纠正项时必须清掉旧标记，否则上一轮的值会一直留在配置里让面板误报。
@@ -3458,6 +3489,12 @@ async function kprReadConnected(config = {}, options = {}) {
     return match ? { iface: match[1].split('@')[0], cidr: match[2] } : null;
   }).filter((item) => item && item.iface !== tun && !/^(Mihomo|Meta|utun\d*|tun\d*)$/i.test(item.iface));
   if (!addresses.length) throw new Error('未读取到网络接口');
+  if (options.traffic_mode === 'tun' && v6) {
+    const tunV6 = Array.isArray(config.tun && config.tun['inet6-address']) && config.tun['inet6-address'].length
+      ? config.tun['inet6-address']
+      : (F50_FIXED_PROFILES.tun6?.tun?.['inet6-address'] || []);
+    for (const cidr of tunV6) if (typeof cidr === 'string' && cidr.trim()) addresses.push({ iface: tun, cidr: cidr.trim() });
+  }
   return addresses;
 }
 
@@ -3550,6 +3587,14 @@ function syncConfigIpv6Preference(config, options = {}, { force = false } = {}) 
     if (config.dns == null || f50IsPlainObject(config.dns)) {
       config.dns = config.dns || {};
       config.dns.ipv6 = wantIpv6;
+      const dns4 = ['223.5.5.5', '119.29.29.29'];
+      const dns6 = ['2400:3200::1', '2402:4e00::'];
+      const cur = Array.isArray(config.dns['default-nameserver']) ? config.dns['default-nameserver'] : null;
+      if (wantIpv6 && cur && cur.length === 2 && cur[0] === dns4[0] && cur[1] === dns4[1]) {
+        config.dns['default-nameserver'] = [...dns4, ...dns6];
+      } else if (!wantIpv6 && cur && cur.length === 4 && cur[0] === dns4[0] && cur[1] === dns4[1] && cur[2] === dns6[0] && cur[3] === dns6[1]) {
+        config.dns['default-nameserver'] = [...dns4];
+      }
     }
   }
   if (options.traffic_mode === 'tun' && wantIpv6 && f50IsPlainObject(config.tun)) {
@@ -7189,11 +7234,8 @@ KANO_WRITE_CHECK_EOF
       return fail('normalize_runtime_object', e.message || String(e));
     }
 
-    let runtimeOptions = null;
-    if (generated) {
-      runtimeOptions = await kprReadOptions().catch(() => null);
-      if (runtimeOptions && typeof syncConfigIpv6Preference === 'function') syncConfigIpv6Preference(normalized.config, runtimeOptions, { force: true });
-    }
+    const runtimeOptions = await kprReadOptions().catch(() => null);
+    if (runtimeOptions && typeof syncConfigIpv6Preference === 'function') syncConfigIpv6Preference(normalized.config, runtimeOptions, { force: true });
 
     const write = await writeYamlObjectAtomic(CLASH_CONFIG, normalized.config, {
       label: 'config.yaml',
@@ -9213,7 +9255,13 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
           echo "CONFIG_IPV6=$cfg_v6"
           echo "CONFIG_DNS_LISTEN=$cfg_listen"
         fi
-        if ip -6 -o addr show dev KanoTun scope global 2>/dev/null | grep -q 'inet6 '; then
+        OPT_FILE=${shellQuote(typeof CLASH_POLICY_OPTIONS_FILE === 'string' ? CLASH_POLICY_OPTIONS_FILE : String(CLASH_CONFIG || '/data/clash/Proxy/config.yaml').replace(/\/Proxy\/[^/]+$/, '/Policy/options.conf'))}
+        opt_mode=$(sed -n 's/^traffic_mode=//p' "$OPT_FILE" 2>/dev/null | head -n 1 | tr -d '\\r ')
+        opt_v6=$(sed -n 's/^ipv6=//p' "$OPT_FILE" 2>/dev/null | head -n 1 | tr -d '\\r ')
+        opt_stack=$(sed -n 's/^tun_stack=//p' "$OPT_FILE" 2>/dev/null | head -n 1 | tr -d '\\r ')
+        if [ "$opt_mode" != tun ] || [ "$opt_v6" != on ] || { [ "$opt_stack" != mixed ] && [ "$opt_stack" != system ]; }; then
+          echo "TUN6_STATE=not_required"
+        elif ip -6 -o addr show dev KanoTun scope global 2>/dev/null | grep -q 'inet6 '; then
           if ip -6 route show table 17667 2>/dev/null | grep -qE 'dev KanoTun.*proto 242'; then
             echo "TUN6_STATE=ready"
           else
@@ -9493,6 +9541,13 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
     let shaped;
     try { shaped = await kprShapeRuntimeConfig(config, runtimeOptions); }
     catch (error) { if (errorToast) createToast(safeTextToHtml(error.message || String(error)), 'red', 9000); return false; }
+    if (!['subscription_original', 'uploaded_config'].includes(values.config_source)) {
+      const wantIpv6 = runtimeOptions.ipv6 === 'on';
+      const syncNotices = [];
+      if (Object.prototype.hasOwnProperty.call(read.value, 'ipv6') && typeof read.value.ipv6 === 'boolean' && read.value.ipv6 !== wantIpv6) syncNotices.push('ipv6');
+      if (isPlainYamlObject(read.value.dns) && Object.prototype.hasOwnProperty.call(read.value.dns, 'ipv6') && typeof read.value.dns.ipv6 === 'boolean' && read.value.dns.ipv6 !== wantIpv6) syncNotices.push('dns.ipv6');
+      if (syncNotices.length) shaped['x-f50-overridden'] = [...new Set([...(shaped['x-f50-overridden'] || []), ...syncNotices])];
+    }
     const write = JSON.stringify(shaped) === JSON.stringify(read.value)
       ? { ok: true }
       : await kprBaseWriteYamlObjectAtomic(CLASH_CONFIG, shaped, { label: 'config.yaml', backup: true, backupTag: 'f50_sanitize' });
@@ -9611,7 +9666,7 @@ btn_disabled.onclick = async () => {
 
 
 
-  const ensurePolicyToolsScript = async () => await ensureCompatBackend();
+  const ensurePolicyToolsScript = async () => (await ensureCompatBackend()) && (await ensureOriginalSubscriptionService());
 
   const parsePolicyOptionsText = (text='')=>{
  const options={traffic_mode:'',transparent:'on',ipv6:'off',tun_stack:'auto',quic_block:'off',dns_hijack:'on',dns_port:String(F50_PORTS.dns),tproxy_port:String(F50_PORTS.tproxy),proxy_group:'Proxy'};
@@ -9741,8 +9796,8 @@ btn_disabled.onclick = async () => {
     if (rawGroups.length < 1 || rawGroups.length > 4) return '';
     if (rawGroups.some((group) => !/^[0-9a-fA-F]{1,4}$/.test(group))) return '';
     const groups = rawGroups.map((group) => group.toLowerCase().replace(/^0+/, '') || '0');
-    if (groups[0] === 'ffff' && groups.length >= 2) return '';
     while (groups.length > 1 && groups[0] === '0') groups.shift();
+    if (groups[0] === 'ffff' && groups.length >= 2) return '';
     if (groups.every((group) => group === '0') || (groups.length === 1 && groups[0] === '1')) return '';
     return '::' + groups.join(':');
   };
@@ -9763,6 +9818,14 @@ btn_disabled.onclick = async () => {
     } catch (_) { return ''; }
   };
 
+  const isBypassableIpv6Address = (value = '') => {
+    const clean = String(value || '').trim().split('/')[0].toLowerCase();
+    if (!clean || !clean.includes(':')) return false;
+    if (clean === '::' || clean === '::1') return false;
+    if (/^(?:fe[89ab][0-9a-f]|ff[0-9a-f]{2}):/.test(clean)) return false;
+    if (/^::ffff:/.test(clean)) return false;
+    return true;
+  };
   // 旧版名单行内的备注在保存时迁入独立文件，地址是否绕过与备注分开维护。
   const deviceNoteText = (note = '') => String(note).replace(/[#\r\n]+/g, ' ').trim();
   const parseDeviceBypassLine = (line = '') => {
@@ -9770,7 +9833,8 @@ btn_disabled.onclick = async () => {
     const commentAt = text.indexOf('#');
     const address = (commentAt >= 0 ? text.slice(0, commentAt) : text).trim();
     const note = commentAt >= 0 ? deviceNoteText(text.slice(commentAt + 1)) : '';
-    const normalized = address ? (normalizeMac(address) || normalizeIpLike(address) || normalizeIpv6SuffixLike(address) || normalizeIpv6Like(address)) : '';
+    const ipv6Full = address ? normalizeIpv6Like(address) : '';
+    const normalized = address ? (normalizeMac(address) || normalizeIpLike(address) || normalizeIpv6SuffixLike(address) || (isBypassableIpv6Address(ipv6Full) ? ipv6Full : '')) : '';
     return { address, note, normalized };
   };
   const readDeviceBypassNotes = (value = '') => {
@@ -10023,7 +10087,9 @@ btn_disabled.onclick = async () => {
     const seen = new Set(), rows = ['IP MAC SOURCE'];
     for (const line of String(res.content || '').split('\n')) {
       if (/\b(?:FAILED|INCOMPLETE)\b/.test(line)) continue;
-      const parts = line.trim().split(/\s+/), macAt = parts.indexOf('lladdr');
+      const parts = line.trim().split(/\s+/), macAt = parts.indexOf('lladdr'), devAt = parts.indexOf('dev');
+      const iface = devAt >= 0 ? String(parts[devAt + 1] || '') : '';
+      if (iface && /^(?:lo|KanoTun|tun\d*|utun\d*|rmnet.*|ccmni.*|seth.*|dummy.*)$/i.test(iface)) continue;
       const ip = normalizeIpLike(parts[0]) || normalizeIpv6Like(parts[0]);
       const mac = normalizeMac(macAt >= 0 ? parts[macAt + 1] : parts[1]);
       if (!ip || !mac) continue;
@@ -10424,15 +10490,17 @@ btn_disabled.onclick = async () => {
             noteBtn.className = 'kp-note-btn';
             noteBtn.textContent = '备注';
             noteBtn.onclick = () => editDeviceNote(ip, noteBtn);
-            const addIp = document.createElement('button');
-            addIp.className = 'add_ip';
-            addIp.dataset.ip = ip;
-            addIp.textContent = '添加 IP';
-            addIp.onclick = () => appendDeviceBypassValue(ip);
             ipRow.appendChild(ipEl);
             ipRow.appendChild(ipNote);
             ipRow.appendChild(noteBtn);
-            ipRow.appendChild(addIp);
+            if (!linkLocal) {
+              const addIp = document.createElement('button');
+              addIp.className = 'add_ip';
+              addIp.dataset.ip = ip;
+              addIp.textContent = '添加 IP';
+              addIp.onclick = () => appendDeviceBypassValue(ip);
+              ipRow.appendChild(addIp);
+            }
             if (!linkLocal && ip.includes(':') && !/^f[cd]/i.test(ip)) {
               const suffix = extractIpv6SuffixCandidate(ip);
               if (suffix) {

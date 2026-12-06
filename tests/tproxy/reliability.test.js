@@ -1445,17 +1445,24 @@ test('UTF-8 override limit preserves Chinese scripts that were valid under the p
 
 test('IPv6 bypass suffixes wait for a LAN /64 instead of using an uplink', () => {
   const dir = temp();
-  const bypass = write(dir, 'Policy/device_bypass.txt', '192.0.2.10\n2001:db8:1::248 # kano-v6-suffix\n');
+  const previous = '192.0.2.10\n2001:db8:1::248 # kano-v6-suffix\n';
+  const bypass = write(dir, 'Policy/device_bypass.txt', previous);
   write(dir, 'Policy/ipv6_bypass_suffixes.txt', '::248\n');
   const helpers = run(slice('function buildF50Ipv6DnsCompatFunctions', 'function buildF50InspectHelpers')
     + 'buildF50Ipv6DnsCompatFunctions()', { F50_ROOT_FALLBACK: dir });
   try {
-    const cmd = (lan) => helpers + '\n' + [
-      'ip() { case "$*" in *"dev br0"*) ' + (lan ? 'echo "7: br0 inet6 2001:db8:2::1/56 scope global"' : ':') +
-        ';; *) echo "8: rmnet0 inet6 2001:db8:3::1/64 scope global";; esac; }',
+    const sysNet = path.join(dir, 'sys/net');
+    fs.mkdirSync(path.join(sysNet, 'br1/bridge'), { recursive: true });
+    const fixture = helpers.replace('/sys/class/net/*/bridge', quote(sysNet) + '/*/bridge');
+    const cmd = (lan) => fixture + '\n' + [
+      'ip() { case "$*" in "-6 -o addr show dev br0 scope global") ' +
+        (lan ? 'echo "7: br0 inet6 2001:db8:2::1/56 scope global"' : ':') + ';;',
+      '"-6 -o addr show dev rmnet0 scope global"|"-6 -o addr show scope global") ' +
+        'echo "8: rmnet0 inet6 2001:db8:3::1/64 scope global";; esac; }',
       'f50_expand_ipv6_bypass_suffixes ' + quote(dir),
     ].join('\n');
     for (const lan of [false, true]) {
+      fs.writeFileSync(bypass, previous);
       const result = shell(cmd(lan));
       assert.equal(result.status, 0, result.stderr);
       assert.match(result.stdout, /ipv6_bypass_prefix_unavailable/);

@@ -358,7 +358,9 @@ func (a *App) syncConfig(ctx context.Context, req Request, automatic bool) (out 
 		baseline = state.Applied
 	}
 	out.Applied = before
-	if before != baseline {
+	// Policy files stay local. The candidate uses the current policy, and the
+	// full fingerprint below still catches changes while it is being prepared.
+	if before.Config != baseline.Config || before.Source != baseline.Source {
 		if automatic || !req.ReplaceLocal || req.ExpectedLocal == nil || *req.ExpectedLocal != before {
 			return out, fail("local_config_conflict")
 		}

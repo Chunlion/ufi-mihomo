@@ -277,6 +277,37 @@ func TestLocalConflictAndExplicitReplace(t *testing.T) {
 		t.Fatal(out, e)
 	}
 }
+func TestGistSyncPreservesLocalPolicyAfterIPv6PrefixRotation(t *testing.T) {
+	a := fixture(t)
+	ctx := context.Background()
+	bypass := a.Root + "/Policy/device_bypass.txt"
+	mustWrite(t, bypass, []byte("192.0.2.10\n2001:db8:1::248 # kano-v6-suffix\n"), 0600)
+	saveFixture(t, a)
+	if out, err := a.syncConfig(ctx, Request{}, false); err != nil || !out.Written {
+		t.Fatal(out, err)
+	}
+
+	rotated := "192.0.2.10\n2001:db8:2::248 # kano-v6-suffix\n"
+	mustWrite(t, bypass, []byte(rotated), 0600)
+	out, err := a.syncConfig(ctx, Request{}, false)
+	if err != nil || out.Code != "up_to_date" || out.Written {
+		t.Fatal(out, err)
+	}
+	setRemote(a, fixtureKey, remoteConfig(2))
+	out, err = a.syncConfig(ctx, Request{}, false)
+	if err != nil || !out.OK || !out.Written {
+		t.Fatal(out, err)
+	}
+	if got, err := os.ReadFile(bypass); err != nil || string(got) != rotated {
+		t.Fatalf("local bypass changed: %q, %v", got, err)
+	}
+
+	mustWrite(t, a.source(), []byte("KANO_CONFIG_SOURCE=template.yaml\n"), 0600)
+	out, err = a.syncConfig(ctx, Request{}, false)
+	if code(err) != "local_config_conflict" || out.Written {
+		t.Fatal(out, err)
+	}
+}
 func TestSourceGenerationFence(t *testing.T) {
 	a := fixture(t)
 	saveFixture(t, a)

@@ -401,30 +401,63 @@ echo "BOOT_SUCCESS_ATTEMPT=$n"
   } finally { f.close(); }
 });
 
-test('boot retries controller network drift through the normal start path', () => {
+test('boot retries a clean rollback after topology changes and preserves real stops', () => {
   const f = fixture();
   try {
-    fs.writeFileSync(path.join(f.dir, 'bin/sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const latch = path.join(f.dir, 'Policy/stopped');
+    const actions = path.join(f.dir, 'actions');
+    const network = path.join(f.dir, 'network');
+    const service = path.join(f.dir, 'service');
+    fs.writeFileSync(path.join(f.dir, 'bin/ip'), String.raw`#!/bin/sh
+case "$*" in
+  '-o addr show') cat "$CLASH_ROOT/network";;
+  '-4 route show table all') echo 'default dev sipa_eth0 table sipa_eth0';;
+esac
+`, { mode: 0o755 });
     fs.writeFileSync(path.join(f.dir, 'bin/backend'), `#!/bin/sh
 printf '%s\\n' "$1" >> "$CLASH_ROOT/actions"
 case "$1" in
   boot)
-    echo stopped > "$CLASH_ROOT/Policy/stopped"
-    echo 'F50_ERROR=settings or interfaces changed; rebuild rules'
+    if [ "$BOOT_CASE" = drift ] && grep -q '^36:' "$CLASH_ROOT/network"; then exit 0; fi
+    printf '%s\\n' 'explicit start required' > "$CLASH_ROOT/Policy/stopped"
+    [ "$BOOT_CASE" = stable ] || echo '36: br0 inet 192.168.0.1/24 scope global br0' > "$CLASH_ROOT/network"
+    [ "$BOOT_CASE" != recovery ] || { mkdir -p "$CLASH_ROOT/lease"; touch "$CLASH_ROOT/lease/cancelled"; }
+    echo 'F50_ERROR=controller policy check failed'
     exit 1;;
-  start)
-    rm -f "$CLASH_ROOT/Policy/stopped"
-    exit 0;;
+  verify-stopped) exit 0;;
+  verify-clean) [ "$BOOT_CASE" != dirty ]; exit $?;;
 esac
 exit 2
 `);
-    const boot = f.invoke('boot');
-    assert.equal(boot.status, 0, boot.stdout + boot.stderr);
-    assert.match(boot.stdout, /^F50_WARNING=boot_retry_network_changed$/m);
-    assert.doesNotMatch(boot.stdout, /^F50_ERROR=/m);
-    assert.equal(f.read('actions'), 'boot\nstart\n');
-    assert.equal(f.read('Policy/options.conf'), f.options);
-    assert.ok(!fs.existsSync(path.join(f.dir, 'Policy/stopped')));
+    fs.writeFileSync(service, `#!/bin/sh
+${helpers}
+binary="$CLASH_ROOT/bin/backend"
+action=$1
+if [ "$action" = boot ] && [ -f "$CLASH_ROOT/Policy/stopped" ]; then echo F50_BOOT_SKIPPED=stopped; exit 0; fi
+f50_run_controller "$@"
+`);
+    for (const [mode, status, expected, keepLatch] of [
+      ['drift', 0, 'boot\nverify-stopped\nverify-clean\nboot\n', false],
+      ['stable', 1, 'boot\nverify-stopped\nverify-clean\n', false],
+      ['dirty', 1, 'boot\nverify-stopped\nverify-clean\n', true],
+      ['recovery', 1, 'boot\nverify-stopped\nverify-clean\n', true],
+      ['stopped', 0, '', true],
+    ]) {
+      fs.writeFileSync(actions, '');
+      fs.writeFileSync(network, '12: sipa_eth0 inet 10.1.1.2/32 scope global sipa_eth0\n');
+      fs.rmSync(latch, { force: true });
+      if (mode === 'stopped') fs.writeFileSync(latch, 'explicit start required\n');
+      const boot = spawnSync('sh', ['-s'], {
+        encoding: 'utf8', timeout: 10000,
+        input: `${helpers}\nexport CLASH_ROOT=${quote(f.dir)} PATH=${quote(path.join(f.dir, 'bin'))}:"$PATH" F50_OPERATION_LOCK=${quote(path.join(f.dir, 'lease'))} F50_BOOT_WAIT_MAX=0 F50_BOOT_RETRY_DELAY=0 F50_BOOT_MAX_ATTEMPTS=2 BOOT_CASE=${mode}\nf50_retry_boot_service ${quote(service)} boot\n`,
+      });
+      assert.equal(boot.status, status, mode + ': ' + boot.stdout + boot.stderr);
+      assert.equal(f.read('actions'), expected);
+      assert.equal(f.read('Policy/options.conf'), f.options);
+      assert.equal(fs.existsSync(latch), keepLatch);
+      if (mode === 'drift') assert.match(boot.stdout, /^F50_WARNING=boot_retry_1$/m);
+      if (status === 1) assert.match(boot.stdout, /^F50_ERROR=controller policy check failed$/m);
+    }
   } finally { f.close(); }
 });
 
@@ -444,9 +477,15 @@ case "$TEST_CASE" in
     echo "36: br0 inet6 2409:dddd:eeee:ffff::1/64 scope global"
     ;;
   bridge)
+    waits=0
+    [ ! -f "$CLASH_ROOT/boot-waits" ] || waits=$(wc -l < "$CLASH_ROOT/boot-waits")
     case "$*" in
-      '-6 route show table all') echo 'default dev rmnet0';;
-      '-6 -o addr show dev br1 scope global') echo "37: br1 inet6 2408:9999:8888:7777::1/64 scope global";;
+      '-o addr show'|'-6 -o addr show dev br1 scope global')
+        [ ! -f "$CLASH_ROOT/boot-waits" ] || [ "$waits" -ge 2 ] || exit 0
+        echo '37: br1 inet6 2408:9999:8888:7777::1/64 scope global';;
+      '-4 route show table all') echo 'default dev dummy0';;
+      '-6 route show table all')
+        [ "$waits" -eq 0 ] || echo "default via fe80::2 dev rmnet0 expires $((120 - waits))sec";;
     esac
     ;;
 esac
@@ -472,13 +511,14 @@ esac
     const bypassBridge = f.read('Policy/device_bypass.txt');
     assert.match(bypassBridge, /^2408:9999:8888:7777::248 # kano-v6-suffix$/m);
 
+    fs.writeFileSync(path.join(f.dir, 'boot-waits'), '');
     fs.writeFileSync(path.join(f.dir, 'bin/sleep'), '#!/bin/sh\necho waited >> "$CLASH_ROOT/boot-waits"\n', { mode: 0o755 });
     const service = path.join(f.dir, 'service');
     fs.writeFileSync(service, '#!/bin/sh\necho BOOT_STARTED\n');
     const boot = run('bridge', patchedHelpers, 'F50_BOOT_WAIT_MAX=12 f50_retry_boot_service ' + quote(service) + ' boot');
     assert.equal(boot.status, 0, boot.stderr);
     assert.match(boot.stdout, /^BOOT_STARTED$/m);
-    assert.ok(!fs.existsSync(path.join(f.dir, 'boot-waits')), 'ready fallback bridge should avoid waiting');
+    assert.equal(f.read('boot-waits'), 'waited\n'.repeat(3), 'wait for the real WAN and two matching snapshots with a LAN prefix');
   } finally { f.close(); }
 });
 

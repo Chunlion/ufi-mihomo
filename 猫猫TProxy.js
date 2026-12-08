@@ -483,8 +483,8 @@ ${includeFrontend ? '  f50_writer_leave || return 1\n' : ''}  echo F50_LEASE_REL
 )
 `; }
 
-function buildF50ServiceLeaseGate() { return buildF50LeaseFunctions(false) + "\n" + `# Serialize direct boot/CLI mutations with browser operations; no stale lock is stolen.
-case "$1" in snapshot|status|version|--version|help|--help|profile|verify-clean|verify-stopped) ;;
+// Direct boot and CLI calls share the browser lease. Check its owner even in a recursive call.
+function buildF50ServiceLeaseGate() { return buildF50LeaseFunctions(false) + "\n" + `case "$1" in snapshot|status|version|--version|help|--help|profile|verify-clean|verify-stopped) ;;
 *)
   if [ "\${F50_SERVICE_LEASED:-0}" != 1 ]; then
     case "\${KANO_TPROXY_TASK:-}" in
@@ -501,7 +501,6 @@ case "$1" in snapshot|status|version|--version|help|--help|profile|verify-clean|
         ;;
     esac
   fi
-  # An inherited recursion flag is not evidence of a current lease.
   [ ! -L "$F50_OPERATION_LOCK" ] && [ ! -L "$F50_OPERATION_LOCK/owner" ] &&
     [ ! -e "$F50_OPERATION_LOCK/cancelled" ] &&
     [ -n "$KANO_TPROXY_TASK" ] &&
@@ -921,6 +920,7 @@ f50_find_curl() {
 }
 `; }
 
+// A curl patch marker alone cannot certify a partially edited Service.
 function buildF50ServiceCurlPatchScript(service) { return `(set -e
 SERVICE=${service}
 [ -f "$SERVICE" ] && [ ! -L "$SERVICE" ] || { echo F50_ERROR=service_patch_unsafe; exit 1; }
@@ -930,7 +930,6 @@ trap 'rm -f "$TMP" "$FUNCTIONS"' EXIT
 trap 'exit 130' HUP INT TERM
 printf '%s' ${shellQuote(buildF50CurlLocator())} > "$FUNCTIONS"
 if grep -qx '# KANO_CURL_ABSOLUTE=1' "$SERVICE"; then
-  # A marker alone cannot certify a partially edited Service.
   awk '/^# KANO_CURL_ABSOLUTE=1$/ {copy=1} copy {print} copy && /^}$/ {exit}' "$SERVICE" > "$TMP"
   cmp -s "$TMP" "$FUNCTIONS" && grep -qF 'code=$("$F50_CURL_BIN" -sS --noproxy' "$SERVICE" &&
     grep -qx '  f50_find_curl || return 1' "$SERVICE" && grep -qF 'F50_SERVICE_FINALIZED=0' "$SERVICE" && sh -n "$SERVICE" || { echo F50_ERROR=service_curl_patch_mismatch; exit 1; }
@@ -976,14 +975,14 @@ disable_unsupported_ipv6_dns_hijack() {
 `;
   const tunCleanup = buildF50NetworkCompatHelpers().split('f50_disable_unsupported_ipv6_dns_hijack() {')[0]
     .replace('f50_drop_detached_tun_rules()', 'drop_detached_tun_rules()');
+  // Skip rewriting only if every patch marker is current and the script parses.
   return `(set -e
 F50_SERVICE_TARGET=${service}
 [ -f "$F50_SERVICE_TARGET" ] && [ ! -L "$F50_SERVICE_TARGET" ] || { echo F50_ERROR=service_patch_unsafe; exit 1; }
-# All patch segments carry their final marker and the script still parses: nothing to rebuild.
 if grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$F50_SERVICE_TARGET" && grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=25' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_CURL_ABSOLUTE=1' "$F50_SERVICE_TARGET" && grep -qx '# KANO_TUN_IPV6_RETURN=4' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$F50_SERVICE_TARGET" &&
-  grep -qx '# KANO_IPV6_DNS_SPLIT=10' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
+  grep -qx '# KANO_IPV6_DNS_SPLIT=11' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
   echo F50_SERVICE_PATCH_COMMITTED=1
   exit 0
 fi
@@ -1101,7 +1100,7 @@ awk -v functions="$FUNCTIONS" '
 ${patchFinish}
 fi
 if ! grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$SERVICE" ||
-   ! grep -qx '# KANO_IPV6_DNS_SPLIT=10' "$SERVICE"; then
+   ! grep -qx '# KANO_IPV6_DNS_SPLIT=11' "$SERVICE"; then
 TMP="$SERVICE.dns.$$"
 ${patchSetup}
 printf '%s' ${shellQuote(dnsCompat)} > "$FUNCTIONS" || exit 1
@@ -1951,7 +1950,10 @@ f50_tun6_return_route() {
 # KANO_TUN_AUTO_MIPS=1
 # KANO_TUN_IPV6_RETURN=4
 `; }
-function buildF50Ipv6DnsCompatFunctions() { return `f50_disable_unsupported_ipv6_dns_hijack() {
+function buildF50Ipv6DnsCompatFunctions() {
+  // The DNS fallback temporarily disables the controller's single hijack flag under the lease.
+  // A boot retry runs start under that same lease, which clears the controller's failure latch.
+  return `f50_disable_unsupported_ipv6_dns_hijack() {
   compat_options="${F50_ROOT_FALLBACK}/Policy/options.conf"
   [ -r "$compat_options" ] || return 0
   grep -qx 'ipv6=on' "$compat_options" || return 0
@@ -2109,46 +2111,46 @@ f50_expand_ipv6_bypass_suffixes() {
   echo F50_IPV6_SUFFIX_SYNCED=1
 }
 f50_retry_boot_service() (
-  f50_boot_service=$1
+  boot_service=$1
   shift
-  f50_boot_root=${F50_ROOT_FALLBACK}
-  f50_boot_wait=\${F50_BOOT_WAIT_MAX:-$([ "$f50_boot_root" = /data/clash ] && echo 45 || echo 0)}
-  f50_boot_max=\${F50_BOOT_MAX_ATTEMPTS:-$([ "$f50_boot_root" = /data/clash ] && echo 6 || echo 1)}
-  waited=0; wait_lan_v6=0; policy="$f50_boot_root/Policy"
+  boot_root=${F50_ROOT_FALLBACK}
+  boot_wait=\${F50_BOOT_WAIT_MAX:-$([ "$boot_root" = /data/clash ] && echo 45 || echo 0)}
+  boot_max=\${F50_BOOT_MAX_ATTEMPTS:-$([ "$boot_root" = /data/clash ] && echo 6 || echo 1)}
+  waited=0; wait_lan_v6=0; policy="$boot_root/Policy"
   if grep -q '^[[:space:]]*::' "$policy/ipv6_bypass_suffixes.txt" 2>/dev/null &&
      awk '/^ipv6=on$/{v=1}/^traffic_mode=tproxy$/{t=1}END{exit !(v&&t)}' "$policy/options.conf" 2>/dev/null; then wait_lan_v6=1; fi
-  while [ "$waited" -lt "$f50_boot_wait" ] && [ ! -f "$policy/stopped" ]; do
-    if { [ -r /proc/net/route ] && awk 'NR>1&&$2=="00000000"{f=1}END{exit !f}' /proc/net/route; } || ip -6 route show table all 2>/dev/null | grep -qE '^default '; then
-      [ "$wait_lan_v6" = 0 ] || [ "$waited" -ge 12 ] || [ -n "$(f50_ipv6_lan_addresses)" ] && break
+  while [ "$waited" -lt "$boot_wait" ] && [ ! -f "$policy/stopped" ]; do
+    if { [ -r /proc/net/route ] && awk 'NR>1&&$2=="00000000"{f=1}END{exit !f}' /proc/net/route; } || ip -6 route show table all 2>/dev/null | grep '^default ' | grep -qv '^default dev dummy'; then
+      [ "$wait_lan_v6" = 0 ] || [ -n "$(f50_ipv6_lan_addresses)" ] && break
     fi
     [ -r /proc/net/route ] || command -v ip >/dev/null 2>&1 || break
     sleep 3; waited=$((waited + 3))
   done
-  f50_boot_attempt=1
+  boot_attempt=1
   export F50_BOOT_RETRY_ACTIVE=1
   while :; do
     if [ -f "$policy/stopped" ]; then
       echo F50_BOOT_SKIPPED=stopped
       return 0
     fi
-    f50_boot_output=$(sh "$f50_boot_service" "$@" 2>&1); f50_boot_rc=$?
-    if [ "$f50_boot_rc" -ne 0 ] && [ "$f50_boot_attempt" -lt "$f50_boot_max" ]; then
-      f50_boot_lower=$(printf '%s\\n' "$f50_boot_output" | tr '[:upper:]' '[:lower:]')
-      case "$f50_boot_lower" in
+    boot_output=$(sh "$boot_service" "$@" 2>&1); boot_rc=$?
+    if [ "$boot_rc" -ne 0 ] && [ "$boot_attempt" -lt "$boot_max" ]; then
+      boot_lower=$(printf '%s\\n' "$boot_output" | tr '[:upper:]' '[:lower:]')
+      case "$boot_lower" in
         *f50_error=operation_release_unverified*) ;;
         *'i/o timeout'*|*'handshake timeout'*|*'connection timeout'*|*'operation timeout'*|*'timeout was reached'*|*'client.timeout exceeded'*|*'timed out'*|*'context deadline exceeded'*|\
         *'network is unreachable'*|*'temporary failure'*|*'connection refused'*|*'no such host'*|*'could not resolve'*|*'failed to connect'*|*f50_error=operation_busy*)
-          echo "F50_WARNING=boot_retry_$f50_boot_attempt"
+          echo "F50_WARNING=boot_retry_$boot_attempt"
           sleep "\${F50_BOOT_RETRY_DELAY:-15}"
-          f50_boot_attempt=$((f50_boot_attempt + 1))
+          boot_attempt=$((boot_attempt + 1))
           continue ;;
       esac
     fi
-    [ -z "$f50_boot_output" ] || printf '%s\\n' "$f50_boot_output"
-    return "$f50_boot_rc"
+    [ -z "$boot_output" ] || printf '%s\\n' "$boot_output"
+    return "$boot_rc"
   done
 )
-f50_run_controller() (
+f50_run_controller_once() (
   case "$1" in snapshot|status|version|--version|help|--help|profile|verify-clean|verify-stopped)
     "$binary" "$@"; exit $?;;
   esac
@@ -2177,7 +2179,6 @@ f50_run_controller() (
   trap f50_dns_finish EXIT
   trap 'exit 130' HUP INT TERM
   cp -p "$f50_dns_options" "$f50_dns_backup" || exit 1
-  # The legacy controller has one DNS flag; only its leased invocation sees DNS off.
   awk '{if($0=="dns_hijack=on")print "dns_hijack=off";else print}' "$f50_dns_options" > "$f50_dns_options.tmp.$$" &&
     chmod 600 "$f50_dns_options.tmp.$$" && mv -f "$f50_dns_options.tmp.$$" "$f50_dns_options" || exit 1
   "$binary" "$@"; f50_dns_rc=$?
@@ -2186,8 +2187,21 @@ f50_run_controller() (
   case "$1:$2" in policy:verify) f50_ipv4_dns_rules verify;; *) f50_ipv4_dns_rules apply;; esac || exit 1
   echo F50_WARNING=ipv6_nat_unavailable_ipv4_dns_preserved
 )
+f50_run_controller() {
+  [ "$1" = boot ] || { f50_run_controller_once "$@"; return; }
+  boot_log=$(f50_run_controller_once "$@" 2>&1); boot_rc=$?
+  if [ "$boot_rc" != 0 ] && [ "$(printf '%s\\n' "$boot_log" | sed -n 's/^F50_ERROR=//p')" = 'settings or interfaces changed; rebuild rules' ]; then
+    echo F50_WARNING=boot_retry_network_changed
+    sleep "\${F50_BOOT_RETRY_DELAY:-15}"
+    shift
+    f50_run_controller_once start "$@"
+    return
+  fi
+  printf '%s\\n' "$boot_log"
+  return "$boot_rc"
+}
 # KANO_IPV6_SUFFIX_LAN_ONLY=2
-# KANO_IPV6_DNS_SPLIT=10
+# KANO_IPV6_DNS_SPLIT=11
 `; }
 
 function buildF50InspectHelpers() { return `f50_inspect() {

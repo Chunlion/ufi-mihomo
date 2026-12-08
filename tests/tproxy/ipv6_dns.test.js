@@ -401,6 +401,33 @@ echo "BOOT_SUCCESS_ATTEMPT=$n"
   } finally { f.close(); }
 });
 
+test('boot retries controller network drift through the normal start path', () => {
+  const f = fixture();
+  try {
+    fs.writeFileSync(path.join(f.dir, 'bin/sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(f.dir, 'bin/backend'), `#!/bin/sh
+printf '%s\\n' "$1" >> "$CLASH_ROOT/actions"
+case "$1" in
+  boot)
+    echo stopped > "$CLASH_ROOT/Policy/stopped"
+    echo 'F50_ERROR=settings or interfaces changed; rebuild rules'
+    exit 1;;
+  start)
+    rm -f "$CLASH_ROOT/Policy/stopped"
+    exit 0;;
+esac
+exit 2
+`);
+    const boot = f.invoke('boot');
+    assert.equal(boot.status, 0, boot.stdout + boot.stderr);
+    assert.match(boot.stdout, /^F50_WARNING=boot_retry_network_changed$/m);
+    assert.doesNotMatch(boot.stdout, /^F50_ERROR=/m);
+    assert.equal(f.read('actions'), 'boot\nstart\n');
+    assert.equal(f.read('Policy/options.conf'), f.options);
+    assert.ok(!fs.existsSync(path.join(f.dir, 'Policy/stopped')));
+  } finally { f.close(); }
+});
+
 test('IPv6 bypass suffix expansion skips deprecated/tentative, supports multiple prefixes, and falls back to a single bridge', () => {
   const f = fixture();
   try {

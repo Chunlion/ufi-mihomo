@@ -974,7 +974,7 @@ F50_SERVICE_TARGET=${service}
 if grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$F50_SERVICE_TARGET" && grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=25' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_CURL_ABSOLUTE=1' "$F50_SERVICE_TARGET" && grep -qx '# KANO_TUN_IPV6_RETURN=4' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$F50_SERVICE_TARGET" &&
-  grep -qx '# KANO_IPV6_DNS_SPLIT=12' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
+  grep -qx '# KANO_IPV6_DNS_SPLIT=13' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
   echo F50_SERVICE_PATCH_COMMITTED=1
   exit 0
 fi
@@ -1100,7 +1100,7 @@ awk -v functions="$FUNCTIONS" '
 patch_finish
 fi
 if ! grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$SERVICE" ||
-   ! grep -qx '# KANO_IPV6_DNS_SPLIT=12' "$SERVICE"; then
+   ! grep -qx '# KANO_IPV6_DNS_SPLIT=13' "$SERVICE"; then
 TMP="$SERVICE.dns.$$"
 patch_setup
 printf '%s' ${shellQuote(dnsCompat)} > "$FUNCTIONS" || exit 1
@@ -1952,7 +1952,6 @@ f50_tun6_return_route() {
 `; }
 function buildF50Ipv6DnsCompatFunctions() {
   // The DNS fallback temporarily disables the controller's single hijack flag under the lease.
-  // A boot retry runs start under that same lease, which clears the controller's failure latch.
   return `f50_disable_unsupported_ipv6_dns_hijack() {
   compat_options="${F50_ROOT_FALLBACK}/Policy/options.conf"
   [ -r "$compat_options" ] || return 0
@@ -2119,7 +2118,7 @@ f50_boot_network() (
         $1=="default" {
           dev=via=table=""
           for(i=2;i<NF;i++){if($i=="dev")dev=$(i+1);if($i=="via")via=$(i+1);if($i=="table")table=$(i+1)}
-          if(dev!~/^(|lo|dummy[0-9]*|KanoTun)$/ && !/ linkdown/)print "wan",family,dev,via,table
+          if(dev!~/^(lo|dummy[0-9]*|KanoTun)?$/ && !/ linkdown/)print "wan",family,dev,via,table
         }'
     done
   } | sort -u
@@ -2216,7 +2215,7 @@ f50_run_controller() {
   return "$boot_rc"
 }
 # KANO_IPV6_SUFFIX_LAN_ONLY=2
-# KANO_IPV6_DNS_SPLIT=12
+# KANO_IPV6_DNS_SPLIT=13
 `; }
 
 function buildF50InspectHelpers() { return `f50_inspect() {

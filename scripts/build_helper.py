@@ -18,9 +18,10 @@ HELPER_DIR = ROOT / "binary-helper"
 DIST_DIR = ROOT / "dist"
 PACKAGE = ROOT / "tproxy-yq.zip"
 TARGETS = {
-    "arm64": ("arm64", None, "kano-f50-helper-linux-arm64", "Tools/kano-f50-helper-bundled"),
+    "arm64": ("arm64", None, "kano-f50-helper-linux-arm64", "Tools/kano-f50-helper"),
 }
 PACKAGE_HELPER_ENTRIES = {
+    "Tools/kano-f50-helper",
     "Tools/kano-f50-helper-bundled",
     "Tools/kano-f50-helper-bundled-armv7",
 }

@@ -54,8 +54,12 @@ def main():
     manifest={'version':release['version'],'protocol':release['protocol'],'platform':'linux-arm64','age_included':True,'files':{n:sha((BUILD/'clash'/n).read_bytes()) for n in names}}
     (tools/'gist-sync-component.json').write_text(json.dumps(manifest,indent=2)+'\n',encoding='utf-8',newline='\n')
     with zipfile.ZipFile(PACKAGE) as z:
-        files={i.filename:z.read(i) for i in z.infolist() if not i.is_dir() and i.filename not in OWNED}
+        files={i.filename:z.read(i) for i in z.infolist() if not i.is_dir() and i.filename not in OWNED
+               and i.filename!='Tools/mosdns_arm64' and not i.filename.startswith('Tools/imosdns/')}
+    if 'Tools/kano-f50-helper' in files and files.get('Tools/kano-f50-helper-bundled')==files['Tools/kano-f50-helper']:
+        del files['Tools/kano-f50-helper-bundled']
     metadata=json.loads(files['Tools/components.json'])
+    metadata.pop('mosdns',None)
     metadata['full_package_version']=release['version'];metadata['gist_sync']=manifest
     files['Tools/components.json']=(json.dumps(metadata,indent=2)+'\n').encode()
     for name in OWNED-{'Tools/full-component-release.json'}:files[name]=(BUILD/'clash'/name).read_bytes()
@@ -64,7 +68,7 @@ def main():
         with zipfile.ZipFile(temporary,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as z:
             for name,data in sorted(files.items()):
                 info=zipfile.ZipInfo(name,(2026,10,15,0,0,0));info.create_system=3;info.compress_type=zipfile.ZIP_DEFLATED
-                executable=name.startswith('Scripts/') or name in {'Tools/age','Tools/kano-gist-sync','Tools/yq_linux_arm64','Tools/mosdns_arm64','Proxy/Clash.Core'} or name.startswith('Tools/kano-f50-helper')
+                executable=name.startswith('Scripts/') or name in {'Tools/age','Tools/kano-gist-sync','Tools/yq_linux_arm64','Proxy/Clash.Core'} or name.startswith('Tools/kano-f50-helper')
                 info.external_attr=(0o100755 if executable else 0o100644)<<16;z.writestr(info,data)
         os.replace(temporary,PACKAGE)
     finally:temporary.unlink(missing_ok=True)

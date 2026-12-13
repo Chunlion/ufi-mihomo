@@ -11,18 +11,20 @@ sha=lambda b:hashlib.sha256(b).hexdigest()
 def age_files():
     spec=json.loads((ROOT/'gist-sync/age.json').read_text(encoding='utf-8'))
     cache=ROOT/'.cache/gist-sync/tools'
+    def matches(binary,license):
+        return sha(binary)==spec['binary_sha256'] and sha(license)==spec['license_sha256']
     if (cache/'age-arm64').is_file() and (cache/'age.LICENSE').is_file():
         binary,license=(cache/'age-arm64').read_bytes(),(cache/'age.LICENSE').read_bytes()
-    else:
-        with zipfile.ZipFile(PACKAGE) as z:
-            if {'Tools/age','Tools/age.LICENSE'} <= set(z.namelist()):
-                binary,license=z.read('Tools/age'),z.read('Tools/age.LICENSE')
-            else:
-                with urllib.request.urlopen(spec['source'],timeout=90) as r:data=r.read(16<<20)
-                if sha(data)!=spec['archive_sha256']:raise ValueError('Official age archive checksum mismatch')
-                with tarfile.open(fileobj=io.BytesIO(data),mode='r:gz') as archive:
-                    binary=archive.extractfile('age/age').read();license=archive.extractfile('age/LICENSE').read()
-    if sha(binary)!=spec['binary_sha256'] or sha(license)!=spec['license_sha256']:raise ValueError('Pinned age binary or license mismatch')
+        if matches(binary,license):return binary,license
+    with zipfile.ZipFile(PACKAGE) as z:
+        if {'Tools/age','Tools/age.LICENSE'} <= set(z.namelist()):
+            binary,license=z.read('Tools/age'),z.read('Tools/age.LICENSE')
+            if matches(binary,license):return binary,license
+    with urllib.request.urlopen(spec['source'],timeout=90) as r:data=r.read(32<<20)
+    if sha(data)!=spec['archive_sha256']:raise ValueError('Official age archive checksum mismatch')
+    with tarfile.open(fileobj=io.BytesIO(data),mode='r:gz') as archive:
+        binary=archive.extractfile('age/age').read();license=archive.extractfile('age/LICENSE').read()
+    if not matches(binary,license):raise ValueError('Pinned age binary or license mismatch')
     return binary,license
 
 def package_source():

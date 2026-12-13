@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import zipfile
 
@@ -63,10 +64,20 @@ def sync(site, source):
                              params={**auth, 'file_name': NAME}).json()
             request('upload ZIP', 'PUT', ticket['url'], headers=ticket['headers'], data=io.BytesIO(content))
         else:
-            # Stream blocks instead of putting the entire ZIP in one timed socket write.
+            # Bound the whole transfer, including time spent writing successive blocks.
             form = requests.Request('POST', files, data=auth,
                                     files={'file': (NAME, content, 'application/zip')}).prepare()
-            request('upload ZIP', 'POST', files, data=io.BytesIO(form.body), headers=form.headers)
+            print('upload ZIP to Gitee')
+            result = subprocess.run([
+                'curl', '--silent', '--fail', '--max-time', '360', '--output', os.devnull,
+                '--write-out', '%{http_code} %{size_upload} bytes in %{time_total}s',
+                '-H', 'Content-Type: ' + form.headers['Content-Type'],
+                '--data-binary', '@-', files,
+            ], input=form.body, stdout=subprocess.PIPE)
+            stats = result.stdout.decode()
+            if result.returncode or not stats.startswith('2'):
+                raise RuntimeError(f'upload ZIP: curl {result.returncode}, HTTP {stats}')
+            print('Gitee HTTP', stats)
 
     if current:
         request('remove previous ZIP', 'DELETE', files + '/' + str(current['id']), params=auth)

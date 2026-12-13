@@ -1,0 +1,36 @@
+name: Sync component ZIP
+
+on:
+  release:
+    types: [published, edited]
+  workflow_run:
+    workflows: [Release assets]
+    types: [completed]
+  schedule:
+    # Replacing an attachment alone does not reliably emit a release edit.
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: component-mirrors
+
+jobs:
+  sync:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Read latest published component metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.assets[] | select(.name=="tproxy-yq.zip" and .state=="uploaded")' > "$RUNNER_TEMP/component.json"
+      - name: Sync only tproxy-yq.zip to existing v1 releases
+        env:
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: /usr/bin/python3 -u scripts/sync_component.py "$RUNNER_TEMP/component.json"

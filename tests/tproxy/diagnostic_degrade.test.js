@@ -70,6 +70,7 @@ function harness(overrides = {}, realShell = false) {
     F50_PORTS: { http: 7890, socks: 7891, mixed: 7892, tproxy: 7895, dns: 1053, controller: 7788 },
     shellQuote: (value) => `'${value}'`,
     buildF50ShellBase: () => '',
+    buildF50NatProbe: vm.runInNewContext(slice('function buildF50TableProbe()', 'function buildF50InspectHelpers()') + 'buildF50NatProbe'),
     buildF50PanelHelpers: () => '',
     lastInstallDiagnostic: null,
     CLASH_CONFIG: '/data/clash/Proxy/config.yaml',

@@ -8,6 +8,20 @@ const api = shellApi(), yq = process.env.F50_TEST_YQ;
 const shellReply = run(slice('const f50ShellReply =', 'const f50TaskTag') + 'f50ShellReply');
 const productionQuote = run(slice('const shellQuote =', 'const templateFlowMessages') + 'shellQuote');
 
+test('append overrides precede the first fallback and remain removable', () => {
+  const apply = run(slice('const RULE_OVERRIDE_TYPES', 'const yamlScalar') + 'applyUiRuleOverridesToConfig');
+  const first = { content: 'first.test' }, last = { content: 'last.test', position: 'append' };
+  const config = { rules: [last, first, last, { ...last, content: 'end.test' }] };
+  for (const tail of [[], ['MATCH,DIRECT'], [' final ,Proxy', 'MATCH,DIRECT']]) {
+    const base = ['DOMAIN,old.test,REJECT', ...tail];
+    const once = apply({ rules: [...base, 'DOMAIN-SUFFIX,last.test,DIRECT'] }, config);
+    assert.deepEqual(plain(once.rules), ['DOMAIN-SUFFIX,first.test,DIRECT', base[0],
+      'DOMAIN-SUFFIX,last.test,DIRECT', 'DOMAIN-SUFFIX,end.test,DIRECT', ...tail]);
+    assert.deepEqual(plain(apply(once, config)), plain(once));
+    assert.deepEqual(plain(apply(once, { ...config, enabled: false }).rules), base);
+  }
+});
+
 test('shell and JS redact sensitive keys and share links', () => {
   const shared = slice('const F50_SENSITIVE_KEYS', '// 深合并');
   const sanitize = run(shared + slice('const maskSubscriptionUrl', 'const safeTextToHtml') + 'sanitizeSubscriptionSecrets', { URL });

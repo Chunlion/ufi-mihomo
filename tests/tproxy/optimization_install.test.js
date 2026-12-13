@@ -80,10 +80,30 @@ ${options.backupRenameFailure || options.commitFailure || options.rollbackRename
 }` : ''}
 ${cleanupFault ? `rm() { case "$1:$2" in -rf:*/.f50-install.*) if [ -f ${quote(cleanupFault)} ]; then command rm -f ${quote(cleanupFault)}; return 1; fi;; esac; command rm "$@"; }` : ''}
 `;
-  const script = api.install(zip).replace('# The transaction owns staging', () => mocks + '\n# The transaction owns staging');
+  let install;
+  if (options.staged) {
+    const inspect = api.inspect(true).replace('f50_inspect || exit 1', () => mocks + '\nf50_inspect || exit 1');
+    const receipt = shell(inspect, { F50_ROOT: root });
+    assert.equal(receipt.status, 0, receipt.stderr);
+    const file = receipt.stdout.match(/F50_PATCH=(.+):[a-f0-9]{64}/)[1];
+    if (options.tamper) fs.appendFileSync(file, 'false\n');
+    const staged = '/data/' + path.basename(file);
+    install = api.install(zip, receipt.stdout.replace(file, staged)).replace(staged, file);
+  } else install = api.install(zip);
+  const script = install.replace('# The transaction owns staging', () => mocks + '\n# The transaction owns staging');
   const execute = () => shell(script, { F50_ROOT: root.replace(/\\/g, '/') });
   return { dir, root, result: execute(), execute };
 }
+
+for (const tamper of [true, false]) test('staged patch / ' + (tamper ? 'reject changed script before activation' : 'rollback after failed start'), { skip: !yq }, () => {
+  const { dir, root, result } = installCase({ old: true, running: true, staged: true, tamper, startRc: 124 });
+  try {
+    assert.equal(result.status, 1);
+    assert.match(result.stdout, tamper ? /F50_INSTALL_CODE=service_patch_failed/ : /F50_ROLLBACK=restored$/m);
+    if (tamper) assert.doesNotMatch(result.stdout, /F50_ROLLBACK=/);
+    assert.equal(fs.readFileSync(path.join(root, 'Proxy/Clash.Core'), 'utf8'), 'old core');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
 
 test('failed rollback retains the old backup and reports blocked cleanup', { skip: !yq }, () => {
   const { dir, result } = installCase({ old: true, running: true, startRc: 124, rollbackCleanupFailure: true });

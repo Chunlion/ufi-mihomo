@@ -6,7 +6,7 @@ const op={token:{id:'rc4_device_'+Date.now()},requests:0};
 const sandbox={activeCriticalOperation:op,taskCommandSequence:0,KANO_INSTALL_TOOLBOX_BIN:'/data/kano_tproxy_tools/bin',
  buildF50LeaseFunctions:()=>scripts.lease,shellQuote:quote,setInterval,clearInterval,
  operationCancelled:()=>Object.assign(Error('Device operation cancelled'),{name:'OperationCancelled'}),
- f50Diagnostic:()=>({}),createToast(){},safeTextToHtml:String,
+ f50Diagnostic:()=>({}),syncCriticalOperationStatus(){},createToast(){},safeTextToHtml:String,
  hostRunShellWithRoot:async(script,timeout)=>page.evaluate(async({script,timeout})=>await runShellWithRoot(script,timeout),{script,timeout})};
 vm.createContext(sandbox);vm.runInContext(scripts.fence+scripts.wrapper+'\nthis.execute=runShellWithRoot;this.release=f50ReleaseLease;',sandbox);
 let inspect,installed;

@@ -777,7 +777,8 @@ case "$PATCH_HASH" in
 esac
 command -v dd >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1 || { echo F50_ERROR=controller_http_patch_tools_missing; exit 1; }
 OLD=0; CURRENT=0
-for SPEC in ${specs}; do
+set -- ${specs}
+for SPEC do
   IFS='|' read -r OFFSET SIZE BEFORE AFTER <<EOF_F50_HTTP_SPEC
 $SPEC
 EOF_F50_HTTP_SPEC
@@ -799,7 +800,7 @@ else
 fi
 NEW="$BIN.http.$$"
 cp -p "$BIN" "$NEW" || exit 1
-for SPEC in ${specs}; do
+for SPEC do
   IFS='|' read -r OFFSET SIZE BEFORE AFTER <<EOF_F50_HTTP_SPEC
 $SPEC
 EOF_F50_HTTP_SPEC
@@ -958,8 +959,9 @@ echo F50_SERVICE_CURL_PATCH_OK=1
 function buildF50OriginalServicePatchScript(service = shellQuote(CLASH_SERVICE)) {
   const functions = buildF50OriginalConfigFunctions();
   const bootRetryGate = 'if [ "$1" = boot ] && [ "$F50_BOOT_RETRY_ACTIVE" != 1 ]; then f50_retry_boot_service "$0" "$@"; exit $?; fi';
+  const repairGate = 'if [ "$action" = watch-repair ]; then f50_watch_repair "$@"; exit $?; fi';
   const bootStopGate = 'if [ "$action" = boot ] && [ -f "$CLASH_ROOT/Policy/stopped" ]; then echo F50_BOOT_SKIPPED=stopped; exit 0; fi';
-  const dnsCompat = buildF50Ipv6DnsCompatFunctions() + `
+  const dnsCompat = buildF50Ipv6DnsCompatFunctions().replace(/^ +/gm, '') + `
 disable_unsupported_ipv6_dns_hijack() {
   case "$1:$2" in boot:*|start:*|restart:*|policy:apply|policy:boot-apply) ;; *) return 0 ;; esac
   f50_disable_unsupported_ipv6_dns_hijack
@@ -974,7 +976,7 @@ F50_SERVICE_TARGET=${service}
 if grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$F50_SERVICE_TARGET" && grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=25' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_CURL_ABSOLUTE=1' "$F50_SERVICE_TARGET" && grep -qx '# KANO_TUN_IPV6_RETURN=4' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$F50_SERVICE_TARGET" &&
-  grep -qx '# KANO_IPV6_DNS_SPLIT=13' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
+  grep -qx '# KANO_IPV6_DNS_SPLIT=15' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
   echo F50_SERVICE_PATCH_COMMITTED=1
   exit 0
 fi
@@ -1100,11 +1102,11 @@ awk -v functions="$FUNCTIONS" '
 patch_finish
 fi
 if ! grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$SERVICE" ||
-   ! grep -qx '# KANO_IPV6_DNS_SPLIT=13' "$SERVICE"; then
+   ! grep -qx '# KANO_IPV6_DNS_SPLIT=15' "$SERVICE"; then
 TMP="$SERVICE.dns.$$"
 patch_setup
 printf '%s' ${shellQuote(dnsCompat)} > "$FUNCTIONS" || exit 1
-awk -v functions="$FUNCTIONS" -v retry_gate=${shellQuote(bootRetryGate)} -v stop_gate=${shellQuote(bootStopGate)} '
+awk -v functions="$FUNCTIONS" -v retry_gate=${shellQuote(bootRetryGate)} -v stop_gate=${shellQuote(bootStopGate)} -v repair_gate=${shellQuote(repairGate)} '
   /^f50_disable_unsupported_ipv6_dns_hijack\\(\\) \\{/ { legacy=1 }
   legacy { if($0 ~ /^# KANO_IPV6_DNS_SPLIT=[0-9]+$/) legacy=0; next }
   /^disable_unsupported_ipv6_dns_hijack\\(\\) \\{/ {
@@ -1112,7 +1114,17 @@ awk -v functions="$FUNCTIONS" -v retry_gate=${shellQuote(bootRetryGate)} -v stop
     close(functions); helpers++; skipping=1; next
   }
   skipping { if($0=="}") skipping=0; next }
-  $0 == retry_gate || $0 == stop_gate { next }
+  $0 == retry_gate || $0 == stop_gate || $0 == repair_gate { next }
+  /^  code=\\$\\(.*--max-time 20 -K / && !panel_retry {
+    print "  for panel_attempt in 1 2 3; do"; retrying=1
+  }
+  $0 == "  for panel_attempt in 1 2 3; do" { panel_retry=1 }
+  retrying && $0 == "  reload_rc=$?" {
+    print
+    print "    [ \\"$reload_rc\\" = 7 ] && [ \\"$panel_attempt\\" != 3 ] || break"
+    print "    sleep 1"
+    print "  done"; retrying=0; next
+  }
   /^# KANO_ORIGINAL_CONFIG_PRESERVATION=25$/ {
     print retry_gate
     boot_gate++
@@ -1120,6 +1132,7 @@ awk -v functions="$FUNCTIONS" -v retry_gate=${shellQuote(bootRetryGate)} -v stop
   $0 == "action=$1" {
     print
     print stop_gate
+    print repair_gate
     stopped_gate++
     next
   }
@@ -1426,11 +1439,12 @@ f50_validate_zashboard() {
 }
 `; }
 function buildF50MaintenanceFunctions(operation = 'all') {
+  const stagedPatch = arguments[1];
   const sections = {
     base: { build: buildF50ShellBase, requires: [] },
     process: { build: () => buildF50ProcessHelpers(operation !== 'install'), requires: ["base"] },
     network: { build: buildF50NetworkHelpers, requires: ["base"] },
-    compat: { build: () => buildF50NetworkCompatHelpers(operation !== 'install'), requires: ["base"] },
+    compat: { build: () => buildF50NetworkCompatHelpers(operation === 'all'), requires: ["base"] },
     inspect: { build: buildF50InspectHelpers, requires: ["process","network"] },
     cleanup: { build: buildF50CleanupHelpers, requires: ["process","network"] },
     artifacts: { build: buildF50ArtifactHelpers, requires: ["base"] },
@@ -1438,7 +1452,7 @@ function buildF50MaintenanceFunctions(operation = 'all') {
     remove: { build: buildF50RemovalHelpers, requires: ["process","network","artifacts"] },
     final: { build: buildF50FinalProbeHelpers, requires: ["process","network","artifacts"] },
     panel: { build: buildF50PanelHelpers, requires: ["base"] },
-    start: { build: buildF50StartHelpers, requires: ["panel","compat"] },
+    start: { build: () => buildF50StartHelpers(stagedPatch), requires: ["panel","compat"] },
   };
   const operations = {
     all: Object.keys(sections), start: ['start'], inspect: ['inspect'],
@@ -1453,7 +1467,12 @@ function buildF50MaintenanceFunctions(operation = 'all') {
     selected.add(name);
   };
   operations[operation].forEach(include);
-  return [...selected].map((name) => sections[name].build()).join('\n');
+  return [...selected].map((name) => {
+    const script = sections[name].build();
+    // 安装命令经过多层 shell 引用。只压缩固定脚本段，保留 Service 迁移匹配的原文。
+    return operation === 'install' && name !== 'start'
+      ? script.replace(/^ +/gm, '').replace(/^# [^\n]*\n/gm, '') : script;
+  }).join('\n');
 }
 function buildF50ShellBase() { return `# Shared bootstrap maintenance: no installed helper is required.
 F50_ROOT=\${F50_ROOT:-/data/clash}
@@ -1652,14 +1671,7 @@ f50_install_lock_idle() {
   echo PROCESSES_STOPPED
 }
 `; }
-function buildF50NetworkHelpers() { return `f50_table_absent() {
-  case "$1" in
-    *'Table does not exist'*|*'table does not exist'*|*'Address family not supported'*|*'address family not supported'*) return 0 ;;
-    ip6tables*:*'No such file or directory'*|ip6tables*:*'Protocol not supported'*) return 0 ;;
-  esac
-  return 1
-}
-f50_save() {
+function buildF50NetworkHelpers() { return `${buildF50TableProbe()}f50_save() {
   fw_ipt=$1; fw_out=$2; fw_save="\${fw_ipt}-save"
   if command -v "$fw_save" >/dev/null 2>&1; then
     if f50_limit 5 "$fw_save" > "$fw_out" 2> "$fw_out.err"; then rm -f "$fw_out.err"; return 0; fi
@@ -1961,10 +1973,9 @@ function buildF50Ipv6DnsCompatFunctions() {
   f50_ipv6_nat_unavailable || return 0
   echo F50_WARNING=ipv6_nat_unavailable_ipv4_dns_preserved
 }
-f50_ipv6_nat_unavailable() {
-  f50_nat_probe=$(ip6tables -w 5 -t nat -S 2>&1); f50_nat_rc=$?
-  [ "$f50_nat_rc" = 0 ] && return 1
-  printf '%s\\n' "$f50_nat_probe" | grep -Eiq "can't initialize ip6tables table.*nat|Table does not exist"
+${buildF50TableProbe()}f50_ipv6_nat_unavailable() {
+  f50_nat_probe=$(ip6tables -w 5 -t nat -S 2>&1) && return 1
+  f50_table_absent "$f50_nat_probe"
 }
 f50_dns_restore_options() {
   [ -e "$f50_dns_backup" ] || return 0
@@ -2055,20 +2066,22 @@ f50_ipv4_dns_rules() {
   echo F50_IPV4_DNS_VERIFIED=1
 }
 f50_ipv6_interface_addresses() {
-  ip -6 -o addr show dev "$1" scope global 2>/dev/null | awk '$3=="inet6"&&$4~/\\/64$/&&$0!~/(^|[[:space:]])(deprecated|tentative|dadfailed)([[:space:]]|$)/{a=$4;sub(/\\/.*/,"",a);if(a~/^[0-9a-fA-F:]+$/&&tolower(a)!~/^(fe[89ab]|fc|fd|ff|::)/&&!s[a]++)print a}'
+  v6_rows=$(ip -6 -o addr show dev "$1" scope global 2>/dev/null) || return 1
+  printf '%s\\n' "$v6_rows" | awk '$3=="inet6"&&$4~/\\/64$/&&$0!~/(^|[[:space:]])(deprecated|tentative|dadfailed)([[:space:]]|$)/{a=$4;sub(/\\/.*/,"",a);if(a~/^[0-9a-fA-F:]+$/&&tolower(a)!~/^(fe[89ab]|fc|fd|ff|::)/&&!s[a]++)print a}'
 }
 f50_ipv6_lan_addresses() {
-  lan_addresses=$(f50_ipv6_interface_addresses br0)
+  lan_addresses=$(f50_ipv6_interface_addresses br0); lan_rc=$?
+  if [ "$lan_rc" != 0 ] && [ -d /sys/class/net/br0 ]; then return 1; fi
   if [ -n "$lan_addresses" ]; then printf '%s\\n' "$lan_addresses"; return; fi
   lan_bridge=''
   for lan_path in /sys/class/net/*/bridge; do
     [ -d "$lan_path" ] || continue
     lan_name=\${lan_path%/bridge}; lan_name=\${lan_name##*/}
     case "$lan_name" in br0|KanoTun) continue ;; esac
-    [ -z "$lan_bridge" ] || return 0
+    [ -z "$lan_bridge" ] || return "$lan_rc"
     lan_bridge=$lan_name
   done
-  if [ -n "$lan_bridge" ]; then f50_ipv6_interface_addresses "$lan_bridge"; fi
+  if [ -n "$lan_bridge" ]; then f50_ipv6_interface_addresses "$lan_bridge"; else return "$lan_rc"; fi
 }
 f50_expand_ipv6_bypass_suffixes() {
   r=\${1:-${F50_ROOT_FALLBACK}}; sf="$r/Policy/ipv6_bypass_suffixes.txt"; bf="$r/Policy/device_bypass.txt"
@@ -2076,8 +2089,14 @@ f50_expand_ipv6_bypass_suffixes() {
   [ ! -L "$bf" ] || { echo F50_ERROR=invalid_device_bypass_path; return 1; }
   sl=$(tr -d '\\r' < "$sf" 2>/dev/null | sed 's/#.*//;s/[[:space:]]//g;/^$/d')
   pa=""
-  if [ -n "$sl" ]; then pa=$(f50_ipv6_lan_addresses); fi
+  if [ -n "$sl" ]; then
+    pa=$(f50_ipv6_lan_addresses) || { echo F50_WARNING=ipv6_bypass_probe_failed; return 0; }
+  fi
   if [ -z "$pa" ]; then
+    if [ "$2" = check ]; then
+      if grep -q 'kano-v6-suffix$' "$bf" 2>/dev/null; then return 2; fi
+      return 0
+    fi
     if [ -f "$bf" ] && grep -q '#[[:space:]]*kano-v6-suffix[[:space:]]*$' "$bf" 2>/dev/null; then
       tf="$bf.sfx.$$"
       awk '!/#[[:space:]]*kano-v6-suffix[[:space:]]*$/' "$bf" > "$tf" && chmod 600 "$tf" 2>/dev/null && mv -f "$tf" "$bf" || { rm -f "$tf"; return 1; }
@@ -2102,12 +2121,204 @@ f50_expand_ipv6_bypass_suffixes() {
     BEGIN{np=split(pa,plist,"\\n");pc=0;for(j=1;j<=np;j++){if(plist[j]=="")continue;if(!e6(plist[j],pt))exit 1;pc++;for(i=1;i<=4;i++)px[pc,i]=pt[i]}if(!pc)exit 1}
     /^::[0-9a-fA-F:]+$/{if(!e6($0,s)||s[1]||s[2]||s[3]||s[4]||(!s[5]&&!s[6]&&!s[7]&&s[8]<2))next;for(j=1;j<=pc;j++){for(i=1;i<=4;i++)s[i]=px[j,i];ip=f6(s);if(!u[ip]++)print ip " # kano-v6-suffix"}}
   ') || { echo F50_ERROR=ipv6_bypass_suffix_expand_failed; return 1; }
+  if [ "$2" = check ]; then
+    [ "$se" = "$(grep 'kano-v6-suffix$' "$bf" 2>/dev/null)" ] || return 2
+    return 0
+  fi
   mkdir -p "$r/Policy" || return 1
   sb=""; [ -f "$bf" ] && sb=$(tr -d '\\r' < "$bf" | awk '!/#[[:space:]]*kano-v6-suffix[[:space:]]*$/&&!/^[[:space:]]*$/')
   sn="$bf.sfx.$$"
   { [ -z "$sb" ] || printf '%s\\n' "$sb"; [ -z "$se" ] || printf '%s\\n' "$se"; } > "$sn" && chmod 600 "$sn" 2>/dev/null || { rm -f "$sn"; return 1; }
   mv -f "$sn" "$bf" || { rm -f "$sn"; return 1; }
   echo F50_IPV6_SUFFIX_SYNCED=1
+}
+# Distinguish a missing core from an unreadable process or a configuration test.
+f50_core_pid() (
+  proc=\${F50_PROC:-/proc}
+  [ -r "$proc/self/stat" ] && command -v pidof >/dev/null || exit 2
+  for pid in $(pidof Clash.Core mihomo 2>/dev/null); do
+    exe=$(readlink "$proc/$pid/exe") || exit 2
+    [ "$exe" = "$CLASH_ROOT/Proxy/Clash.Core" ] || exit 2
+    args=$(tr '\\000' '\\n' < "$proc/$pid/cmdline") || exit 2
+    printf '%s\\n' "$args" | grep -qx -- '-t' && exit 2
+    echo "$pid"; exit 0
+  done
+  # A renamed process must not be mistaken for a crash.
+  ls -l "$proc"/[0-9]*/exe 2>/dev/null | grep -Fq "$CLASH_ROOT/Proxy/Clash.Core" && exit 2
+  exit 1
+)
+f50_dns_port() {
+  port=$(sed -n 's/^dns_port=//p' "$1" | head -1)
+  port=\${port:-1053}
+  case "$port" in *[!0-9]*) return 1;; esac
+  [ "$port" -ge 1 ] && [ "$port" -le 65535 ]
+}
+f50_dns_sockets() (
+  proc=\${F50_PROC:-/proc}
+  [ -r "$proc/net/tcp" ] && [ -r "$proc/net/udp" ] || { echo unknown; exit; }
+  fds=$(ls -l "$proc/$1/fd/" 2>/dev/null) || { echo unknown; exit; }
+  hex=$(printf '%04X' "$2")
+  set -- "$proc/net/tcp" "$proc/net/udp"
+  for proto in tcp6 udp6; do
+    if [ -e "$proc/net/$proto" ]; then set -- "$@" "$proc/net/$proto"; fi
+  done
+  state=$(printf '%s\\n' "$fds" | awk -v port="$hex" '
+    FILENAME=="-" {if($NF~/^socket:/){gsub(/[^0-9]/,"",$NF);owned[$NF]=1};next}
+    $2 ~ (":" port "$") && ($4=="0A" || $4=="07") {
+      if(!($10 in owned)) foreign=1
+      else if($2 ~ /^0+:/) {if($4=="0A")tcp=1;else udp=1}
+    }
+    END{print foreign?"conflict":tcp&&udp?"ready":"missing"}
+  ' - "$@" 2>/dev/null) || state=unknown
+  echo "$state"
+)
+# A www.baidu.com IN A question, transaction 0x4635. TCP carries a two-byte length.
+f50_dns_query() (
+  for tool in nc timeout od; do command -v "$tool" >/dev/null || { echo untested; exit; }; done
+  proto=$1; dest=$2; offset=0; set --
+  if [ "$proto" = udp ]; then set -- -u; else offset=2; fi
+  {
+    [ "$offset" = 0 ] || printf '\\000\\037'
+    printf '\\106\\065\\001\\000\\000\\001\\000\\000\\000\\000\\000\\000\\003www\\005baidu\\003com\\000\\000\\001\\000\\001'
+  } | timeout 2 nc "$@" -w 2 127.0.0.1 "$dest" 2>/dev/null |
+    od -An -tu1 -N 48 | awk -v o="$offset" '
+      {for(i=1;i<=NF;i++)b[++n]=$i}
+      END{
+        if(!n)print "no_reply"
+        else if(n<o+12 || b[o+1]!=70 || b[o+2]!=53 || b[o+3]<128)print "invalid"
+        else if(b[o+4]%16)print "rcode_" b[o+4]%16
+        else if(int(b[o+3]/2)%2)print "truncated"
+        else print (b[o+7]+b[o+8]>0 && n>o+31)?"ok":"empty"
+      }'
+)
+f50_dns_ready() (
+  f50_dns_port "$1" || exit 1
+  pid=$(f50_core_pid) || exit 1
+  [ "$(f50_dns_sockets "$pid" "$port")" = ready ] || exit 1
+  for proto in udp tcp; do
+    case "$(f50_dns_query "$proto" "$port")" in
+      ok|untested) ;;
+      *) exit 1 ;;
+    esac
+  done
+)
+f50_dns_rules_state() (
+  rules=$(iptables -w 1 -t nat -S 2>/dev/null) || { echo unknown; exit; }
+  printf '%s\\n' "$rules" | awk -v port="$1" '
+    $1=="-A" && ($2=="PREROUTING" || $2=="KANO_F50_DNS") {
+      p=d=j=to=""
+      for(i=3;i<NF;i++){
+        if($i=="-p")p=$(i+1)
+        if($i=="--dport")d=$(i+1)
+        if($i=="-j")j=$(i+1)
+        if($i=="--to-ports")to=$(i+1)
+      }
+      if($2=="PREROUTING"){
+        if(j=="KANO_F50_DNS"){if(p=="")jump["udp"]=jump["tcp"]=1;else jump[p]=1}
+        else if(d==53 && !jump[p] && (j=="REDIRECT" || j=="DNAT" || j=="ACCEPT" || j=="RETURN"))early=1
+      }else if(d==53 && j=="REDIRECT" && to==port)redirect[p]=1
+    }
+    END{print early?"order":!jump["udp"]&&!jump["tcp"]?"absent":jump["udp"]&&jump["tcp"]&&redirect["udp"]&&redirect["tcp"]?"ready":"partial"}'
+)
+f50_dns_report() (
+  opt="$CLASH_ROOT/Policy/options.conf"
+  f50_dns_port "$opt" || exit 1
+  echo "DNS_PORT=$port"
+  echo "DNS_RULES=$(f50_dns_rules_state "$port")"
+  pid=$(f50_core_pid) || { echo DNS_SOCKET=unknown; exit 0; }
+  sockets=$(f50_dns_sockets "$pid" "$port")
+  echo "DNS_SOCKET=$sockets"
+  [ "$sockets" = ready ] || exit 0
+  echo "DNS_UDP=$(f50_dns_query udp "$port")"
+  echo "DNS_TCP=$(f50_dns_query tcp "$port")"
+)
+f50_watch_owner() {
+  [ ! -e "$1/stopped" ] && [ -r "$1/.ipv6-watch" ] && read -r owner < "$1/.ipv6-watch" &&
+    [ "$owner" = "$2" ] && grep -Eq '^traffic_mode=(tun|tproxy)$' "$1/options.conf"
+}
+f50_watch_reason() (
+  opt="$CLASH_ROOT/Policy/options.conf"
+  pid=$(f50_core_pid); rc=$?
+  if [ "$rc" = 1 ]; then echo core; exit; fi
+  [ "$rc" = 0 ] || exit 0
+  pre=$(iptables -w 1 -t mangle -S PREROUTING 2>/dev/null) || exit 0
+  if grep -qx 'traffic_mode=tproxy' "$opt" && ! printf '%s\\n' "$pre" | grep -Eq ' -j KANO_F50_PRE( |$)'; then
+    echo policy; exit
+  fi
+  grep -qx 'dns_hijack=on' "$opt" && f50_dns_port "$opt" || exit 0
+  rules=$(f50_dns_rules_state "$port")
+  case "$rules" in unknown|order) exit 0;; esac
+  case "$(f50_dns_sockets "$pid" "$port"):$rules" in
+    missing:ready|missing:partial) echo detach ;;
+    ready:absent|ready:partial) echo dns ;;
+  esac
+)
+f50_watch_repair() {
+  # This is called after acquiring the Service lease. Re-evaluate the fault under the lock.
+  f50_watch_owner "$CLASH_ROOT/Policy" "$2" && [ -n "$3" ] &&
+    [ "$(f50_watch_reason)" = "$3" ] || return 1
+  export F50_AUTO_REPAIR=1
+  case "$3" in
+    core) sh "$0" restart ;;
+    dns) f50_dns_ready "$CLASH_ROOT/Policy/options.conf" && sh "$0" policy apply ;;
+    policy|detach) sh "$0" policy apply ;;
+    *) return 1 ;;
+  esac
+}
+f50_watch_tick() {
+  wan=$(f50_boot_network | grep '^wan ')
+  fault=$(f50_watch_reason)
+  if [ -z "$fault" ] || [ -z "$wan" ]; then last_fault=; return 0; fi
+  if [ "$wan" != "$last_wan" ] || [ "$fault" != "$last_fault" ]; then
+    last_fault=$fault; last_wan=$wan; return 0
+  fi
+  now=$(date +%s) || return 0
+  [ "$now" -ge "$retry_after" ] || return 0
+  if [ "$fault" = core ]; then
+    if [ "$now" -ge "$reset_at" ]; then reset_at=$((now+900)); restarts=0; fi
+    [ "$restarts" -lt 3 ] || return 0
+    restarts=$((restarts+1))
+  fi
+  retry_after=$((now+120))
+  last_fault=
+  F50_V6_WATCHER= sh "$0" watch-repair "$$" "$fault"
+}
+
+f50_v6_enabled() {
+  [ ! -e "$1/stopped" ] && grep -q '^[[:space:]]*::' "$1/ipv6_bypass_suffixes.txt" 2>/dev/null &&
+    awk '/^ipv6=on$/{v=1}/^traffic_mode=tproxy$/{t=1}END{exit !(v&&t)}' "$1/options.conf" 2>/dev/null
+}
+f50_watch_current() {
+  [ -r "$1/.ipv6-watch" ] && read -r owner < "$1/.ipv6-watch" && [ "$owner" = "$2" ] &&
+    f50_v6_enabled "$1" || return 1
+  for pid in $(pidof Clash.Core mihomo 2>/dev/null); do
+    [ "$(readlink "/proc/$pid/exe")" = "$CLASH_ROOT/Proxy/Clash.Core" ] && return 0
+  done
+  return 1
+}
+f50_watch_sync() (
+  [ -n "$CLASH_ROOT" ] && [ -f "$0" ] || return 0
+  p="$CLASH_ROOT/Policy"
+  [ -z "$F50_V6_WATCHER$F50_AUTO_REPAIR" ] || return 0
+  case "$1:$2" in
+    stop:*|recover:*|policy:flush) rm -f "$p/.ipv6-watch"; return ;;
+    start:*|restart:*|boot:*|policy:apply|policy:boot-apply) ;;
+    *) return ;;
+  esac
+  if [ -e "$p/stopped" ] || ! grep -Eq '^traffic_mode=(tun|tproxy)$' "$p/options.conf"; then rm -f "$p/.ipv6-watch"; return; fi
+  unset KANO_TPROXY_TASK F50_SERVICE_LEASED F50_INSTALL_TRANSACTION F50_SERVICE_CAPTURED F50_BOOT_RETRY_ACTIVE
+  nohup sh "$0" watch-ipv6 </dev/null >/dev/null 2>&1 &
+  echo "$!" > "$p/.ipv6-watch"
+)
+f50_watch_check() {
+  f50_watch_current "$CLASH_ROOT/Policy" "$F50_V6_WATCHER" || return 1
+  f50_expand_ipv6_bypass_suffixes "$CLASH_ROOT" check
+  [ "$?" = 2 ] || return 0
+  watch_before=$pa
+  sleep 3
+  f50_expand_ipv6_bypass_suffixes "$CLASH_ROOT" check
+  [ "$?" = 2 ] && [ "$watch_before" = "$pa" ] || return 0
+  sh "$0" policy apply || return 0
 }
 f50_boot_network() (
   addresses=$(ip -o addr show 2>/dev/null) || exit 1
@@ -2123,6 +2334,24 @@ f50_boot_network() (
     done
   } | sort -u
 )
+if [ "$1" = dns-check ]; then f50_dns_report; exit $?; fi
+if [ "$1" = watch-ipv6 ]; then
+  export F50_V6_WATCHER=$$
+  retry_after=0; reset_at=0; restarts=0; last_fault=
+  sleep 3
+  while f50_watch_owner "$CLASH_ROOT/Policy" "$$"; do
+    f50_watch_tick || :
+    if f50_v6_enabled "$CLASH_ROOT/Policy" && f50_watch_check && command -v timeout >/dev/null 2>&1; then
+      start=$(date +%s)
+      timeout 45 ip -6 monitor address | while read -r event; do
+        case "$event" in *inet6*) f50_watch_check || break ;; esac
+      done
+      [ "$(date +%s)" -ge $((start+5)) ] && continue
+    fi
+    sleep 30
+  done
+  exit 0
+fi
 f50_retry_boot_service() (
   boot_service=$1
   shift
@@ -2132,8 +2361,12 @@ f50_retry_boot_service() (
   boot_wait=\${F50_BOOT_WAIT_MAX:-$boot_wait}
   boot_max=\${F50_BOOT_MAX_ATTEMPTS:-$boot_max}
   wait_lan_v6=0; policy="$boot_root/Policy"
-  if grep -q '^[[:space:]]*::' "$policy/ipv6_bypass_suffixes.txt" 2>/dev/null &&
-     awk '/^ipv6=on$/{v=1}/^traffic_mode=tproxy$/{t=1}END{exit !(v&&t)}' "$policy/options.conf" 2>/dev/null; then wait_lan_v6=1; fi
+  f50_v6_enabled "$policy" && wait_lan_v6=1
+  boot_log="\${boot_root%/*}/kano_policy_boot.log"
+  umask 077
+  [ "$boot_root" = /data/clash ] || boot_log="$boot_root/kano_policy_boot.log"
+  ( : > "$boot_log" ) || boot_log=/dev/null
+  boot_record() { echo "$*" >> "$boot_log" || :; }
   boot_attempt=1
   while :; do
     waited=0; previous=
@@ -2147,17 +2380,23 @@ f50_retry_boot_service() (
       sleep 3; waited=$((waited + 3))
     done
     if [ -f "$policy/stopped" ]; then
-      echo F50_BOOT_SKIPPED=stopped; return 0
+      boot_record result=stopped; echo F50_BOOT_SKIPPED=stopped; return 0
     fi
     boot_output=$(F50_BOOT_RETRY_ACTIVE=1 sh "$boot_service" "$@" 2>&1); boot_rc=$?
-    if [ "$boot_rc" -ne 0 ] && [ "$boot_attempt" -lt "$boot_max" ] && [ ! -f "$policy/stopped" ] &&
+    boot_stage=controller
+    case "$boot_output" in *F50_CORE_STARTED=1*|*START_STATE=started_verified_process*) boot_stage=finalize ;; esac
+    case "$boot_output" in *F50_BOOT_RETRY=network*) boot_stage=network_changed ;; esac
+    boot_record "attempt=$boot_attempt wait=$waited stage=$boot_stage rc=$boot_rc"
+    if [ "$boot_stage" != finalize ] && [ "$boot_rc" -ne 0 ] && [ "$boot_attempt" -lt "$boot_max" ] && [ ! -f "$policy/stopped" ] &&
        ! printf '%s\\n' "$boot_output" | grep -qi '^F50_ERROR=operation_release_unverified$' &&
        printf '%s\\n' "$boot_output" | grep -Eiq 'F50_BOOT_RETRY=network|(i/o|handshake|connection|operation) timeout|timeout was reached|client\\.timeout exceeded|timed out|context deadline exceeded|network is unreachable|temporary failure|connection refused|no such host|could not resolve|failed to connect|f50_error=operation_busy'; then
+      boot_record "retry=$boot_attempt"
       echo "F50_WARNING=boot_retry_$boot_attempt"
       sleep "\${F50_BOOT_RETRY_DELAY:-15}"
       boot_attempt=$((boot_attempt + 1))
       continue
     fi
+    boot_record "result=$boot_rc"
     [ -z "$boot_output" ] || printf '%s\\n' "$boot_output"
     return "$boot_rc"
   done
@@ -2176,8 +2415,20 @@ f50_run_controller_once() (
   case "$1:$2" in start:*|restart:*|boot:*|policy:apply|policy:boot-apply|policy:verify) ;;
     *) "$binary" "$@"; exit $?;;
   esac
-  if ! awk '/^ipv6=on$/{v=1}/^dns_hijack=on$/{d=1}/^traffic_mode=off$/{o=1}END{exit !(v&&d&&!o)}' "$f50_dns_options"; then "$binary" "$@"; exit $?; fi
-  f50_ipv6_nat_unavailable || { "$binary" "$@"; exit $?; }
+  if ! grep -qx 'dns_hijack=on' "$f50_dns_options" || grep -qx 'traffic_mode=off' "$f50_dns_options"; then "$binary" "$@"; exit $?; fi
+  split=0
+  if grep -qx 'ipv6=on' "$f50_dns_options" && f50_ipv6_nat_unavailable; then split=1; fi
+  # Start without redirects. A later policy apply can enable them without restarting the core.
+  case "$1:$2" in
+    policy:verify)
+      if [ "$split" = 0 ] && [ ! -f "$f50_dns_root/Policy/.dns-pending" ]; then "$binary" "$@"; exit $?; fi ;;
+    policy:apply|policy:boot-apply)
+      if [ "$split" = 0 ] && f50_dns_ready "$f50_dns_options"; then
+        "$binary" "$@" || exit $?
+        rm -f "$f50_dns_root/Policy/.dns-pending"
+        exit 0
+      fi ;;
+  esac
   [ ! -L "$f50_dns_options" ] || { echo F50_ERROR=ipv6_dns_options_unsafe; exit 1; }
   umask 077
   dns4_batch="$f50_dns_root/Policy/.ipv4_dns.$$"
@@ -2196,14 +2447,49 @@ f50_run_controller_once() (
   "$binary" "$@"; f50_dns_rc=$?
   f50_dns_restore_options || exit 1
   [ "$f50_dns_rc" = 0 ] || exit "$f50_dns_rc"
-  case "$1:$2" in policy:verify) f50_ipv4_dns_rules verify;; *) f50_ipv4_dns_rules apply;; esac || exit 1
+  pending="$f50_dns_root/Policy/.dns-pending"
+  if [ "$1:$2" = policy:verify ]; then
+    if [ -f "$pending" ]; then echo F50_WARNING=dns_hijack_pending; exit 0; fi
+    f50_ipv4_dns_rules verify || exit 1
+  else
+    if ! f50_dns_ready "$f50_dns_options"; then
+      : > "$pending" || exit 1
+      echo F50_WARNING=dns_hijack_pending
+      exit 0
+    fi
+    if [ "$split" = 0 ]; then
+      "$binary" policy apply || exit $?
+      rm -f "$pending"
+      exit 0
+    fi
+    f50_ipv4_dns_rules apply || exit 1
+    rm -f "$pending"
+  fi
   echo F50_WARNING=ipv6_nat_unavailable_ipv4_dns_preserved
 )
 f50_run_controller() {
-  [ "$1" = boot ] || { f50_run_controller_once "$@"; return; }
+  if [ -n "$F50_V6_WATCHER" ]; then
+    f50_watch_current "$CLASH_ROOT/Policy" "$F50_V6_WATCHER" || return 1
+    f50_expand_ipv6_bypass_suffixes "$CLASH_ROOT" check
+    [ "$?" = 2 ] || return 0
+    # Keep the last applied list if the controller fails after expanding the new prefix.
+    bf="$CLASH_ROOT/Policy/device_bypass.txt"
+    saved_list="$CLASH_ROOT/Policy/.ipv6-previous.$$"
+    if [ -f "$bf" ]; then cp -p "$bf" "$saved_list" || return 1; else : > "$saved_list" || return 1; fi
+    if f50_run_controller_once "$@"; then rm -f "$saved_list"; return 0; fi
+    mv -f "$saved_list" "$bf"
+    return 1
+  fi
+  if [ "$1" != boot ]; then
+    f50_run_controller_once "$@" || return $?
+    f50_watch_sync "$@" || echo F50_WARNING=ipv6_watch_failed
+    return 0
+  fi
   boot_before=$(f50_boot_network)
   f50_run_controller_once "$@"; boot_rc=$?
-  if [ "$boot_rc" != 0 ]; then
+  if [ "$boot_rc" = 0 ]; then
+    f50_watch_sync "$@" || echo F50_WARNING=ipv6_watch_failed
+  else
     boot_latch="${F50_ROOT_FALLBACK}/Policy/stopped"
     if [ "$(cat "$boot_latch" 2>/dev/null)" = 'explicit start required' ] &&
        "$binary" verify-stopped && "$binary" verify-clean &&
@@ -2215,9 +2501,20 @@ f50_run_controller() {
   return "$boot_rc"
 }
 # KANO_IPV6_SUFFIX_LAN_ONLY=2
-# KANO_IPV6_DNS_SPLIT=13
+# KANO_IPV6_DNS_SPLIT=15
 `; }
 
+function buildF50TableProbe() { return `f50_table_absent() {
+  case "$1" in
+    *'Table does not exist'*|*'table does not exist'*|*'Address family not supported'*|*'address family not supported'*) return 0 ;;
+    ip6tables*:*'No such file or directory'*|ip6tables*:*'Protocol not supported'*) return 0 ;;
+  esac
+  return 1
+}
+`; }
+function buildF50NatProbe() { return buildF50TableProbe() + `if probe=$(ip6tables -w 5 -t nat -S 2>&1); then echo F50_IPV6_NAT=1
+elif f50_table_absent "$probe"; then echo F50_IPV6_NAT=0
+else echo F50_IPV6_NAT=unknown; fi`; }
 function buildF50InspectHelpers() { return `f50_inspect() {
   f50_scan "$F50_WORK/pids" || return 1
   f50_network_snapshot "$F50_WORK/net" || return 1
@@ -2483,7 +2780,7 @@ if [ -x "$F50_ROOT/Tools/kano-gist-sync" ] && [ "$resume_schedule" = 1 ]; then
 fi
 }
 f50_patch_service() {
-  ${buildF50OriginalServicePatchScript('"$1"')}
+  ${arguments[0] ? 'sh "$F50_WORK/service.patch" "$1"' : buildF50OriginalServicePatchScript('"$1"')}
 }
 f50_start_service() {
   service_output=$(
@@ -2572,16 +2869,27 @@ EOF_F50_START_STATUS
 }
 `; }
 function buildF50InspectScript() {
+  // Stage the static Service patch once, keeping both root requests within the transport budget.
+  const stage = arguments[0] ? ` || exit 1
+patch=$(mktemp "$F50_DATA/.f50-check.XXXXXX") || exit 1
+cat > "$patch" <<'F50_SERVICE_PATCH_EOF' || exit 1
+${buildF50OriginalServicePatchScript('"$1"')}
+F50_SERVICE_PATCH_EOF
+sh -n "$patch" || { rm -f "$patch"; exit 1; }
+echo "F50_PATCH=$patch:$(sha256sum "$patch" | awk '{print $1}')"` : '';
   return buildF50MaintenanceFunctions('inspect') + `
 F50_WORK=$(mktemp -d "$F50_DATA/.f50-check.XXXXXX") || exit 1
 trap 'rm -rf "$F50_WORK"' EXIT
-f50_inspect
+f50_inspect${stage}
 `;
 }
 // Preflight counts unpacked files and copied data. The old tree is moved on the
 // same filesystem. Reject symlinks in staging before probing any component.
 function buildF50InstallScript(uploaded) {
-  return buildF50MaintenanceFunctions('install') + '\nZIP=' + shellQuote(uploaded) + '\n' + `# The transaction owns staging, backup, activation and rollback until a terminal result.
+  const staged = arguments.length > 1;
+  const patch = staged && /^F50_PATCH=(\/data\/\.f50-check\.[a-zA-Z0-9]{6,12}):([a-f0-9]{64})\r?$/m.exec(arguments[1]);
+  if (staged && !patch) throw new Error('F50_INSTALL_CODE=service_patch_failed');
+  const transaction = `# The transaction owns staging, backup, activation and rollback until a terminal result.
 set +e
 F50_WORK=$(mktemp -d "$F50_DATA/.f50-install.XXXXXX") || { echo F50_INSTALL_CODE=stage_create_failed; exit 1; }
 STAGE="$F50_WORK/unpacked"; PKG=; BACKUP=; HAD_OLD=0; MOVED_OLD=0; COMMITTED=0; SUCCESS=0
@@ -2670,6 +2978,9 @@ f50_install_finish() {
 }
 trap f50_install_finish EXIT
 trap 'F50_INSTALL_CODE=interrupted; exit 130' HUP INT TERM
+${staged ? `patch=${shellQuote(patch[1])}
+[ -f "$patch" ] && [ ! -L "$patch" ] && mv "$patch" "$F50_WORK/service.patch" &&
+  [ "$(sha256sum "$F50_WORK/service.patch" | awk '{print $1}')" = ${patch[2]} ] || { f50_install_fail service_patch_failed; exit 1; }` : ''}
 if ! mkdir "$LOCK" 2>/dev/null; then f50_install_fail installation_busy; exit 1; fi
 LOCKED=1
 export F50_INSTALL_TRANSACTION="$F50_WORK"
@@ -2886,6 +3197,12 @@ elif [ "$NEEDS_CONFIG" != ready ]; then
   status=installed_needs_configuration
 elif f50_start_service start 85; then
   status=installed_running
+elif [ "$HAD_OLD:$F50_OLD_FOUND:$F50_START_CODE" = 0:0:service_failed ] &&
+     printf '%s\\n' "$F50_START_DETAIL" | grep -Eiq 'network is unreachable|no such host|could not resolve host|temporary failure in name resolution|i/o timeout' &&
+     CLASH_ROOT="$F50_ROOT" f50_limit 5 sh "$F50_ROOT/Scripts/Clash.Service" verify-stopped >/dev/null 2>&1 &&
+     CLASH_ROOT="$F50_ROOT" f50_limit 5 sh "$F50_ROOT/Scripts/Clash.Service" verify-clean >/dev/null 2>&1; then
+  printf 'explicit start required\\n' > "$F50_ROOT/Policy/stopped" || { f50_install_fail stopped_latch_failed; exit 1; }
+  status=installed_waiting_network
 else
   f50_install_fail "$F50_START_CODE" "$F50_START_DETAIL"
   exit 1
@@ -2900,6 +3217,7 @@ if [ -n "$BACKUP" ]; then
 fi
 exit 0
 `;
+  return buildF50MaintenanceFunctions('install', staged) + '\nZIP=' + shellQuote(uploaded) + '\n' + transaction.replace(/^ +/gm, '');
 }
 // 安装/卸载由页面驱动、设备端执行：页面一旦消失，设备上的任务仍在跑，新页面却看不到任何痕迹，
 // 用户只能凭感觉重试，然后被设备租约拒绝。用短时效标记把这件事记下来，让后面的面板能开口提醒。
@@ -2945,7 +3263,7 @@ async function installF50PackageAtDevicePath(uploaded) {
   lastInstallDiagnostic = null;
   try {
     operationStage('检查旧运行环境');
-    const checked = await runShellWithRoot(buildF50InspectScript(), 25000);
+    const checked = await runShellWithRoot(buildF50InspectScript(true), 25000);
     const text = String(checked?.content || '');
     if (!checked?.success || !text.includes('F50_INSPECT_OK=1')) {
       throw new Error(text || 'F50_INSTALL_CODE=old_environment_inspection_failed');
@@ -2953,7 +3271,7 @@ async function installF50PackageAtDevicePath(uploaded) {
     const hasOld = /^F50_OLD_FOUND=1$/m.test(text);
     operationStage(hasOld ? '清理旧环境并安装组件' : '解压、校验并安装组件');
     // 解包 35s、启动 85s、清理与复制用户数据串行执行，150s 在慢盘上不够用。
-    const result = await runShellWithRoot(buildF50InstallScript(uploaded), 240000);
+    const result = await runShellWithRoot(buildF50InstallScript(uploaded, text), 240000);
     const output = String(result?.content || '');
     if (/^F50_INSTALL_COMPONENTS_OK=1$/m.test(output)) {
       pluginArtifactsRemoved = false; f50BackendReady = false;
@@ -2967,6 +3285,7 @@ async function installF50PackageAtDevicePath(uploaded) {
     const state = (output.match(/^F50_INSTALL_STATUS=(.+)$/m) || [])[1];
     const configState = (output.match(/^F50_CONFIG_STATE=(.+)$/m) || [])[1];
     let message = state === 'installed_running' ? '组件已安装并启动，网络接管规则已生效'
+      : state === 'installed_waiting_network' ? '组件已安装，联网启动失败，核心保持停止。网络恢复后点“启动”即可，无需重新下载'
       : state === 'installed_stopped' ? '组件已更新；核心保持停止，接管规则未下发'
       : configState === 'invalid_subscription' ? '组件已安装，但订阅地址无效；请填写不含账号信息的 HTTP 或 HTTPS 订阅地址后启动'
       : configState === 'invalid_config' ? '组件已安装，但原配置格式有误；请修正后启动'
@@ -2979,7 +3298,7 @@ async function installF50PackageAtDevicePath(uploaded) {
     if (refreshBootButtonState) await refreshBootButtonState();
     clearF50OperationInFlight();
     operationFinish(true, message);
-    createToast(safeTextToHtml(message), warning || recoveredWithFallback ? 'yellow' : 'green', 9000);
+    createToast(safeTextToHtml(message), warning || recoveredWithFallback || state === 'installed_waiting_network' ? 'yellow' : 'green', 9000);
     return true;
   } catch (error) {
     if (error?.name === 'OperationCancelled') return false;
@@ -3088,7 +3407,7 @@ async function installF50PackageFromNetwork() {
       createToast(safeTextToHtml(lastInstallDiagnostic.summary), 'red', 15000);
       return false;
     }
-    // 上一次在线安装若在下载阶段被关掉页面，整包会留在设备上（清理在页面 finally 里，页面没了就不执行）。
+    // 页面中断或安装事务失败时保留完整包，下次可离线重试。
     // 能复用就省一次 67MB 传输；不能复用（缺失/损坏/版本不配套）就地清掉。
     const reuseCached = await offerCachedArchive();
     markF50OperationInFlight('安装');
@@ -3105,12 +3424,18 @@ async function installF50PackageFromNetwork() {
       createToast('组件包下载失败<br>' + safeTextToHtml(lastInstallDiagnostic.summary || detail), 'red', 15000);
       return false;
     }
-    try { return await installF50PackageAtDevicePath(DOWNLOAD_ZIP); }
-    finally {
-      const removed = await runShellWithRoot('rm -f ' + shellQuote(DOWNLOAD_ZIP) + ' ' + shellQuote(DOWNLOAD_LOG) + ' ' + shellQuote(DOWNLOAD_SOURCE_FILE), 5000)
+    const installed = await installF50PackageAtDevicePath(DOWNLOAD_ZIP);
+    if (installed) {
+      const cache = [DOWNLOAD_ZIP, DOWNLOAD_LOG, DOWNLOAD_SOURCE_FILE];
+      for (const id of [1, 2, 3]) {
+        const part = DOWNLOAD_ZIP + '.new.mirror' + id;
+        cache.push(part, part + '.resume', part + '.headers');
+      }
+      const removed = await runShellWithRoot('rm -f ' + cache.map(shellQuote).join(' '), 5000)
         .catch(error => ({success:false, content:f50Diagnostic(error?.message || String(error)).details}));
       if (!removed?.success && lastInstallDiagnostic) lastInstallDiagnostic.details += '\nF50_INSTALL_WARNING=download_cache_cleanup_failed';
     }
+    return installed;
   }, null, true);
 }
 
@@ -3572,7 +3897,7 @@ function networkStateKey(state, { runtimeOnly = false } = {}) {
 
 async function normalizeIpv6DnsCapability(state) {
   if (!state?.options || state.options.traffic_mode === 'off' || state.options.ipv6 !== 'on' || state.options.dns_hijack !== 'on') return false;
-  const probe = await runShellWithRoot("probe=$(ip6tables -w 5 -t nat -S 2>&1); rc=$?; if [ \"$rc\" = 0 ]; then echo F50_IPV6_NAT=1; elif printf '%s\\n' \"$probe\" | grep -Eiq \"can't initialize ip6tables table.*nat|Table does not exist\"; then echo F50_IPV6_NAT=0; else echo F50_IPV6_NAT=unknown; fi", 7000);
+  const probe = await runShellWithRoot(buildF50NatProbe(), 7000);
   if (!probe?.success || !/^F50_IPV6_NAT=0$/m.test(String(probe.content || ''))) return false;
   createToast('当前内核不支持 IPv6 NAT；已保留 IPv4 DNS 劫持，IPv6 接管仍保持开启。', 'yellow', 10000);
   return true;
@@ -5149,7 +5474,10 @@ exit "$kano_task_rc"`;
     const sources = [CLASH_PACKAGE_PRIMARY_URL, CLASH_PACKAGE_URL, CLASH_PACKAGE_REPO_URL].filter(Boolean);
     const errors = [];
     for (const packageUrl of sources) {
-      operationStage('下载并校验组件包：来源 ' + (sources.indexOf(packageUrl) + 1) + '/' + sources.length);
+      const mirror = sources.indexOf(packageUrl) + 1;
+      const part = DOWNLOAD_ZIP + '.new.mirror' + mirror;
+      const stage = '下载并校验组件包：来源 ' + mirror + '/' + sources.length;
+      operationStage(stage);
       const result = await runShellWithRoot(`
         set +e
         ZIP=${shellQuote(DOWNLOAD_ZIP)}
@@ -5159,25 +5487,54 @@ exit "$kano_task_rc"`;
         ${dataSpaceGuardCmd('echo "ARCHIVE_SPACE_LOW=$kano_data_avail_kb"; exit 1')}
         printf 'TRY_PACKAGE_URL=%s\\n' ${shellQuote(packageUrl)} > "$LOG" || exit 1
         (
-        NEW="$ZIP.new.$$"
-        trap 'worker_rc=$?; rm -f "$NEW" "$NEW.verify"; if [ "$worker_rc" -ne 0 ]; then echo "ARCHIVE_WORKER_FAILED=$worker_rc"; fi' EXIT
-        "$CURL_BIN" -fsSL --connect-timeout 30 --max-time 590 --retry 0 \
-          ${shellQuote(packageUrl)} -o "$NEW"
-        download_rc=$?
-        if [ "$download_rc" -ne 0 ]; then
+        umask 077
+        NEW=${shellQuote(part)}
+        url=${shellQuote(packageUrl)}
+        trap 'worker_rc=$?; rm -f "$NEW.headers"; if [ "$worker_rc" -ne 0 ]; then echo "ARCHIVE_WORKER_FAILED=$worker_rc"; fi' EXIT
+        trap '' HUP
+        # 只续传同源且有校验标识的文件。重定向时只读取最终响应头。
+        for attempt in 1 2 3 4; do
+          set --
+          if [ -s "$NEW" ] && [ "$(sed -n '1p' "$NEW.resume" 2>/dev/null)" = "$url" ]; then
+            validator=$(sed -n '2p' "$NEW.resume")
+            [ -z "$validator" ] || set -- -C - -H "If-Range: $validator"
+          fi
+          if [ "$#" = 0 ]; then rm -f "$NEW" "$NEW.resume" || exit 1; fi
+          echo "ARCHIVE_ATTEMPT=$attempt"
+          "$CURL_BIN" -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 90 --retry 0 \
+            -D "$NEW.headers" "$@" "$url" -o "$NEW"
+          download_rc=$?
+          if [ "$download_rc" = 0 ]; then
+            if [ -s "$NEW" ] && unzip -t "$NEW" >/dev/null 2>&1; then break; fi
+            rm -f "$NEW" "$NEW.resume"
+            [ "$#" != 0 ] && [ "$attempt" != 4 ] && continue
+            echo ARCHIVE_VERIFY_FAILED=zip; exit 1
+          fi
           echo "ARCHIVE_DOWNLOAD_FAILED=$download_rc"
-          exit 1
-        fi
-        [ -s "$NEW" ] || {
-          echo "ARCHIVE_VERIFY_FAILED=empty"
-          exit 1
-        }
-        size="$(wc -c < "$NEW" 2>/dev/null || echo 0)"
-        unzip -t "$NEW" >"$NEW.verify" 2>&1 || {
-          echo "ARCHIVE_VERIFY_FAILED=zip"
-          cat "$NEW.verify" 2>/dev/null || true
-          exit 1
-        }
+          case "$download_rc" in
+            33|36) rm -f "$NEW" "$NEW.resume" ;;
+            22) status=$(awk '/^HTTP\\//{code=$2} END{print code}' "$NEW.headers")
+                case "$status" in
+                  416) [ "$#" != 0 ] || exit 1; rm -f "$NEW" "$NEW.resume" ;;
+                  408|429|5??) : ;;
+                  *) exit 1 ;;
+                esac ;;
+            5|6|7|16|18|28|35|52|55|56|92)
+              if [ -s "$NEW" ] && [ "$#" = 0 ]; then
+                validator=$(tr -d '\\r' < "$NEW.headers" | awk '
+                  /^HTTP\\// {etag=modified=""}
+                  tolower($1)=="etag:" && $2~/^".*"$/ {etag=$2}
+                  tolower($1)=="last-modified:" {sub(/^[^ ]+ +/,"");modified=$0}
+                  END {print etag!=""?etag:modified}')
+                if [ -n "$validator" ]; then printf '%s\\n%s\\n' "$url" "$validator" > "$NEW.resume"
+                else rm -f "$NEW"; fi
+              fi ;;
+            *) exit 1 ;;
+          esac
+          [ "$attempt" != 4 ] || exit 1
+          sleep $((attempt * 4))
+        done
+        size=$(wc -c < "$NEW") || exit 1
         # v7.3.4 FINAL: do not reject an otherwise valid ZIP by exact internal path names here.
         # Package-root/component discovery happens after extraction, where nested/case-varied layouts can be normalized.
         mv -f "$NEW" "$ZIP" || exit 1
@@ -5186,8 +5543,7 @@ exit "$kano_task_rc"`;
         chmod 600 ${shellQuote(DOWNLOAD_SOURCE_FILE)} 2>/dev/null || true
         printf 'ARCHIVE_SOURCE=%s\\n' ${shellQuote(packageUrl)}
         echo "ARCHIVE_BYTES=$size"
-        # verify 残留无害：EXIT trap 亦会清理；不应作废已下载的包。
-        rm -f "$NEW.verify" 2>/dev/null || true
+        rm -f "$NEW.headers" "$NEW.resume" 2>/dev/null || true
         trap - EXIT
         echo "ARCHIVE_READY=downloaded"
         ) >>"$LOG" 2>&1 < /dev/null &
@@ -5196,17 +5552,24 @@ exit "$kano_task_rc"`;
       let content = String(result.content || '');
       if (result.deviceCompleted === false) return { ok: false, stage: 'lease', source: '', message: content, content };
       if (result.success && /^ARCHIVE_DOWNLOAD_STARTED=1$/m.test(content)) {
-        const deadline = Date.now() + 900000;
+        let deadline = Date.now() + 900000, lastBytes = 0;
         let finished = false;
         while (Date.now() < deadline) {
           if (activeCriticalOperation?.token.cancelled) throw operationCancelled();
-          const log = await hostRunShellWithRoot.call(globalThis, 'tail -n 100 ' + shellQuote(DOWNLOAD_LOG), 5000)
+          const log = await hostRunShellWithRoot.call(globalThis, 'tail -n 100 ' + shellQuote(DOWNLOAD_LOG) +
+            ' || exit 1; part=' + shellQuote(part) + '; if [ -f "$part" ]; then echo "ARCHIVE_PROGRESS=$(wc -c < "$part")"; fi', 5000)
             .then(f50ShellReply).catch(error => ({ success: false, content: error?.message || String(error) }));
           content = String(log.content || '');
           if (log.success && /^ARCHIVE_READY=downloaded$/m.test(content)) {
             return { ok: true, stage: 'ready', source: packageUrl, message: '', content };
           }
           if (log.success && /^ARCHIVE_WORKER_FAILED=/m.test(content)) { finished = true; break; }
+          const bytes = Number(content.match(/^ARCHIVE_PROGRESS=\s*(\d+)$/m)?.[1] || 0);
+          if (log.success && bytes && bytes !== lastBytes) {
+            lastBytes = bytes;
+            deadline = Date.now() + 900000;
+            operationStage(stage + '，已下载 ' + (bytes / 1048576).toFixed(1) + ' MB');
+          }
           // 64MB 级下载每秒轮询只增加 root 往返；2.5 秒粒度足够及时看到完成或失败。
           await new Promise(resolve => setTimeout(resolve, 2500));
         }
@@ -6072,9 +6435,13 @@ exit "$kano_task_rc"`;
     });
     const cleanupSet = new Set(collectRuleOverrideTexts(normalized, cleanupConfig));
     const middleRules = currentRules.filter((rule) => !cleanupSet.has(String(rule || '').trim()));
-    out.rules = hasActiveRuleOverride(normalized)
-      ? [...prependRules, ...middleRules, ...appendRules]
-      : middleRules;
+    if (hasActiveRuleOverride(normalized)) {
+      const fallback = middleRules.findIndex(rule => /^\s*(?:MATCH|FINAL)\s*,/i.test(rule));
+      middleRules.splice(fallback < 0 ? middleRules.length : fallback, 0,
+        ...new Set(appendRules.filter(rule => !prependRules.includes(rule))));
+      middleRules.unshift(...new Set(prependRules));
+    }
+    out.rules = middleRules;
     return out;
   };
 
@@ -9198,6 +9565,10 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
       probeShell(`
         START_LOG=${shellQuote('/data/kano_clash_start.log')}
         RUN_LOG=${shellQuote(LOG_FILE)}
+        if [ -s /data/kano_policy_boot.log ]; then
+          echo "[最近一次自启]"
+          tail -n 20 /data/kano_policy_boot.log | grep -E '^(attempt|retry|result)='
+        fi
         echo "[Clash.Service 启动输出]"
         if [ -f "$START_LOG" ]; then tail -n 100 "$START_LOG" 2>/dev/null || echo "（无法读取启动日志）"; else echo "（暂无启动输出）"; fi
         echo
@@ -9269,13 +9640,10 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
           echo "CORE_SIZE=0"
           echo "CORE_ELF=0"
         fi
-        probe_nat=$(ip6tables -w 5 -t nat -S 2>&1); rc_nat=$?
-        if [ "$rc_nat" = 0 ]; then
-          echo "IPV6_NAT=1"
-        elif printf '%s\\n' "$probe_nat" | grep -Eiq "can't initialize ip6tables table.*nat|Table does not exist"; then
-          echo "IPV6_NAT=0"
-        else
-          echo "IPV6_NAT=unknown"
+        (${buildF50NatProbe()}) | sed 's/^F50_//'
+        service="\${CORE%/Proxy/*}/Scripts/Clash.Service"
+        if [ -n "$PID" ] && grep -qx '# KANO_IPV6_DNS_SPLIT=15' "$service" 2>/dev/null; then
+          sh "$service" dns-check 2>/dev/null || :
         fi
         CFG_FILE=${shellQuote(CLASH_CONFIG)}
         if [ -r "$CFG_FILE" ]; then
@@ -9299,7 +9667,7 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
         else
           echo "TUN6_STATE=no_addr"
         fi
-        `, 8 * 1000));
+        `, 13 * 1000));
       // 遍历 /proc 找遗留测试进程最慢，单独一路，回来后再补进详细信息。
       const stalePromise = settle('遗留测试进程', pidPromise.then((pid) => (pid ? probeShell(`
         CORE=${shellQuote(CLASH_CORE)}
@@ -9421,9 +9789,24 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
         if (policyState.options.ipv6 == 'on' && configIpv6Val == 'false') {
           problems.push('IPv6 开关已开但 config.yaml 为 ipv6:false');
         }
+        const dnsEnabled = policyState.options.dns_hijack == 'on' && policyState.options.traffic_mode != 'off';
+        const dnsLabel = value => ({
+          ok: '正常', no_reply: '无响应', invalid: '报文异常', truncated: '响应截断', empty: '无记录',
+          rcode_2: '解析失败', rcode_5: '拒绝', ready: '正常', conflict: '其他进程占用',
+          missing: '监听不完整', order: '前置规则可能拦截', partial: '规则不完整', absent: '未接管',
+          unknown: '无法确认', untested: '缺少探测工具',
+        })[value] || value || '未检测';
+        if (dnsEnabled && pid) {
+          if (['conflict', 'missing'].includes(proc.DNS_SOCKET)) problems.push('DNS ' + dnsLabel(proc.DNS_SOCKET));
+          if (['absent', 'partial', 'order'].includes(proc.DNS_RULES)) problems.push('IPv4 DNS ' + dnsLabel(proc.DNS_RULES));
+          for (const protocol of ['UDP', 'TCP']) {
+            const result = proc['DNS_' + protocol];
+            if (result && !['ok', 'untested'].includes(result)) problems.push('DNS ' + protocol + ' ' + dnsLabel(result));
+          }
+        }
         const ipv6NatText = proc.IPV6_NAT == '1' ? '支持' : (proc.IPV6_NAT == '0' ? '不支持（仅劫持 IPv4 DNS）' : '未读取');
         const configIpv6Summary = configIpv6Val ? `config ipv6:${configIpv6Val}` : '';
-        const ipv6NatDowngraded = policyState.options.ipv6 == 'on' && policyState.options.dns_hijack == 'on' && proc.IPV6_NAT == '0';
+        const ipv6NatDowngraded = policyState.options.ipv6 == 'on' && dnsEnabled && proc.IPV6_NAT == '0';
         const rows = [
           ['总览', problems.length ? `需注意：${problems.join('；')}` : '正常'],
           ['安装与启动', `${runStateLabels[runtimeState.state] || runtimeState.state} · 自启 ${bootLabels[bootState.state] || bootState.state}`],
@@ -9433,6 +9816,7 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
           ['Web 面板', health.panel],
           ['节点来源', health.providers],
           ['活动连接', connectionStatus],
+          ['DNS 解析', proc.DNS_PORT ? `本机 ${proc.DNS_PORT} · 监听 ${dnsLabel(proc.DNS_SOCKET)} · UDP ${dnsLabel(proc.DNS_UDP)} · TCP ${dnsLabel(proc.DNS_TCP)}` : '未检测'],
           ...(ipv6NatDowngraded ? [['IPv6 DNS', '内核缺 IPv6 NAT：仅劫持 IPv4 DNS，原生 IPv6 DNS 不会重定向']] : []),
           ['未实测', `${health.unverified || '数据面接管、代理连通性'}（进程与 API 状态不能替代）`],
           ...(degraded.length ? [['读取降级', degraded.join('；')]] : []),
@@ -9441,6 +9825,8 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
           ['控制地址', `${controllerInfo.externalController}${controllerInfo.usingFallbackController ? '（默认值）' : '（已读取配置）'}`],
           ['API 地址', controllerInfo.apiBase],
           ['访问密钥', controllerInfo.secretSet ? '已配置' : '未设置'],
+          ['IPv4 DNS 接管', dnsEnabled ? dnsLabel(proc.DNS_RULES) : '已关闭'],
+          ['DNS 检测范围', '本机查询 www.baidu.com 的 A 记录，可能命中缓存。规则检查不代表下游设备的 53 端口实测结果。'],
           ['IPv6 诊断', `NAT ${ipv6NatText} · ${configIpv6Summary || 'config ipv6 未读取'} · dns.listen ${proc.CONFIG_DNS_LISTEN || '未读取'} · TUN6 ${proc.TUN6_STATE || '未读取'}`],
           ['核心命令行', proc.CMDLINE || '无'],
           ['进程类型', proc.PROCESS_KIND == 'runtime' ? '真实运行核心' : (proc.PROCESS_KIND == 'config_test' ? '配置测试进程（不计为运行）' : '无')],
@@ -10450,11 +10836,11 @@ btn_disabled.onclick = async () => {
     get('#mm_policy_dns').addEventListener('change', syncIpv6DnsHint);
     updateDeviceBypassScope();
     syncSuffixPreview();
-    probeShell("probe=$(ip6tables -w 5 -t nat -S 2>&1); rc=$?; if [ \"$rc\" = 0 ]; then echo 1; elif printf '%s\\n' \"$probe\" | grep -Eiq \"can't initialize ip6tables table.*nat|Table does not exist\"; then echo 0; else echo unknown; fi", 5000)
+    probeShell(buildF50NatProbe(), 7000)
       .then((res) => {
         const out = String(res?.content || '').trim();
-        if (out === '1') ipv6NatCapable = true;
-        else if (out === '0') ipv6NatCapable = false;
+        if (out === 'F50_IPV6_NAT=1') ipv6NatCapable = true;
+        else if (out === 'F50_IPV6_NAT=0') ipv6NatCapable = false;
         syncIpv6DnsHint();
       })
       .catch(() => {});

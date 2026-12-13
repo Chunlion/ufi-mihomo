@@ -104,8 +104,8 @@ test('background downloads tolerate a failed log read without restarting the wor
   assert.equal((await download()).ok, true);
   assert.equal(calls.length, 1);
   assert.equal(reads.length, 3);
-  assert.match(calls[0], /--max-time 590/);
-  assert.doesNotMatch(calls[0], /--speed-time|--speed-limit/);
+  assert.doesNotMatch(calls[0], /--max-time/);
+  assert.match(calls[0], /--speed-limit 1 --speed-time 90/);
   assert.match(calls[0], /< \/dev\/null &/);
 });
 
@@ -114,16 +114,67 @@ test('unconfirmed background download retains the lease and never tries another 
   await assert.rejects(download(), { name: 'OperationCancelled' });
   assert.equal(op.uncertain, true);
   assert.equal(calls.length, 1);
-  const attempt = Number(calls[0].match(/--max-time (\d+)/)[1]);
-  const retries = Number(calls[0].match(/--retry (\d+)/)[1]);
-  const delay = Number(calls[0].match(/--retry-delay (\d+)/)?.[1] || 0);
-  assert.ok((attempt * (retries + 1) + delay * retries) * 1000 < elapsed(), 'worker budget must leave time for ZIP verification before polling expires');
+  assert.equal(elapsed(), 900000);
 });
 
-for (const valid of [true, false]) test('device background worker verifies ZIP before replacement / ' + valid, { skip: process.platform === 'win32' }, async () => {
+test('a slow transfer with progress outlives the idle window', async () => {
+  const logs = Array.from({length: 400}, (_, i) => ({success:true, content:'ARCHIVE_PROGRESS=' + (i + 1)}));
+  const { download, calls, elapsed } = downloader([{success:true, content:'ARCHIVE_READY=downloaded'}], logs);
+  assert.equal((await download()).ok, true);
+  assert.ok(elapsed() > 900000);
+  assert.equal(calls.length, 1);
+});
+
+// Real curl + local responses exercise Range semantics without touching a distribution mirror.
+for (const mode of ['resume', 'changed', 'no-validator', 'bad-zip', 'server-busy']) {
+  test('interrupted archive transfer / ' + mode, async () => {
+    const http = require('node:http');
+    const { execFile } = require('node:child_process');
+    const run = require('node:util').promisify(execFile);
+    const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'f50-http-'));
+    const bytes = Buffer.from('UEsDBBQAAAAAAJm4U13uQOUFBwAAAAcAAAALAAAAZml4dHVyZS50eHRmaXh0dXJlUEsBAhQAFAAAAAAAmbhTXe5A5QUHAAAABwAAAAsAAAAAAAAAAAAAAIABAAAAAGZpeHR1cmUudHh0UEsFBgAAAAABAAEAOQAAADAAAAAAAA==', 'base64');
+    const requests = [];
+    const server = http.createServer((req, res) => {
+      requests.push([req.headers.range, req.headers['if-range']]);
+      res.setHeader('Connection', 'close');
+      if (mode !== 'no-validator') res.setHeader('ETag', mode === 'changed' && requests.length > 1 ? '"v2"' : '"v1"');
+      if (requests.length === 1) {
+        res.setHeader('Content-Length', bytes.length);
+        return res.end(bytes.subarray(0, 40));
+      }
+      if (mode === 'server-busy' && requests.length === 2) { res.writeHead(503); return res.end(); }
+      if ((mode === 'resume' || mode === 'server-busy') && req.headers.range) {
+        res.writeHead(206, { 'Content-Range': 'bytes 40-' + (bytes.length - 1) + '/' + bytes.length });
+        return res.end(bytes.subarray(40));
+      }
+      res.end(mode === 'bad-zip' ? 'not a zip' : bytes);
+    });
+    try {
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+      const {download, calls} = downloader([{success: true, content:'ARCHIVE_READY=downloaded'}]);
+      await download();
+      const worker = calls[0].replaceAll('/data/', './').replaceAll('https://gitcode.com/', 'http://127.0.0.1:' + server.address().port + '/');
+      const script = 'CURL_BIN=curl\nsleep() { :; }\n' + worker + '\nwait\n';
+      fs.writeFileSync(path.join(dir, 'package.zip'), 'previous');
+      await run('sh', ['-c', script], { cwd: dir, timeout: 20000, env: {...process.env, NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1'} });
+      const log = fs.readFileSync(path.join(dir, 'package.log'), 'utf8');
+      assert.match(log, /ARCHIVE_DOWNLOAD_FAILED=18/);
+      assert.deepEqual(requests[1], mode === 'no-validator' ? [undefined, undefined] : ['bytes=40-', '"v1"'], log);
+      if (mode === 'server-busy') assert.deepEqual(requests[2], requests[1]);
+      if (mode === 'changed') assert.deepEqual(requests[2], [undefined, undefined], log);
+      assert.match(log, mode === 'bad-zip' ? /ARCHIVE_VERIFY_FAILED=zip/ : /ARCHIVE_READY=downloaded/);
+      assert.deepEqual(fs.readFileSync(path.join(dir, 'package.zip')), mode === 'bad-zip' ? Buffer.from('previous') : bytes);
+    } finally {
+      server.close();
+      fs.rmSync(dir, {recursive:true, force:true});
+    }
+  });
+}
+
+for (const valid of [true, false]) test('device background worker verifies ZIP before replacement / ' + valid, async () => {
   const { execFile } = require('node:child_process'), { promisify } = require('node:util');
   const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'f50-download-'));
-  const quote = value => "'" + value.replace(/'/g, "'\"'\"'") + "'";
+  const quote = value => "'" + value.replace(/\\/g, '/').replace(/'/g, "'\"'\"'") + "'";
   const archive = Buffer.from('UEsDBBQAAAAAAJm4U13uQOUFBwAAAAcAAAALAAAAZml4dHVyZS50eHRmaXh0dXJlUEsBAhQAFAAAAAAAmbhTXe5A5QUHAAAABwAAAAsAAAAAAAAAAAAAAIABAAAAAGZpeHR1cmUudHh0UEsFBgAAAAABAAEAOQAAADAAAAAAAA==', 'base64');
   const zip = path.join(dir, 'package.zip'), log = path.join(dir, 'download.log');
   const fixture = path.join(dir, 'fixture.zip'), curl = path.join(dir, 'curl');
@@ -209,14 +260,20 @@ test('cached component bundle accepts a nested compact manifest', async () => {
   const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'f50-cache-'));
   const zip = path.join(dir, 'package.zip');
   try {
-    execFileSync('python3', ['-c', `import sys, zipfile
+    if (process.platform === 'win32') {
+      const tools = path.join(dir, 'release bundle/Tools');
+      fs.mkdirSync(tools, { recursive: true });
+      fs.writeFileSync(path.join(tools, 'components.json'), '{"plugin":"fixture","controller":"fixture"}');
+      fs.writeFileSync(path.join(tools, 'mihomo.version'), 'fixture-core');
+      execFileSync(path.join(process.env.SystemRoot, 'System32/tar.exe'), ['-a', '-cf', zip, '-C', dir, 'release bundle']);
+    } else execFileSync('python3', ['-c', `import sys, zipfile
 with zipfile.ZipFile(sys.argv[1], 'w') as archive:
     archive.writestr('release bundle/Tools/components.json', '{"plugin":"fixture","controller":"fixture"}')
     archive.writestr('release bundle/Tools/mihomo.version', 'fixture-core')`, zip]);
     let prompt;
     const offer = vm.runInNewContext(source.slice(source.indexOf('async function offerCachedArchive()'),
       source.indexOf('async function installF50PackageFromNetwork()')) + '\nofferCachedArchive', {
-      DOWNLOAD_ZIP: zip, F50_COMPAT_VERSION: 'fixture', shellQuote: JSON.stringify,
+      DOWNLOAD_ZIP: zip.replace(/\\/g, '/'), F50_COMPAT_VERSION: 'fixture', shellQuote: JSON.stringify,
       window: { confirm: message => { prompt = message; return true; } },
       runShellWithRoot: async script => ({ content: execFileSync('sh', ['-c', script], { encoding: 'utf8' }) }),
     });
@@ -224,6 +281,46 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive:
     assert.match(prompt, /fixture-core/);
     assert.equal(fs.existsSync(zip), true);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('only a clean first installation may defer activation after losing connectivity', () => {
+  const { shellApi, shell, slice } = require('./optimization_harness');
+  const generated = shellApi().install('/data/fixture.zip');
+  const activate = slice('if [ "$HAD_OLD:$OLD_LATCH:$OLD_RUNNING"', '[ "$status" = installed_running ] ||', generated);
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'f50-offline-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'Policy'));
+    for (const [old, failCheck, cause, expected] of [
+      [0, '', 'no such host', 0], [1, '', 'no such host', 1], [0, 'verify-clean', 'i/o timeout', 1],
+      [0, 'verify-stopped', 'network is unreachable', 1], [0, '', 'invalid config', 1],
+    ]) {
+      const latch = path.join(dir,'Policy/stopped');
+      fs.rmSync(latch, {force:true});
+      const result = shell(`
+F50_ROOT='${dir.replace(/\\/g, '/')}'
+HAD_OLD=${old}; F50_OLD_FOUND=${old}; OLD_LATCH=0; OLD_RUNNING=${old}; NEEDS_CONFIG=ready
+f50_start_service() { F50_START_CODE=service_failed; F50_START_DETAIL='${cause}'; return 1; }
+f50_limit() { echo "$4" >> "$F50_ROOT/checks"; [ "$4" != "${failCheck}" ]; }
+f50_install_fail() { echo failed; return 1; }
+${activate}
+echo "$status"
+`);
+      assert.equal(result.status, expected, result.stdout + result.stderr);
+      assert.equal(fs.existsSync(latch), expected === 0);
+      if (expected === 0) {
+        assert.match(result.stdout, /installed_waiting_network/);
+        assert.equal(fs.readFileSync(path.join(dir,'checks'),'utf8'), 'verify-stopped\nverify-clean\n');
+      }
+    }
+  } finally { fs.rmSync(dir, {recursive:true, force:true}); }
+});
+
+test('failed installation keeps the verified ZIP available for an offline retry', async () => {
+  const { api, calls } = installers({
+    downloadCoreArchive: async () => ({ ok: true }), installF50PackageAtDevicePath: async () => false,
+  });
+  assert.equal(await api.network(), false);
+  assert.equal(calls.some(cmd => cmd.startsWith('rm -f') && cmd.includes('package.zip')), false);
 });
 
 test('online package failure replaces the previous installation diagnostic', async () => {

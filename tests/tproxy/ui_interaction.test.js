@@ -421,7 +421,7 @@ test('showStatusDiagnostic refresh button re-runs probes cleanly in place', asyn
       parseKeyValueOutput: () => ({ PROCESS_KIND: 'runtime', PORT_CONTROLLER: '1', CORE_ELF: '1' }),
       F50_PORTS: { controller: 7788 },
       LOG_FILE: '/log', CLASH_CORE: '/core', CLASH_CONFIG: '/cfg',
-      shellQuote: JSON.stringify, buildF50ShellBase: () => '', buildF50PanelHelpers: () => '',
+      shellQuote: JSON.stringify, buildF50NatProbe: () => 'true', buildF50ShellBase: () => '', buildF50PanelHelpers: () => '',
       escapeHtml: String, sanitizeSubscriptionSecrets: String, setButtonBusy() {}, createToast() {},
     },
   );
@@ -737,16 +737,19 @@ test('showStatusDiagnostic surfaces IPv6 NAT downgrade and config.yaml ipv6:fals
       parseKeyValueOutput: () => ({
         PROCESS_KIND: 'runtime', PORT_CONTROLLER: '1', CORE_ELF: '1',
         IPV6_NAT: '0', CONFIG_IPV6: 'false', CONFIG_DNS_LISTEN: '0.0.0.0:1053', TUN6_STATE: 'no_addr',
+        DNS_PORT: '1053', DNS_SOCKET: 'ready', DNS_UDP: 'ok', DNS_TCP: 'rcode_5', DNS_RULES: 'order',
       }),
       F50_PORTS: { controller: 7788 },
       LOG_FILE: '/log', CLASH_CORE: '/core', CLASH_CONFIG: '/cfg',
-      shellQuote: JSON.stringify, buildF50ShellBase: () => '', buildF50PanelHelpers: () => '',
+      shellQuote: JSON.stringify, buildF50NatProbe: () => 'true', buildF50ShellBase: () => '', buildF50PanelHelpers: () => '',
       escapeHtml: String, sanitizeSubscriptionSecrets: String, setButtonBusy() {}, createToast() {},
     },
   );
   await run();
   assert.match(summaryHtml, /IPv6 开关已开但 config\.yaml 为 ipv6:false/);
   assert.match(summaryHtml, /内核缺 IPv6 NAT：仅劫持 IPv4 DNS/);
+  assert.match(summaryHtml, /UDP 正常 · TCP 拒绝/);
+  assert.match(summaryHtml, /前置规则可能拦截/);
   assert.match(detailHtml, /IPv6 诊断/);
   assert.match(detailHtml, /不支持（仅劫持 IPv4 DNS）/);
 });

@@ -273,7 +273,7 @@ test('Gist normalization reference matches the plugin for custom config fields',
 test('operation composition includes every transitive helper and reduces shell payload', () => {
   const known = new Set([...baseline.maintenance().matchAll(/^(f50_[a-z0-9_]+)\(\) [{(]/gm)].map(m => m[1]));
   for (const operation of ['start', 'inspect', 'install', 'cleanup', 'final', 'uninstall']) {
-    const script = operation === 'start' ? api.start('start') : operation === 'install' ? api.install('/data/upload.zip')
+    const script = operation === 'start' ? api.start('start') : operation === 'install' ? api.install('/data/upload.zip', 'F50_PATCH=/data/.f50-check.123456:' + '0'.repeat(64))
       : operation === 'uninstall' ? api.uninstall().map(s => s.script).join('\n') : api[operation]();
     const originalScript = operation === 'start' ? baseline.start('start') : operation === 'install' ? baseline.install('/data/upload.zip')
       : operation === 'uninstall' ? baseline.uninstall().map(s => s.script).join('\n') : baseline[operation]();
@@ -281,7 +281,12 @@ test('operation composition includes every transitive helper and reduces shell p
     for (const match of script.matchAll(/\b(f50_[a-z0-9_]+)\b/g)) {
       if (known.has(match[1])) assert.ok(declared.has(match[1]), operation + ': missing ' + match[1]);
     }
-    if (operation === 'install') assert.ok(Buffer.byteLength(script) < Buffer.byteLength(originalScript) - 25000, operation);
+    if (operation === 'install') {
+      for (const request of [api.inspect(true), script]) assert.ok(Buffer.byteLength(request) < Buffer.byteLength(originalScript) - 25000, operation);
+      assert.throws(() => api.install('/data/upload.zip', ''), /service_patch_failed/);
+      assert.throws(() => api.install('/data/upload.zip', 'F50_PATCH=/data/other:' + 'a'.repeat(64)), /service_patch_failed/);
+      assert.ok(script.indexOf('sha256sum "$F50_WORK/service.patch"') < script.indexOf('f50_patch_service "$PKG'));
+    }
     else if (['inspect', 'cleanup', 'final', 'uninstall'].includes(operation)) {assert.equal(hash(originalScript),contracts.operations[operation].before);assert.equal(hash(script),contracts.operations[operation].after);}
     else assert.ok(script.includes('f50_service_patch_finish'), 'start retains the new atomic patch transaction');
   }

@@ -30,9 +30,127 @@ function fixture({ mode = 'tproxy', capability = 'missing', backendRc = 0, resto
     *) exit 9;;
   esac\n`);
   executable('iptables-restore', `cat > "$CLASH_ROOT/plan"\nexit ${restoreRc}\n`);
-  const invoke = action => spawnSync('sh', ['-s'], { encoding: 'utf8', input: `${helpers}\nexport CLASH_ROOT=${quote(dir)} PATH=${quote(bin)}:"$PATH"\nbinary=${quote(path.join(bin, 'backend'))}\nf50_run_controller ${action}\n`, timeout: 10000 });
+  const invoke = (action, ready = true) => spawnSync('sh', ['-s'], { encoding: 'utf8', input: `${helpers}\nexport CLASH_ROOT=${quote(dir)} PATH=${quote(bin)}:"$PATH"\nbinary=${quote(path.join(bin, 'backend'))}\nf50_dns_ready() { return ${ready ? 0 : 1}; }\nf50_run_controller ${action}\n`, timeout: 10000 });
   return { dir, options, invoke, read: name => fs.readFileSync(path.join(dir, name), 'utf8'), close: () => fs.rmSync(dir, { recursive: true, force: true }) };
 }
+test('DNS waits for both protocols and retains the user setting for automatic retry', () => {
+  for (const capability of ['missing', 'available']) {
+    const f = fixture({ capability });
+    try {
+      const first = f.invoke('start', false);
+      assert.equal(first.status, 0, first.stderr);
+      assert.match(first.stdout, /F50_WARNING=dns_hijack_pending/);
+      assert.equal(f.read('observed').trim(), 'dns_hijack=off');
+      assert.equal(f.read('Policy/options.conf'), f.options);
+      assert.equal(fs.existsSync(path.join(f.dir, 'plan')), false);
+      const next = f.invoke('policy apply');
+      assert.equal(next.status, 0, next.stderr);
+      assert.equal(fs.existsSync(path.join(f.dir, 'Policy/.dns-pending')), false);
+      if (capability === 'available') assert.equal(f.read('observed').trim(), 'dns_hijack=on');
+      else assert.match(f.read('plan'), /-p tcp --dport 53 -j REDIRECT --to-ports 1053/);
+    } finally { f.close(); }
+  }
+});
+
+function runDnsShell(body) {
+  const result = spawnSync('sh',['-s'], { input:helpers + '\n' + body, encoding:'utf8', timeout:12000 });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  return result.stdout.trim();
+}
+
+test('DNS checks wire IDs, TCP framing, REFUSED, timeout and UDP truncation', () => {
+  const output = runDnsShell(String.raw`
+timeout() { shift; "$@"; }
+nc() {
+  request=$(od -An -tx1 | tr -d ' \n')
+  if [ "$1" != -u ]; then
+    case "$request" in 001f*) request=$(echo "$request" | cut -c5-);; *) return 1;; esac
+    printf '\000\057'
+  fi
+  [ "$request" = 4635010000010000000000000377777705626169647503636f6d0000010001 ] || return 1
+  case "$answer" in
+    timeout) return 1 ;;
+    refused) printf '\106\065\201\205' ;;
+    truncated) printf '\106\065\203\200' ;;
+    bad) printf '\106\066\201\200' ;;
+    *) printf '\106\065\201\200' ;;
+  esac
+  printf '\000\001\000\001\000\000\000\000\003www\005baidu\003com\000\000\001\000\001\300\014\000\001\000\001\000\000\000\020\000\004\001\002\003\004'
+}
+f50_dns_query udp 1053
+f50_dns_query tcp 1053
+answer=refused; f50_dns_query tcp 1053
+answer=bad; f50_dns_query udp 1053
+answer=truncated; f50_dns_query udp 1053
+answer=timeout; f50_dns_query udp 1053
+`);
+  assert.equal(output, 'ok\nok\nrcode_5\ninvalid\ntruncated\nno_reply');
+});
+
+test('DNS socket ownership covers IPv6 wildcard sockets, foreign processes and one protocol missing', () => {
+  const f = fixture();
+  try {
+    fs.mkdirSync(path.join(f.dir, 'net'));
+    const output = runDnsShell(`
+F50_PROC=${quote(f.dir)}
+ls() { echo 'a socket:[45]'; echo 'b socket:[46]'; }
+echo '0: 00000000:041D 0 07 a b c d e 45' > "$F50_PROC/net/udp"
+: > "$F50_PROC/net/tcp"
+f50_dns_sockets 123 1053
+echo '1: 00000000000000000000000000000000:041D 0 0A a b c d e 46' > "$F50_PROC/net/tcp6"
+f50_dns_sockets 123 1053
+echo '2: 00000000:041D 0 0A a b c d e 47' > "$F50_PROC/net/tcp"
+f50_dns_sockets 123 1053
+`);
+    assert.equal(output, 'missing\nready\nconflict');
+  } finally { f.close(); }
+});
+
+test('DNS rule audit detects a missing TCP jump and warns on an earlier redirect without changing rules', () => {
+  const output = runDnsShell(`
+iptables() {
+  [ "$*" = '-w 1 -t nat -S' ] || return 1
+  if [ "$scenario" = early ]; then echo '-A PREROUTING -p tcp --dport 53 -j REDIRECT --to-ports 5555'; fi
+  echo '-A PREROUTING -i br0 -p udp --dport 53 -j KANO_F50_DNS'
+  if [ "$scenario" != lost ]; then echo '-A PREROUTING -i br0 -p tcp --dport 53 -j KANO_F50_DNS'; fi
+  echo '-A KANO_F50_DNS -s 192.0.2.1 -p tcp --dport 53 -j ACCEPT'
+  for proto in udp tcp; do echo "-A KANO_F50_DNS -p $proto --dport 53 -j REDIRECT --to-ports 1053"; done
+}
+f50_dns_rules_state 1053
+scenario=lost; f50_dns_rules_state 1053
+scenario=early; f50_dns_rules_state 1053
+`);
+  assert.equal(output, 'ready\npartial\norder');
+});
+
+test('one watcher debounces WAN changes, limits restarts and rechecks the owner and stop latch under lease', () => {
+  const f = fixture();
+  try {
+    const out = runDnsShell(`
+CLASH_ROOT=${quote(f.dir)}
+echo 123 > "$CLASH_ROOT/Policy/.ipv6-watch"
+f50_boot_network() { echo "$link"; }
+f50_watch_reason() { echo "$reason"; }
+sh() { echo "$2"; }
+date() { echo "$clock"; }
+retry_after=0; reset_at=0; restarts=0; last_fault=
+reason=core; clock=100; link=
+f50_watch_tick
+link='wan 4 a'; f50_watch_tick
+link='wan 4 b'; f50_watch_tick
+for clock in 101 102 103 240 241 400 401 560 561; do f50_watch_tick; done
+f50_watch_repair watch-repair 456 core && exit 1
+reason=dns; f50_watch_repair watch-repair 123 core && exit 2
+f50_dns_ready() { return 1; }
+f50_watch_repair watch-repair 123 dns && exit 3
+reason=policy; f50_watch_repair watch-repair 123 policy || exit 4
+touch "$CLASH_ROOT/Policy/stopped"
+if f50_watch_repair watch-repair 123 policy; then exit 5; fi
+`);
+    assert.equal(out, 'watch-repair\nwatch-repair\nwatch-repair\npolicy');
+  } finally { f.close(); }
+});
+
 test('missing IPv6 NAT retains the saved flag and applies only owned IPv4 DNS rules', () => {
   const f = fixture();
   try {
@@ -105,7 +223,7 @@ test('policy verification checks IPv4 rules without rebuilding them', () => {
 });
 test('the settings probe preserves the requested DNS preference', async () => {
   const toasts = [];
-  const normalize = vm.runInNewContext(source.slice(source.indexOf('async function normalizeIpv6DnsCapability('), source.indexOf('const policyTransactionFiles')) + '\nnormalizeIpv6DnsCapability', { runShellWithRoot: async () => ({ success: true, content: 'F50_IPV6_NAT=0' }), createToast: (text, color) => toasts.push([text, color]) });
+  const normalize = vm.runInNewContext(source.slice(source.indexOf('async function normalizeIpv6DnsCapability('), source.indexOf('const policyTransactionFiles')) + '\nnormalizeIpv6DnsCapability', { buildF50NatProbe: () => 'probe', runShellWithRoot: async () => ({ success: true, content: 'F50_IPV6_NAT=0' }), createToast: (text, color) => toasts.push([text, color]) });
   const state = { options: { ipv6: 'on', dns_hijack: 'on' } };
   await normalize(state);
   // 探测只提示不修改：DNS 偏好必须原样保留，并弹一次说明。
@@ -344,6 +462,94 @@ echo "36: br0 inet6 $TEST_PREFIX/64 scope global"
 });
 
 
+test('IPv6 watcher reconciles a late prefix once, preserves failed probes and respects stop', () => {
+  const f = fixture();
+  try {
+    const policy = path.join(f.dir, 'Policy');
+    fs.writeFileSync(path.join(policy,'ipv6_bypass_suffixes.txt'), '::248\n');
+    fs.writeFileSync(path.join(policy,'.ipv6-watch'), '123\n');
+    const script = helpers + `
+export CLASH_ROOT=${quote(f.dir)} F50_V6_WATCHER=123
+pidof() { echo 456; }
+readlink() { echo "$CLASH_ROOT/Proxy/Clash.Core"; }
+sleep() { :; }
+ip() {
+  [ "$prefix" != failed ] || return 1
+  [ -z "$prefix" ] || echo "1: br0 inet6 $prefix/64 scope global"
+}
+sh() {
+  [ "$2:$3" = policy:apply ] || exit 9
+  echo apply >> "$CLASH_ROOT/actions"
+  f50_expand_ipv6_bypass_suffixes "$CLASH_ROOT"
+}
+prefix=
+f50_watch_check || exit 1
+prefix=2001:db8:1::1
+f50_watch_check || exit 2
+f50_watch_check || exit 3
+prefix=failed
+f50_watch_check || exit 4
+grep -q '2001:db8:1::248' "$CLASH_ROOT/Policy/device_bypass.txt" || exit 5
+prefix=2001:db8:2::1
+f50_watch_check || exit 6
+touch "$CLASH_ROOT/Policy/stopped"
+prefix=2001:db8:3::1
+if f50_watch_check; then exit 7; fi
+`;
+    const result = spawnSync('sh',['-s'], { input:script, encoding:'utf8', timeout:15000 });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(f.read('actions'), 'apply\napply\n');
+    assert.match(f.read('Policy/device_bypass.txt'), /2001:db8:2::248/);
+    assert.doesNotMatch(f.read('Policy/device_bypass.txt'), /2001:db8:[13]::248/);
+  } finally { f.close(); }
+});
+
+test('watcher restores the applied list when policy apply fails and rejects obsolete workers', () => {
+  const f = fixture({ capability:'available', backendRc:23 });
+  try {
+    const policy = path.join(f.dir,'Policy');
+    const old = '192.0.2.1\n2001:db8:1::248 # kano-v6-suffix\n';
+    fs.writeFileSync(path.join(policy,'device_bypass.txt'), old);
+    fs.writeFileSync(path.join(policy,'ipv6_bypass_suffixes.txt'), '::248\n');
+    fs.writeFileSync(path.join(policy,'.ipv6-watch'), '123\n');
+    const script = helpers + `
+export CLASH_ROOT=${quote(f.dir)} F50_V6_WATCHER=123
+binary=${quote(path.join(f.dir,'bin/backend'))}
+pidof() { echo 456; }
+readlink() { echo "$CLASH_ROOT/Proxy/Clash.Core"; }
+ip6tables() { return 0; }
+ip() { echo '1: br0 inet6 2001:db8:2::1/64 scope global'; }
+if f50_run_controller policy apply; then exit 1; fi
+[ -f "$CLASH_ROOT/observed" ] || exit 2
+rm -f "$CLASH_ROOT/observed"
+F50_V6_WATCHER=789
+if f50_run_controller policy apply; then exit 3; fi
+`;
+    const result = spawnSync('sh',['-s'], { input:script, encoding:'utf8', timeout:15000 });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(fs.existsSync(path.join(f.dir,'observed')),false);
+    assert.equal(f.read('Policy/device_bypass.txt'),old);
+  } finally { f.close(); }
+});
+
+test('failed IPv6 probe preserves the list on apply and NAT permissions do not cause downgrade', () => {
+  const f = fixture();
+  try {
+    const original = '192.0.2.1\n2001:db8:1::248 # kano-v6-suffix\n';
+    fs.writeFileSync(path.join(f.dir,'Policy/device_bypass.txt'), original);
+    fs.writeFileSync(path.join(f.dir,'Policy/ipv6_bypass_suffixes.txt'), '::248\n');
+    const result = spawnSync('sh',['-s'], { encoding:'utf8', input:helpers + `
+ip() { return 2; }
+ip6tables() { echo "ip6tables: can't initialize ip6tables table 'nat': Permission denied" >&2; return 3; }
+if f50_ipv6_nat_unavailable; then exit 1; fi
+f50_expand_ipv6_bypass_suffixes ${quote(f.dir)}
+` });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /ipv6_bypass_probe_failed/);
+    assert.equal(f.read('Policy/device_bypass.txt'), original);
+  } finally { f.close(); }
+});
+
 test('boot retries only recoverable failures and stops when the user latches stop during the delay', () => {
   const f = fixture();
   try {
@@ -365,6 +571,7 @@ case "$FAIL_MODE" in
     echo F50_ERROR=operation_release_unverified
     exit 1;;
   exhausted|stop) echo 'F50_ERROR=provider: i/o timeout'; exit 1;;
+  finalize) echo F50_CORE_STARTED=1; echo 'curl: (7) Failed to connect'; echo F50_ERROR=panel_config_reload_failed:http_000:curl_7; exit 1;;
   transient) [ "$n" -ge 3 ] || { echo 'F50_ERROR=provider: i/o timeout'; exit 1; };;
   case_insensitive)
     if [ "$n" -eq 1 ]; then echo 'Network is unreachable'; exit 1; fi
@@ -381,6 +588,7 @@ echo "BOOT_SUCCESS_ATTEMPT=$n"
       encoding: 'utf8', timeout: 10000,
     });
     for (const { mode, status, attempts, output } of [
+      { mode: 'finalize', status: 1, attempts: 1, output: /panel_config_reload_failed/ },
       { mode: 'transient', status: 0, attempts: 3, output: /BOOT_SUCCESS_ATTEMPT=3/ },
       { mode: 'case_insensitive', status: 0, attempts: 4, output: /BOOT_SUCCESS_ATTEMPT=4/ },
       { mode: 'fatal', status: 1, attempts: 1, output: /F50_ERROR=original_config_invalid/ },
@@ -394,6 +602,10 @@ echo "BOOT_SUCCESS_ATTEMPT=$n"
       assert.match(result.stdout, output);
       assert.equal(Number(fs.readFileSync(countFile, 'utf8')), attempts);
       if (mode === 'fatal') assert.doesNotMatch(result.stdout, /boot_retry_/);
+      const summary = f.read('kano_policy_boot.log');
+      if (mode === 'transient') assert.match(summary, /retry=1[\s\S]*retry=2[\s\S]*result=0/);
+      if (mode === 'finalize') assert.match(summary, /attempt=1 .*stage=finalize rc=1\nresult=1/);
+      assert.doesNotMatch(summary, /provider|curl|timeout|http:|https:/);
     }
     fs.rmSync(countFile);
     assert.match(boot('transient').stdout, /F50_BOOT_SKIPPED=stopped/);
@@ -555,7 +767,7 @@ test('IPv6 TUN return-route repair waits for KanoTun to appear and ignores other
 
 test('f50_table_absent recognizes ip6tables initialization and missing module errors', () => {
   const netHelpers = vm.runInNewContext(
-    source.slice(source.indexOf('function buildF50NetworkHelpers()'), source.indexOf('function buildF50Tun6CompatFunctions()')) + '\nbuildF50NetworkHelpers()',
+    source.slice(source.indexOf('function buildF50TableProbe()'), source.indexOf('function buildF50InspectHelpers()')) + '\nbuildF50TableProbe()',
     { F50_PORTS: { tproxy: 7892, mixed: 7890, dns: 1053 } }
   );
   for (const [errText, expectedStatus] of [

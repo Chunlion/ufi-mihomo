@@ -14,7 +14,8 @@ NAME = 'tproxy-yq.zip'
 def request(step, method, url, **kwargs):
     # Never log authenticated API URLs, signed upload URLs or response bodies.
     try:
-        response = requests.request(method, url, timeout=180, **kwargs)
+        print(step, flush=True)
+        response = requests.request(method, url, timeout=900 if method in ('PUT', 'POST') else 180, **kwargs)
     except requests.RequestException as error:
         raise RuntimeError(f'{step}: {type(error).__name__}') from None
     if not response.ok:
@@ -27,7 +28,7 @@ def digest(data):
 
 
 def sync(site, source):
-    token = os.environ[site.upper() + '_TOKEN']
+    token = os.environ['MIRROR_TOKEN']
     if not token:
         raise RuntimeError('missing token')
     auth = {'access_token': token}
@@ -60,10 +61,12 @@ def sync(site, source):
         if gitcode:
             ticket = request('get upload URL', 'GET', api + '/v1/upload_url',
                              params={**auth, 'file_name': NAME}).json()
-            request('upload ZIP', 'PUT', ticket['url'], headers=ticket['headers'], data=content)
+            request('upload ZIP', 'PUT', ticket['url'], headers=ticket['headers'], data=io.BytesIO(content))
         else:
-            request('upload ZIP', 'POST', files, data=auth,
-                    files={'file': (NAME, content, 'application/zip')})
+            # Stream blocks instead of putting the entire ZIP in one timed socket write.
+            form = requests.Request('POST', files, data=auth,
+                                    files={'file': (NAME, content, 'application/zip')}).prepare()
+            request('upload ZIP', 'POST', files, data=io.BytesIO(form.body), headers=form.headers)
 
     if current:
         request('remove previous ZIP', 'DELETE', files + '/' + str(current['id']), params=auth)
@@ -84,11 +87,10 @@ if __name__ == '__main__':
         source = json.load(metadata)
     if source['name'] != NAME or not source['digest'].startswith('sha256:'):
         sys.exit('Missing published component ZIP or digest')
-    failed = False
-    for site in ('GitCode', 'Gitee'):
-        try:
-            sync(site, source)
-        except Exception as error:
-            print(f'::error::{site} {error if isinstance(error, RuntimeError) else type(error).__name__}')
-            failed = True
-    sys.exit(failed)
+    site = sys.argv[2]
+    if site not in ('GitCode', 'Gitee'):
+        sys.exit('Unknown mirror')
+    try:
+        sync(site, source)
+    except Exception as error:
+        sys.exit(f'{site} {error if isinstance(error, RuntimeError) else type(error).__name__}')

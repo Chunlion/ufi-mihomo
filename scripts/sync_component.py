@@ -10,6 +10,8 @@ import zipfile
 import requests
 
 NAME = 'tproxy-yq.zip'
+# At the measured ~15 kB/s, the 59 MB component needs about 65 minutes.
+GITEE_UPLOAD_SECONDS = 7200
 
 
 def request(step, method, url, **kwargs):
@@ -26,6 +28,40 @@ def request(step, method, url, **kwargs):
 
 def digest(data):
     return 'sha256:' + hashlib.sha256(data).hexdigest()
+
+
+def upload_gitee(files, auth, content):
+    form = requests.Request('POST', files, data=auth,
+                            files={'file': (NAME, content, 'application/zip')}).prepare()
+    print(f'upload ZIP to Gitee ({len(content)} bytes)')
+    result = subprocess.run([
+        'curl', '--silent', '--fail', '--connect-timeout', '30',
+        '--max-time', str(GITEE_UPLOAD_SECONDS), '--output', os.devnull,
+        '--write-out', '%{http_code} %{size_upload} bytes in %{time_total}s',
+        '-H', 'Content-Type: ' + form.headers['Content-Type'],
+        '--data-binary', '@-', files,
+    ], input=form.body, stdout=subprocess.PIPE)
+    stats = result.stdout.decode()
+    if result.returncode or not stats.startswith('2'):
+        raise RuntimeError(f'upload ZIP: curl {result.returncode}, HTTP {stats}')
+    print('Gitee HTTP', stats)
+
+
+def sync_gitee(files, auth, public, assets, data, expected):
+    previous = {str(a['id']) for a in assets if a['name'] == NAME}
+    upload_gitee(files, auth, data)
+    after = request('list attachments after upload', 'GET', files, params=auth).json()
+    new = [a for a in after if a['name'] == NAME and str(a['id']) not in previous]
+    if len(new) != 1:
+        raise RuntimeError('cannot identify newly uploaded attachment; no old attachment removed')
+    asset = files + '/' + str(new[0]['id'])
+    if digest(request('verify new attachment', 'GET', asset + '/download', params=auth).content) != expected:
+        raise RuntimeError('new attachment SHA-256 mismatch; no old attachment removed')
+    for attachment_id in previous:
+        request('remove verified superseded ZIP', 'DELETE', files + '/' + attachment_id, params=auth)
+    if digest(request('verify public download', 'GET', public).content) != expected:
+        raise RuntimeError('public download SHA-256 mismatch')
+    print('Gitee updated and verified', expected)
 
 
 def sync(site, source):
@@ -58,26 +94,13 @@ def sync(site, source):
     if digest(data) != expected or not zipfile.is_zipfile(io.BytesIO(data)):
         raise RuntimeError('GitHub ZIP verification failed')
 
+    if not gitcode:
+        return sync_gitee(files, auth, public, assets, data, expected)
+
     def upload(content):
-        if gitcode:
-            ticket = request('get upload URL', 'GET', api + '/v1/upload_url',
-                             params={**auth, 'file_name': NAME}).json()
-            request('upload ZIP', 'PUT', ticket['url'], headers=ticket['headers'], data=io.BytesIO(content))
-        else:
-            # Bound the whole transfer, including time spent writing successive blocks.
-            form = requests.Request('POST', files, data=auth,
-                                    files={'file': (NAME, content, 'application/zip')}).prepare()
-            print('upload ZIP to Gitee')
-            result = subprocess.run([
-                'curl', '--silent', '--fail', '--max-time', '360', '--output', os.devnull,
-                '--write-out', '%{http_code} %{size_upload} bytes in %{time_total}s',
-                '-H', 'Content-Type: ' + form.headers['Content-Type'],
-                '--data-binary', '@-', files,
-            ], input=form.body, stdout=subprocess.PIPE)
-            stats = result.stdout.decode()
-            if result.returncode or not stats.startswith('2'):
-                raise RuntimeError(f'upload ZIP: curl {result.returncode}, HTTP {stats}')
-            print('Gitee HTTP', stats)
+        ticket = request('get upload URL', 'GET', api + '/v1/upload_url',
+                         params={**auth, 'file_name': NAME}).json()
+        request('upload ZIP', 'PUT', ticket['url'], headers=ticket['headers'], data=io.BytesIO(content))
 
     if current:
         request('remove previous ZIP', 'DELETE', files + '/' + str(current['id']), params=auth)

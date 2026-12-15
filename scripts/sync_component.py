@@ -35,7 +35,8 @@ def upload_gitee(files, auth, content):
                             files={'file': (NAME, content, 'application/zip')}).prepare()
     print(f'upload ZIP to Gitee ({len(content)} bytes)')
     result = subprocess.run([
-        'curl', '--silent', '--fail', '--connect-timeout', '30',
+        'curl', '--silent', '--show-error', '--fail', '--connect-timeout', '30',
+        '--speed-limit', '1024', '--speed-time', '120',
         '--max-time', str(GITEE_UPLOAD_SECONDS), '--output', os.devnull,
         '--write-out', '%{http_code} %{size_upload} bytes in %{time_total}s',
         '-H', 'Content-Type: ' + form.headers['Content-Type'],
@@ -47,20 +48,33 @@ def upload_gitee(files, auth, content):
     print('Gitee HTTP', stats)
 
 
+def list_gitee_attachments(files, auth):
+    assets = []
+    page = 1
+    while True:
+        batch = request('list attachments', 'GET', files,
+                        params={**auth, 'page': page, 'per_page': 100}).json()
+        assets.extend(batch)
+        if len(batch) < 100:
+            return assets
+        page += 1
+
+
 def sync_gitee(files, auth, public, assets, data, expected):
     previous = {str(a['id']) for a in assets if a['name'] == NAME}
     upload_gitee(files, auth, data)
-    after = request('list attachments after upload', 'GET', files, params=auth).json()
+    after = list_gitee_attachments(files, auth)
     new = [a for a in after if a['name'] == NAME and str(a['id']) not in previous]
     if len(new) != 1:
         raise RuntimeError('cannot identify newly uploaded attachment; no old attachment removed')
     asset = files + '/' + str(new[0]['id'])
     if digest(request('verify new attachment', 'GET', asset + '/download', params=auth).content) != expected:
-        raise RuntimeError('new attachment SHA-256 mismatch; no old attachment removed')
+        request('remove corrupt upload', 'DELETE', asset, params=auth)
+        raise RuntimeError('new attachment SHA-256 mismatch; removed corrupt upload, old attachment kept')
     for attachment_id in previous:
         request('remove verified superseded ZIP', 'DELETE', files + '/' + attachment_id, params=auth)
     if digest(request('verify public download', 'GET', public).content) != expected:
-        raise RuntimeError('public download SHA-256 mismatch')
+        raise RuntimeError('public download SHA-256 mismatch; old attachments removed, verified new attachment kept')
     print('Gitee updated and verified', expected)
 
 
@@ -76,7 +90,7 @@ def sync(site, source):
     public = f'https://{site.lower()}.com/{repo}/releases/download/v1/{NAME}'
     release = request('read v1', 'GET', api + '/tags/v1', params=auth).json()
     files = api + ('/v1' if gitcode else '/' + str(release['id'])) + '/attach_files'
-    assets = release['assets'] if gitcode else request('list attachments', 'GET', files, params=auth).json()
+    assets = release['assets'] if gitcode else list_gitee_attachments(files, auth)
     current = next((a for a in assets if a['name'] == NAME), None)
     expected = source['digest']
     if current and current.get('digest') == expected:
@@ -100,7 +114,7 @@ def sync(site, source):
     def upload(content):
         ticket = request('get upload URL', 'GET', api + '/v1/upload_url',
                          params={**auth, 'file_name': NAME}).json()
-        request('upload ZIP', 'PUT', ticket['url'], headers=ticket['headers'], data=io.BytesIO(content))
+        request('upload ZIP', 'PUT', ticket['url'], headers=ticket['headers'], data=content)
 
     if current:
         request('remove previous ZIP', 'DELETE', files + '/' + str(current['id']), params=auth)

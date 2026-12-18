@@ -829,6 +829,7 @@ for (const outcome of ['idle', 'active', 'retry_busy', 'recovery_timeout', 'owne
     const stages = [], recovery = [];
     const sandbox = {
       activeCriticalOperation: op, deviceTaskUncertain: false, lastInstallDiagnostic: null, f50ShellReply: shellReply,
+      cleanupF50UploadedPackage: async () => {},
       operationStage() {}, operationCancelled: () => Object.assign(new Error('cancelled'), { name: 'OperationCancelled' }),
       f50UnknownCompletion: (operation, cause) => {
         operation.uncertain = true;
@@ -944,10 +945,40 @@ for (const outcome of ['completed', 'cancelled_before', 'cancelled_during', 'mis
   });
 }
 
+for (const outcome of ['clean', 'busy', 'delete_failed', 'probe_failed']) test('uninstall after an interrupted package upload / ' + outcome, async () => {
+  const dir = temp();
+  try {
+    const uploaded = write(dir, 'uploads/old package.zip', 'partial');
+    const other = write(dir, 'uploads/other.zip', 'keep');
+    const storage = new Map([['kano_f50_uploaded_package', uploaded]]);
+    const uninstall = run(slice('const F50_UPLOAD_MARK =', 'async function offerCachedArchive')
+      + slice('function f50UninstallVerdict(', 'async function f50Command') + 'performF50Uninstall', {
+      F50_FILES_DIR: dir, shellQuote: productionQuote, f50ShellReply: shellReply,
+      localStorage: { getItem: key => storage.get(key), removeItem: key => storage.delete(key) },
+      activeCriticalOperation: null, deviceTaskUncertain: false, operationStage() {}, f50Diagnostic: details => ({ details }),
+      buildUninstallStages: () => [{ title: 'remove', script: 'remove' }], buildF50FinalCheckScript: () => 'FINAL',
+      runShellWithRoot: async script => {
+        if (script === 'remove') return outcome === 'busy' ? { success:false, content:'F50_OPERATION_BUSY' } : { success:true };
+        assert.equal(script, 'rm -f ' + productionQuote(uploaded));
+        return { success: outcome !== 'delete_failed' && shell(script).status === 0 };
+      },
+      hostRunShellWithRoot: async () => ({ data: { success: outcome !== 'probe_failed', result: 'F50_UNINSTALL_STATE=clean\nUNINSTALL_VERIFIED' } }),
+    });
+    const result = await uninstall();
+    assert.equal(result.ok, outcome === 'clean', result.details);
+    if (outcome === 'delete_failed') assert.match(result.details, /F50_REMAINS=uploaded_package/);
+    if (outcome === 'probe_failed') assert.equal(result.code, 'unknown');
+    const retained = outcome === 'busy' || outcome === 'delete_failed';
+    assert.equal(fs.existsSync(uploaded), retained);
+    assert.equal(storage.has('kano_f50_uploaded_package'), retained);
+    assert.equal(fs.readFileSync(other, 'utf8'), 'keep');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 for (const failure of ['stop', 'stop_throw', 'boot']) test('uninstall stops after a failed stage / ' + failure, async () => {
   const stages = [];
   const sandbox = {
-    deviceTaskUncertain: false, operationStage() {}, f50Diagnostic: detail => ({ details: detail }),
+    deviceTaskUncertain: false, operationStage() {}, f50Diagnostic: detail => ({ details: detail }), f50ShellReply: shellReply,
     buildUninstallStages: () => ['stop', 'boot', 'delete'].map(title => ({ title, script: title })),
     buildF50FinalCheckScript: () => 'FINAL', f50UninstallVerdict: () => ({ ok: false, code: 'residual', detail: 'F50_REMAINS=path:fixture' }),
     hostRunShellWithRoot: async script => { assert.equal(script, 'FINAL'); return { success: true, content: 'residual' }; },
@@ -967,6 +998,7 @@ for (const idle of [false, true]) test('uninstall recovers a prior failed operat
   const op = { token: { id: 'uninstall' }, requests: 0 }, stages = [];
   const sandbox = {
     activeCriticalOperation: op, deviceTaskUncertain: true, operationStage() {}, f50ShellReply: shellReply,
+    cleanupF50UploadedPackage: async () => {},
     buildUninstallStages: () => ['stop', 'boot', 'delete'].map(title => ({ title, script: title })),
     buildF50EmergencyScript: () => 'RECLAIM', buildF50FinalCheckScript: () => 'FINAL',
     f50Diagnostic: details => ({ details }), f50UninstallVerdict: () => ({ ok: true, code: 'clean', detail: 'UNINSTALL_VERIFIED' }),

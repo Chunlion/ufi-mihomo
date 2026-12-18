@@ -248,7 +248,7 @@ function installers(overrides = {}, realEntry = false) {
       return Object.assign(Error(cause), { name: 'OperationCancelled' });
     },
     runShellWithRoot: async script => { calls.push(script); return { success: true }; },
-    uploadFileToDevice: async () => { calls.push('upload'); return '/fixture/upload.zip'; },
+    uploadFileToDevice: async () => { calls.push('upload'); return '/fixture/uploads/upload.zip'; },
     installF50PackageAtDevicePath: async () => { calls.push('install'); return true; },
     ...overrides,
   });
@@ -342,7 +342,7 @@ for (const entry of ['online', 'upload']) for (const idle of [false, true]) {
         return { success: idle, content: idle ? 'F50_LEASE_RELEASED=1' : 'F50_CLEAN_ERROR=recovery_busy' };
       },
       downloadCoreArchive: async () => { downloads++; return { ok: true }; },
-      uploadFileToDevice: async () => { uploads++; return '/fixture/upload.zip'; },
+      uploadFileToDevice: async () => { uploads++; return '/fixture/uploads/upload.zip'; },
     });
     if (entry === 'online') assert.equal(await api.network(), idle);
     else { await api.choose(); await input.onchange(); }
@@ -371,7 +371,7 @@ for (const entry of ['online', 'upload']) for (const outcome of ['idle', 'active
       },
       runShellWithRoot: async () => { assert.equal(api.state(), false); probes++; return { success: true }; },
       downloadCoreArchive: async () => { downloads++; return { ok: true }; },
-      uploadFileToDevice: async () => { uploads++; return '/fixture/upload.zip'; },
+      uploadFileToDevice: async () => { uploads++; return '/fixture/uploads/upload.zip'; },
       DOWNLOAD_ZIP: '/fixture/package.zip', DOWNLOAD_LOG: '/fixture/package.log', DOWNLOAD_SOURCE_FILE: '/fixture/package.source',
     }, true);
     if (entry === 'online') assert.equal(await api.network(), outcome === 'idle');
@@ -406,7 +406,7 @@ test('package upload and cleanup run after the device lease is acquired', async 
   const { api, input, calls } = installers();
   await api.choose();
   await input.onchange();
-  assert.deepEqual(calls, [':', 'upload', 'install', 'rm -f "/fixture/upload.zip"']);
+  assert.deepEqual(calls, [':', 'upload', 'install', 'rm -f "/fixture/uploads/upload.zip"']);
 });
 
 test('failed upload replaces the previous diagnostic without deleting an unrelated file', async () => {
@@ -453,14 +453,14 @@ test('local header check reads only four bytes and handles unreadable files', as
 
 for (const entry of ['online', 'upload']) {
   test('a new page cleans only the recorded upload after acquiring its lease / ' + entry, async () => {
-    const storage = new Map([['kano_f50_uploaded_package', '/fixture/old upload.zip']]);
+    const storage = new Map([['kano_f50_uploaded_package', '/fixture/uploads/old upload.zip']]);
     const { api, input, calls } = installers({
       localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
       downloadCoreArchive: async () => ({ ok: true }),
     });
     if (entry === 'online') await api.network();
     else { await api.choose(); await input.onchange(); }
-    assert.deepEqual(calls.slice(0, 2), [':', 'rm -f "/fixture/old upload.zip"']);
+    assert.deepEqual(calls.slice(0, 2), [':', 'rm -f "/fixture/uploads/old upload.zip"']);
     assert.equal(storage.has('kano_f50_uploaded_package'), false);
     assert.equal(calls.some(script => script.includes('rm -f') && script.includes('*')), false);
   });
@@ -477,32 +477,32 @@ test('uploaded path is recorded before installation; failed cleanup survives a n
     },
   });
   await first.api.choose(); await first.input.onchange();
-  assert.equal(storage.get('kano_f50_uploaded_package'), '/fixture/upload.zip');
+  assert.equal(storage.get('kano_f50_uploaded_package'), '/fixture/uploads/upload.zip');
   const second = installers({ localStorage });
   await second.api.choose(); await second.input.onchange();
-  assert.deepEqual(second.calls.slice(0, 3), [':', 'rm -f "/fixture/upload.zip"', 'upload']);
+  assert.deepEqual(second.calls.slice(0, 3), [':', 'rm -f "/fixture/uploads/upload.zip"', 'upload']);
   assert.equal(storage.has('kano_f50_uploaded_package'), false);
 });
 
 test('busy device retains recorded upload and never deletes it', async () => {
   const { api, input, calls, storage } = installers({ runShellWithRoot: async () => ({ success: false, content: 'F50_OPERATION_BUSY' }) });
-  storage.set('kano_f50_uploaded_package', '/fixture/old.zip');
+  storage.set('kano_f50_uploaded_package', '/fixture/uploads/old.zip');
   await api.choose(); await input.onchange();
   assert.deepEqual(calls, []);
-  assert.equal(storage.get('kano_f50_uploaded_package'), '/fixture/old.zip');
+  assert.equal(storage.get('kano_f50_uploaded_package'), '/fixture/uploads/old.zip');
 });
 
 for (const entry of ['online', 'upload']) test('failed stale upload cleanup blocks installation / ' + entry, async () => {
   const { api, input, calls, storage } = installers({ runShellWithRoot: async script => ({ success: script === ':' }) });
-  storage.set('kano_f50_uploaded_package', '/fixture/old.zip');
+  storage.set('kano_f50_uploaded_package', '/fixture/uploads/old.zip');
   if (entry === 'online') assert.equal(await api.network(), false);
   else { await api.choose(); await input.onchange(); }
   assert.deepEqual(calls, []);
-  assert.equal(storage.get('kano_f50_uploaded_package'), '/fixture/old.zip');
+  assert.equal(storage.get('kano_f50_uploaded_package'), '/fixture/uploads/old.zip');
   assert.match(api.diagnostic().details, /uploaded_package_cleanup_failed/);
 });
 
-for (const path of ['/data/clash/Proxy/config.yaml', '/fixture/../config.yaml']) {
+for (const path of ['/data/clash/Proxy/config.yaml', '/fixture/uploads/../config.yaml', '/fixture/settings.zip']) {
   test('invalid cleanup record cannot delete outside the upload directory / ' + path, async () => {
     const { api, input, calls, storage } = installers();
     storage.set('kano_f50_uploaded_package', path);
@@ -552,7 +552,7 @@ for (const entry of ['online', 'upload']) {
         },
         downloadCoreArchive: async () => { downloads++; return { ok: true }; },
         DOWNLOAD_ZIP: '/fixture/package.zip', DOWNLOAD_LOG: '/fixture/package.log', DOWNLOAD_SOURCE_FILE: '/fixture/package.source',
-        uploadFileToDevice: async () => { uploads++; return '/fixture/upload.zip'; },
+        uploadFileToDevice: async () => { uploads++; return '/fixture/uploads/upload.zip'; },
       });
       let action;
       if (entry === 'online') action = api.network();

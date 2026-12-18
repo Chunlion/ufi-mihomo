@@ -1343,7 +1343,7 @@ function f50UninstallVerdict(response = {}) {
   const unknown = /^F50_CHECK_UNKNOWN=|^F50_UNINSTALL_STATE=unknown$/m.test(detail);
   const clean = /^F50_UNINSTALL_STATE=clean$/m.test(detail) && /^UNINSTALL_VERIFIED$/m.test(detail);
   if (remains.length) return {ok:false, code:'residual', detail, remains};
-  if (clean && !unknown) return {ok:true, code:'clean', detail, remains};
+  if (clean && !unknown && response.success !== false) return {ok:true, code:'clean', detail, remains};
   return {ok:false, code:'unknown', detail, remains};
 }
 async function performF50Uninstall() {
@@ -1392,22 +1392,33 @@ async function performF50Uninstall() {
       break;
     }
   }
+  let uploadRemains = false;
+  if (!operationBlocked && !failedStage) {
+    try { await cleanupF50UploadedPackage(); }
+    catch (error) {
+      if (error?.name === 'OperationCancelled') throw error;
+      uploadRemains = true;
+      diagnostics.push({stage:'清理临时上传包', transportOk:false, detail:f50Diagnostic(error?.message || String(error)).details});
+    }
+  }
   operationStage('复查卸载结果', stages.length, stages.length+1);
   let finalResponse;
   try {
     // Independent read-only proof: no new cancellable worker or plugin directory is created by the wrapper.
-    finalResponse = await hostRunShellWithRoot.call(globalThis, buildF50FinalCheckScript(), 25000);
+    finalResponse = f50ShellReply(await hostRunShellWithRoot.call(globalThis, buildF50FinalCheckScript(), 25000));
   } catch (error) {
     finalResponse = {success:false, content:'F50_CHECK_UNKNOWN=final_transport\n' + f50Diagnostic(error?.message || String(error)).details};
   }
+  if (uploadRemains) finalResponse.content += '\nF50_REMAINS=uploaded_package';
   const verdict = f50UninstallVerdict(finalResponse);
   const ok = verdict.ok && !operationBlocked && !failedStage;
   const details = diagnostics.map(item => 'STAGE=' + item.stage + '\nTRANSPORT_OK=' + Number(item.transportOk) + '\n' + item.detail).join('\n')
     + '\nFINAL_TRANSPORT_OK=' + Number(finalResponse?.success === true) + '\n' + verdict.detail;
   const summary = ok ? '猫猫及全部组件数据已卸载'
     : operationBlocked ? '卸载失败：设备操作锁检查未通过；请查看“状态与日志”'
-    : failedStage ? '卸载失败：' + failedStage + '失败' + (failedStageIndex > 0
+    : failedStage ? '卸载失败：' + failedStage + '失败' + (failedStageIndex === 1
       ? '；核心已停止、组件仍在，可重试卸载' : '；请查看“状态与日志”')
+    : uploadRemains ? '卸载未完成：临时上传包清理失败，请重试卸载。详情见“状态与日志”'
     : verdict.code === 'residual' ? '卸载失败：仍有猫猫残留；残留项见“状态与日志”'
     : '卸载失败：无法读取最终状态；请检查设备连接后重试';
   const result = {...verdict, ok, code:operationBlocked ? 'operation_busy' : failedStage ? 'stage_failed' : verdict.code, summary, details};
@@ -3335,7 +3346,7 @@ async function cleanupF50UploadedPackage(uploaded = '') {
     try { uploaded = localStorage.getItem(F50_UPLOAD_MARK) || ''; } catch (_) { return; }
   }
   if (!uploaded) return;
-  if (!uploaded.startsWith(F50_FILES_DIR + '/') || uploaded.includes('..')) {
+  if (!uploaded.startsWith(F50_FILES_DIR + '/uploads/') || uploaded.includes('..')) {
     try { localStorage.removeItem(F50_UPLOAD_MARK); } catch (_) {}
     return;
   }
@@ -10026,11 +10037,12 @@ btn_disabled.onclick = async () => {
   markF50OperationInFlight('卸载');
   setButtonBusy(btn_disabled, true, '卸载中\u2026');
   pluginArtifactsRemoved = true;
+  let result;
   try {
     if (templateFlowTimer !== null) clearTimeout(templateFlowTimer);
     templateFlowTimer = null;
     templateFlowMessages.length = 0;
-    const result = await performF50Uninstall();
+    result = await performF50Uninstall();
     if (result.ok) {
       clearF50OperationInFlight();
       runtimePreflightCache = null; runtimePreflightLoadPromise = null; f50BackendReady = false;
@@ -10045,8 +10057,6 @@ btn_disabled.onclick = async () => {
       if (result.code !== 'operation_busy') clearF50OperationInFlight();
     }
     operationFinish(result.ok, result.summary);
-    createToast(safeTextToHtml(result.summary), result.ok ? 'green' : 'red', result.ok ? 5000 : 12000);
-    return result.ok;
   } catch (error) {
     pluginArtifactsRemoved = false;
     // 用户主动取消不是失败；卸载中途取消时组件状态未知，仍需提示去“状态与日志”确认。
@@ -10061,9 +10071,12 @@ btn_disabled.onclick = async () => {
     createToast(safeTextToHtml(lastInstallDiagnostic.summary), 'red', 12000);
     return false;
   } finally {
-    setButtonBusy(btn_disabled, false);
     await releaseCriticalOperation(operationToken);
+    setButtonBusy(btn_disabled, false);
   }
+  if (operationToken.cancelled) return false;
+  createToast(safeTextToHtml(result.summary), result.ok ? 'green' : 'red', result.ok ? 5000 : 12000);
+  return result.ok;
 };
 
 

@@ -109,9 +109,10 @@ test('权限校验失败时不弹错误提示, 保持原有静默返回', async 
   assert.equal(toasts.length, 0);
 });
 
-for (const ok of [true, false]) test('卸载后只在成功时重新读取自启状态 / ' + ok, async () => {
+for (const outcome of ['clean', 'failed', 'release_failed']) test('卸载后刷新自启状态，释放操作锁后才提示成功 / ' + outcome, async () => {
+  const ok = outcome !== 'failed';
   let refreshes = 0;
-  const { promise } = run('btn_disabled.onclick = async () => {', {
+  const { promise, toasts } = run('btn_disabled.onclick = async () => {', {
     confirmF50OperationNotInFlight: () => true, window: { confirm: () => true },
     acquireCriticalOperation: () => ({}), markF50OperationInFlight() {}, clearF50OperationInFlight() {},
     btn_disabled: {}, templateFlowTimer: null, templateFlowMessages: [],
@@ -119,9 +120,13 @@ for (const ok of [true, false]) test('卸载后只在成功时重新读取自启
     refreshBootButtonState: async () => { refreshes++; },
     invalidateBinarySnapshot() {}, invalidateStatusSnapshot() {},
     localStorage: { removeItem() {} }, document: { getElementById: () => null, querySelector: () => null },
-    renderRuntimeStatus() {}, operationFinish() {}, releaseCriticalOperation: async () => {},
+    renderRuntimeStatus() {}, operationFinish() {}, releaseCriticalOperation: async token => {
+      assert.equal(toasts.some(([, color]) => color === 'green'), false);
+      if (outcome === 'release_failed') token.cancelled = true;
+    },
   });
-  await promise;
+  assert.equal(await promise, outcome === 'clean');
+  assert.equal(toasts.some(([, color]) => color === 'green'), outcome === 'clean');
   assert.equal(refreshes, ok ? 1 : 0);
 });
 

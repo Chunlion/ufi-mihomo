@@ -1436,22 +1436,7 @@ async function performF50Uninstall() {
   const stages = buildUninstallStages();
   let operationBlocked = false;
   let failedStage = '', failedStageIndex = -1;
-  const recoverIdleLease = async () => {
-    const op = activeCriticalOperation;
-    if (!op || op.leaseOwned || op.uncertain || op.token.cancelled || op.requests) return false;
-    operationStage('检查并恢复闲置操作锁', 0, stages.length+1);
-    let recovered;
-    try {
-      recovered = f50ShellReply(await hostRunShellWithRoot.call(globalThis, buildF50EmergencyScript('', true, true), 120000));
-    } catch (error) { throw f50UnknownCompletion(op, error?.message || error); }
-    diagnostics.push({stage:'恢复闲置操作锁', transportOk:recovered?.success === true,
-      detail:f50Diagnostic(recovered?.content || 'F50_RECOVERY_STATE=check_unconfirmed').details});
-    if (!(recovered?.success && /^F50_LEASE_RELEASED=1$/m.test(String(recovered.content || '')))) return false;
-    if (op !== activeCriticalOperation || op.token.cancelled) throw operationCancelled();
-    op.leasePromise = null;
-    deviceTaskUncertain = false;
-    return true;
-  };
+  const recoverIdleLease = async () => (await recoverF50IdleLease(true, stages.length + 1, diagnostics))?.released;
   if (deviceTaskUncertain && !(await recoverIdleLease())) operationBlocked = true;
   for (let i=0; i<stages.length; i++) {
     if (operationBlocked) break;
@@ -1511,6 +1496,25 @@ async function performF50Uninstall() {
   return result;
 }
 
+async function recoverF50IdleLease(forUninstall, totalStages, diagnostics) {
+  const op = activeCriticalOperation;
+  if (!op || op.leaseOwned || op.uncertain || op.token.cancelled || op.requests) return null;
+  if (forUninstall) operationStage('检查并恢复闲置操作锁', 0, totalStages);
+  let response;
+  try {
+    const script = buildF50EmergencyScript('', true, true, forUninstall);
+    response = f50ShellReply(await hostRunShellWithRoot.call(globalThis, script, 120000));
+  } catch (error) { throw f50UnknownCompletion(op, error?.message || String(error)); }
+  const content = String(response?.content || '');
+  diagnostics?.push({ stage: '恢复闲置操作锁', transportOk: response?.success === true,
+    detail: f50Diagnostic(content || 'F50_RECOVERY_STATE=check_unconfirmed').details });
+  if (!response?.success || !/^F50_LEASE_RELEASED=1$/m.test(content)) return { released: false, content };
+  if (op !== activeCriticalOperation || op.token.cancelled) throw operationCancelled();
+  op.leasePromise = null;
+  deviceTaskUncertain = false;
+  return { released: true };
+}
+
 async function f50Command(action, timeout = 60000, args = []) {
   if (!(await ensureCompatBackend())) return { success: false, content: 'F50_BACKEND_REQUIRED' };
   if (/^(?:stop|recover|restart)$/.test(action) && !(await ensureOriginalSubscriptionService())) {
@@ -1534,39 +1538,28 @@ f50_validate_zashboard() {
   echo F50_PANEL_VALIDATED=1
 }
 `; }
-function buildF50MaintenanceFunctions(operation = 'all') {
-  const stagedPatch = arguments[1];
+function buildF50MaintenanceFunctions(operation = 'all', stagedPatch) {
+  const base = buildF50ShellBase;
+  const core = [base, () => buildF50ProcessHelpers(operation !== 'install'), buildF50NetworkHelpers];
+  const compat = () => buildF50NetworkCompatHelpers(operation === 'all');
+  const start = () => buildF50StartHelpers(stagedPatch);
+  const inspect = [...core, buildF50InspectHelpers];
+  const cleanup = [...inspect, buildF50CleanupHelpers];
+  const artifacts = [...core, buildF50ArtifactHelpers];
   const sections = {
-    base: { build: buildF50ShellBase, requires: [] },
-    process: { build: () => buildF50ProcessHelpers(operation !== 'install'), requires: ["base"] },
-    network: { build: buildF50NetworkHelpers, requires: ["base"] },
-    compat: { build: () => buildF50NetworkCompatHelpers(operation === 'all'), requires: ["base"] },
-    inspect: { build: buildF50InspectHelpers, requires: ["process","network"] },
-    cleanup: { build: buildF50CleanupHelpers, requires: ["process","network"] },
-    artifacts: { build: buildF50ArtifactHelpers, requires: ["base"] },
-    install: { build: buildF50InstallHelpers, requires: ["base"] },
-    remove: { build: buildF50RemovalHelpers, requires: ["process","network","artifacts"] },
-    final: { build: buildF50FinalProbeHelpers, requires: ["process","network","artifacts"] },
-    panel: { build: buildF50PanelHelpers, requires: ["base"] },
-    start: { build: () => buildF50StartHelpers(stagedPatch), requires: ["panel","compat"] },
-  };
-  const operations = {
-    all: Object.keys(sections), start: ['start'], inspect: ['inspect'],
-    install: ['inspect', 'cleanup', 'start', 'install'],
-    cleanup: ['inspect', 'cleanup'], final: ['final'], remove: ['remove'],
-  };
-  if (!operations[operation]) throw new Error('invalid_maintenance_operation');
-  const selected = new Set();
-  const include = (name) => {
-    if (selected.has(name)) return;
-    for (const dependency of sections[name].requires) include(dependency);
-    selected.add(name);
-  };
-  operations[operation].forEach(include);
-  return [...selected].map((name) => {
-    const script = sections[name].build();
+    inspect, cleanup,
+    start: [base, buildF50PanelHelpers, compat, start],
+    install: [...cleanup, buildF50PanelHelpers, compat, start, buildF50InstallHelpers],
+    final: [...artifacts, buildF50FinalProbeHelpers],
+    remove: [...artifacts, buildF50RemovalHelpers],
+    all: [...core, compat, buildF50InspectHelpers, buildF50CleanupHelpers, buildF50ArtifactHelpers,
+      buildF50InstallHelpers, buildF50RemovalHelpers, buildF50FinalProbeHelpers, buildF50PanelHelpers, start],
+  }[operation];
+  if (!Array.isArray(sections)) throw new Error('invalid_maintenance_operation');
+  return sections.map((build) => {
+    const script = build();
     // 安装命令经过多层 shell 引用。只压缩固定脚本段，保留 Service 迁移匹配的原文。
-    return operation === 'install' && name !== 'start'
+    return operation === 'install' && build !== start
       ? script.replace(/^ +/gm, '').replace(/^# [^\n]*\n/gm, '') : script;
   }).join('\n');
 }
@@ -2814,21 +2807,17 @@ f50_verify_zashboard_endpoint() {
   echo F50_PANEL_HTTP_STATUS=200
   return 0
 }
+f50_fill_secret() (
+  value=$(f50_limit 5 "$2" e -r '.secret // ""' "$1" 2>/dev/null) || return 2
+  case "$value" in *[![:space:]]*) return 0 ;; esac
+  export F50_FIXED_SECRET=${shellQuote(F50_DEFAULT_SECRET)}
+  f50_update_yaml "$1" "$2" '.secret = strenv(F50_FIXED_SECRET)' 5
+)
 f50_ensure_live_secret() {
   live_cfg="$F50_ROOT/Proxy/config.yaml"
   live_yq="$F50_ROOT/Tools/yq_linux_arm64"
   [ -s "$live_cfg" ] && [ -x "$live_yq" ] || return 0
-  live_secret=$(f50_limit 5 "$live_yq" e -r '.secret // ""' "$live_cfg" 2>/dev/null)
-  live_rc=$?
-  [ "$live_rc" = 0 ] || return 0
-  case "$live_secret" in ''|*[![:space:]]*) : ;; *) live_secret= ;; esac
-  [ -n "$live_secret" ] && return 0
-  export F50_FIXED_SECRET=${shellQuote(F50_DEFAULT_SECRET)}
-  f50_update_yaml "$live_cfg" "$live_yq" '.secret = strenv(F50_FIXED_SECRET)' 5
-  live_rc=$?
-  unset F50_FIXED_SECRET
-  [ "$live_rc" = 0 ] || return 1
-  chmod 600 "$live_cfg" 2>/dev/null || true
+  f50_fill_secret "$live_cfg" "$live_yq" || [ "$?" = 2 ]
 }
 f50_update_yaml() {
   update_cfg=$1; update_yq=$2; update_expr=$3; update_budget=$4
@@ -2839,30 +2828,21 @@ f50_update_yaml() {
     return 1
   fi
 }
-f50_update_panel_config() {
-  panel_cfg=$1; panel_yq=$2
+f50_update_panel_config() (
+  panel_cfg="$1/Proxy/config.yaml"
+  panel_yq="$1/Tools/yq_linux_arm64"
+  [ -s "$panel_cfg" ] && [ -x "$panel_yq" ] || return 1
+  export F50_CONFIG_SOURCE=$(sed -n 's/^KANO_CONFIG_SOURCE=//p' "$1/Tools/config_source.conf" 2>/dev/null | head -n 1)
   export F50_PANEL_DIR=${shellQuote(F50_PANEL_DIR_REL)}
   export F50_PANEL_URL=${shellQuote(F50_ZASHBOARD_UI_URL)}
   panel_check=${shellQuote(buildF50PanelConfigCheck())}
-  if f50_limit 5 "$panel_yq" e -e "$panel_check" "$panel_cfg" >/dev/null 2>&1; then
-    panel_rc=0
-  else
+  if ! f50_limit 5 "$panel_yq" e -e "$panel_check" "$panel_cfg" >/dev/null 2>&1; then
     f50_update_yaml "$panel_cfg" "$panel_yq" '."external-ui" = (."external-ui" // strenv(F50_PANEL_DIR)) | ."external-ui-url" = (."external-ui-url" // strenv(F50_PANEL_URL)) | del(."external-ui-name") | (select(strenv(F50_CONFIG_SOURCE) == "subscription_original"), (select(strenv(F50_CONFIG_SOURCE) != "subscription_original") | (select(has("unified-delay")), (select(has("unified-delay") | not) | ."unified-delay" = true))))' 8
-    panel_rc=$?
   fi
-  unset F50_PANEL_DIR F50_PANEL_URL
-  return "$panel_rc"
-}
+)
 f50_ensure_live_panel_config() {
-  live_cfg="$F50_ROOT/Proxy/config.yaml"
-  live_yq="$F50_ROOT/Tools/yq_linux_arm64"
-  [ -s "$live_cfg" ] && [ -x "$live_yq" ] || return 1
-  export F50_CONFIG_SOURCE=$(sed -n 's/^KANO_CONFIG_SOURCE=//p' "$F50_ROOT/Tools/config_source.conf" 2>/dev/null | head -n 1)
-  f50_update_panel_config "$live_cfg" "$live_yq"
-  live_rc=$?
-  unset F50_CONFIG_SOURCE
-  [ "$live_rc" = 0 ] || return 1
-  chmod 600 "$live_cfg" 2>/dev/null || true
+  f50_update_panel_config "$F50_ROOT" || return 1
+  chmod 600 "$F50_ROOT/Proxy/config.yaml" 2>/dev/null || true
 }
 `; }
 function buildF50StartHelpers() { return `f50_resume_schedulers() {
@@ -3209,30 +3189,16 @@ CFG="$PKG/Proxy/config.yaml"
 probe=$(f50_limit 5 "$YQ" --version 2>&1); probe_rc=$?
 [ "$probe_rc" = 0 ] || { f50_install_fail yaml_parser_not_executable; exit 1; }
 f50_ensure_install_secret() {
-  f50_install_secret=$(f50_limit 5 "$YQ" e -r '.secret // ""' "$CFG" 2>/dev/null)
-  f50_secret_read_rc=$?
-  if [ "$f50_secret_read_rc" != 0 ]; then
-    [ "$HAD_USER_CONFIG" = 1 ] && return 0
-    f50_install_fail config_probe_failed
-    return 1
-  fi
-  case "$f50_install_secret" in ''|*[![:space:]]*) : ;; *) f50_install_secret= ;; esac
-  if [ -z "$f50_install_secret" ]; then
-    export F50_FIXED_SECRET=${shellQuote(F50_DEFAULT_SECRET)}
-    f50_secret_write_err=$(f50_update_yaml "$CFG" "$YQ" '.secret = strenv(F50_FIXED_SECRET)' 5 2>&1)
-    f50_secret_write_rc=$?
-    unset F50_FIXED_SECRET
-    [ "$f50_secret_write_rc" = 0 ] || { f50_install_fail secret_write_failed "$f50_secret_write_err"; return 1; }
-    chmod 600 "$CFG" || { f50_install_fail secret_write_failed; return 1; }
-  fi
+  write_err=$(f50_fill_secret "$CFG" "$YQ" 2>&1)
+  case "$?" in
+    0) return 0 ;;
+    2) [ "$HAD_USER_CONFIG" = 1 ] || f50_install_fail config_probe_failed ;;
+    *) f50_install_fail secret_write_failed "$write_err" ;;
+  esac
 }
 f50_ensure_install_secret || exit 1
 f50_ensure_install_dashboard() {
-  export F50_CONFIG_SOURCE=$(sed -n 's/^KANO_CONFIG_SOURCE=//p' "$PKG/Tools/config_source.conf" 2>/dev/null | head -n 1)
-  f50_panel_write_err=$(f50_update_panel_config "$CFG" "$YQ" 2>&1)
-  f50_panel_write_rc=$?
-  unset F50_CONFIG_SOURCE
-  [ "$f50_panel_write_rc" = 0 ] || { f50_install_fail panel_config_write_failed "$f50_panel_write_err"; return 1; }
+  write_err=$(f50_update_panel_config "$PKG" 2>&1) || { f50_install_fail panel_config_write_failed "$write_err"; return 1; }
   chmod 600 "$CFG" || { f50_install_fail panel_config_write_failed; return 1; }
 }
 f50_ensure_install_dashboard || exit 1
@@ -3247,12 +3213,16 @@ f50_preflight_config() {
   NEEDS_CONFIG=ready
   f50_limit 5 "$YQ" e -e 'tag == "!!map" and ((.proxies // []) | tag == "!!seq") and ((."proxy-providers" // {}) | tag == "!!map")' "$CFG" >/dev/null 2>&1
   parse_rc=$?
-  case "$parse_rc" in 124|137|126|127) f50_install_fail config_probe_failed; return 1 ;; esac
-  if [ "$parse_rc" != 0 ]; then NEEDS_CONFIG=invalid_config; return 0; fi
-  urls=$(f50_limit 5 "$YQ" e -r '."proxy-providers"[] | select(.type == "http") | ("URL=" + (.url // ""))' "$CFG" 2>/dev/null); urls_rc=$?
-  case "$urls_rc" in 124|137|126|127) f50_install_fail config_probe_failed; return 1 ;; esac
-  if [ "$urls_rc" != 0 ]; then NEEDS_CONFIG=invalid_config; return 0; fi
-  if [ -n "$urls" ]; then
+  if [ "$parse_rc" = 0 ]; then
+    urls=$(f50_limit 5 "$YQ" e -r '."proxy-providers"[] | select(.type == "http") | ("URL=" + (.url // ""))' "$CFG" 2>/dev/null)
+    parse_rc=$?
+  fi
+  case "$parse_rc" in
+    0) ;;
+    124|137|126|127) f50_install_fail config_probe_failed; return 1 ;;
+    *) NEEDS_CONFIG=invalid_config ;;
+  esac
+  if [ "$NEEDS_CONFIG" = ready ] && [ -n "$urls" ]; then
     while IFS= read -r url; do
       url=\${url#URL=}
       case "$url" in
@@ -3270,11 +3240,11 @@ EOF_F50_URLS
     case "$sources" in ''|*[!0-9]*) f50_install_fail config_probe_failed; return 1 ;; esac
     [ "$sources" != 0 ] || NEEDS_CONFIG=missing_subscription
   fi
+  case "$NEEDS_CONFIG" in invalid_config|invalid_subscription)
+    if [ "$HAD_USER_CONFIG" = 0 ] || [ "$OLD_RUNNING" = 1 ]; then f50_install_fail "$NEEDS_CONFIG"; return 1; fi ;;
+  esac
 }
 f50_preflight_config || exit 1
-case "$NEEDS_CONFIG" in invalid_config|invalid_subscription)
-  if [ "$HAD_USER_CONFIG" = 0 ] || [ "$OLD_RUNNING" = 1 ]; then f50_install_fail "$NEEDS_CONFIG"; exit 1; fi ;;
-esac
 if [ "$F50_OLD_FOUND" = 1 ]; then
   CLEAN_ATTEMPTED=1
   f50_clean_environment || { f50_install_fail old_environment_cleanup_failed; exit 1; }
@@ -3282,9 +3252,6 @@ if [ "$F50_OLD_FOUND" = 1 ]; then
   f50_ensure_install_secret || exit 1
   f50_ensure_install_dashboard || exit 1
   f50_preflight_config || exit 1
-    case "$NEEDS_CONFIG" in invalid_config|invalid_subscription)
-    if [ "$HAD_USER_CONFIG" = 0 ] || [ "$OLD_RUNNING" = 1 ]; then f50_install_fail "$NEEDS_CONFIG"; exit 1; fi ;;
-  esac
 else
   echo F50_CLEAN_STATE=skipped_no_old_environment
 fi
@@ -3389,13 +3356,13 @@ async function installF50PackageAtDevicePath(uploaded) {
     // 解包 35s、启动 85s、清理与复制用户数据串行执行，150s 在慢盘上不够用。
     const result = await runShellWithRoot(buildF50InstallScript(uploaded, text), 240000);
     const output = String(result?.content || '');
-    if (/^F50_INSTALL_COMPONENTS_OK=1$/m.test(output)) {
+    const componentsInstalled = /^F50_INSTALL_COMPONENTS_OK=1$/m.test(output);
+    if (componentsInstalled) {
       pluginArtifactsRemoved = false; f50BackendReady = false;
       invalidateStatusSnapshot(); invalidateBinarySnapshot(); runtimePreflightCache = null;
     }
     if (!result?.success || result.deviceCompleted !== true || result.deviceExitCode !== 0 ||
-        !/^F50_INSTALL_COMPONENTS_OK=1$/m.test(output) || !/^F50_INSTALL_TRANSACTION_STATE=complete$/m.test(output) ||
-        !/^KANO_INSTALL_OK=1$/m.test(output)) {
+        !componentsInstalled || !/^F50_INSTALL_TRANSACTION_STATE=complete$/m.test(output) || !/^KANO_INSTALL_OK=1$/m.test(output)) {
       throw new Error(output || 'F50_INSTALL_CODE=transaction_interrupted');
     }
     const state = (output.match(/^F50_INSTALL_STATUS=(.+)$/m) || [])[1];
@@ -3429,19 +3396,10 @@ async function installF50PackageAtDevicePath(uploaded) {
 async function ensureF50InstallLease() {
   const ready = deviceTaskUncertain ? { success: false, content: 'F50_OPERATION_BUSY', deviceCompleted: false }
     : await runShellWithRoot(':', 5000);
-  const op = activeCriticalOperation;
-  if (!/^F50_OPERATION_(?:RECOVERY_)?BUSY$/m.test(String(ready.content || '')) || !op || op.leaseOwned || op.uncertain || op.token.cancelled || op.requests) return ready;
-  let recovered;
-  try {
-    recovered = f50ShellReply(await hostRunShellWithRoot.call(globalThis, buildF50EmergencyScript('', true, true, false), 120000));
-  } catch (error) { throw f50UnknownCompletion(op, error?.message || String(error)); }
-  if (!(recovered.success && /^F50_LEASE_RELEASED=1$/m.test(String(recovered.content || '')))) {
-    return { ...ready, content: ready.content + '\n' + String(recovered.content || '') };
-  }
-  if (op !== activeCriticalOperation || op.token.cancelled) throw operationCancelled();
-  op.leasePromise = null;
-  deviceTaskUncertain = false;
-  return runShellWithRoot(':', 5000);
+  if (!/^F50_OPERATION_(?:RECOVERY_)?BUSY$/m.test(String(ready.content || ''))) return ready;
+  const recovery = await recoverF50IdleLease(false);
+  if (!recovery) return ready;
+  return recovery.released ? runShellWithRoot(':', 5000) : { ...ready, content: ready.content + '\n' + recovery.content };
 }
 
 const F50_UPLOAD_MARK = 'kano_f50_uploaded_package';
@@ -4066,6 +4024,9 @@ function syncConfigIpv6Preference(config, options = {}, { force = false } = {}) 
 
 async function kprSaveNetworkState(previous, next) {
   let backup = '', policySnapshot = '', snapshotCommitted = false, snapshotRestored = false, saved = false, restartAttempted = false, wasRunning = false, configChanged = false;
+  const applyNetwork = () => configChanged
+    ? restartClashOk({ skipCheck: true })
+    : reapplyPolicyRulesSilent({ ensureScript: false });
   try {
     operationStage('检查模式和网络设置', 0, 4);
     next = { ...next, options: { ...next.options } };
@@ -4108,13 +4069,12 @@ for old_tx in /data/kano_network_save_*; do
 done
 TX=${shellQuote(policySnapshot)}
 mkdir "$TX"
-${fileSnapshotHelpersCmd()}
-${policyTransactionFiles().map((path, i) => `snapshot_transaction_file ${i} ${shellQuote(path)}`).join('\n')}
+${fileSnapshotHelpersCmd(policyTransactionFiles())}
 echo NETWORK_SNAPSHOT_READY`, 20000);
     if (!snapshot.success || !/^NETWORK_SNAPSHOT_READY$/m.test(String(snapshot.content || ''))) throw new Error('网络设置快照创建失败；新设置未保存');
     operationStage('写入设置与运行配置', 1, 4);
     saved = true;
-    if (!(await kprBaseSavePolicyState(next))) throw new Error('网络设置未保存');
+    if (!(await kprBaseSavePolicyState(next, devices))) throw new Error('网络设置未保存');
     if (configChanged) {
       const written = await kprBaseWriteYamlObjectAtomic(CLASH_CONFIG, prepared, { label: 'config.yaml', backup: false });
       if (!written.ok) throw new Error(written.content || 'config.yaml 写入失败');
@@ -4122,10 +4082,7 @@ echo NETWORK_SNAPSHOT_READY`, 20000);
     if (wasRunning) {
       operationStage('同步内核模式与接管规则', 2, 4);
       restartAttempted = true;
-      const ok = configChanged
-        ? await restartClashOk({ skipCheck: true })
-        : await reapplyPolicyRulesSilent({ ensureScript: false });
-      if (!ok) throw new Error('新设置未通过运行检查');
+      if (!(await applyNetwork())) throw new Error('新设置未通过运行检查');
       await kprVerifySelection(next.options);
     }
     operationStage('确认模式已生效', 3, 4);
@@ -4138,8 +4095,9 @@ echo NETWORK_SNAPSHOT_READY`, 20000);
       try { await refreshDashboardAfterModeChange(); } catch (_) {}
     }
     if (next.options.traffic_mode === 'tun' && devices.text.trim()) createToast('TUN 模式已暂停直连设备生效，名单保留；切回 TProxy 后自动恢复', 'yellow', 8000);
-    operationFinish(true, wasRunning ? '网络设置已保存并应用' : '网络设置已保存；核心保持停止');
-    const successToast = [wasRunning ? '网络设置已保存并应用' : '网络设置已保存；核心保持停止', 'green', 8000];
+    const message = wasRunning ? '网络设置已保存并应用' : '网络设置已保存；核心保持停止';
+    operationFinish(true, message);
+    const successToast = [message, 'green', 8000];
     if (activeCriticalOperation) activeCriticalOperation.finalToast = successToast;
     else createToast(...successToast);
     return true;
@@ -4152,19 +4110,14 @@ echo NETWORK_SNAPSHOT_READY`, 20000);
       try {
         const rollback = await runShellWithRoot(`set -e
 TX=${shellQuote(policySnapshot)}
-${fileSnapshotHelpersCmd()}
-${policyTransactionFiles().map((path, i) => ({ path, i })).reverse().map(({ path, i }) => `restore_transaction_file ${i} ${shellQuote(path)} || exit 1`).join('\n')}
+${fileSnapshotHelpersCmd(policyTransactionFiles(), 'restore')}
 echo NETWORK_SETTINGS_RESTORED`, 20000);
         restoredSettings = !!rollback.success && /^NETWORK_SETTINGS_RESTORED$/m.test(String(rollback.content || ''));
       } catch (_) {}
       try { if (backup) restoredConfig = await restoreConfigRollbackPoint(backup, '网络设置', { showToast: false }); } catch (_) {}
       recovered = restoredSettings && restoredConfig;
       if (recovered && wasRunning && restartAttempted) {
-        try {
-          recovered = configChanged
-            ? await restartClashOk({ skipCheck: true })
-            : await reapplyPolicyRulesSilent({ ensureScript: false });
-        } catch (_) { recovered = false; }
+        try { recovered = await applyNetwork(); } catch (_) { recovered = false; }
       }
       if (recovered) {
         snapshotRestored = true;
@@ -4439,12 +4392,11 @@ exit 0`;
   }
 
   function validateSubscriptionMode(sources, mode) {
-    const stored = normalizeStoredSubSourceList(sources);
-    const enabled = normalizeSubSourceList(stored);
     if (normalizeSubRuleModeValue(mode) !== SUB_RULE_MODE_TEMPLATE) {
       throw new Error('订阅原配置模式已停用；请迁移到本地模板，原配置不会自动覆盖');
     }
-    return { stored, enabled };
+    const stored = normalizeStoredSubSourceList(sources);
+    return { stored, enabled: enabledSubSources(stored) };
   }
 
 
@@ -6075,25 +6027,17 @@ exit "$kano_task_rc"`;
     const rows = [];
     const seen = new Set();
     (sources || []).forEach((source) => {
-      const raw = typeof source == 'string' ? source : (source && source.url);
-      const url = normalizeSubUrl(raw || '');
+      const url = normalizeSubUrl(typeof source === 'string' ? source : source?.url || '');
       if (!url || seen.has(url)) return;
       seen.add(url);
-      rows.push({
-        url,
-        name: providerNameFor(rows.length),
-        enabled: !(source && typeof source == 'object' && source.enabled === false),
-      });
+      rows.push({ url, name: providerNameFor(rows.length), enabled: source?.enabled !== false });
     });
     return rows;
   };
 
-  const normalizeSubSourceList = (sources = []) => normalizeStoredSubSourceList(sources)
-    .filter((source) => source.enabled)
-    .map((source, index) => ({
-      url: source.url,
-      name: providerNameFor(index),
-    }));
+  const enabledSubSources = (stored) => stored.filter((source) => source.enabled)
+    .map(({ url }, index) => ({ url, name: providerNameFor(index) }));
+  const normalizeSubSourceList = (sources) => enabledSubSources(normalizeStoredSubSourceList(sources));
 
   const buildSubUrlsFileText = (
     sources = [],
@@ -6113,34 +6057,20 @@ exit "$kano_task_rc"`;
     ].join('\n') + '\n';
   };
 
-  const providerNamesForTemplate = (sources = []) => {
-    const cleanSources = normalizeSubSourceList(sources);
-    return cleanSources.map((source) => source.name);
-  };
+  const providerNamesForTemplate = (sources) => normalizeSubSourceList(sources).map((source) => source.name);
 
   const parseStoredSubSourcesFromText = (content = '') => {
     const sources = [];
-    String(content || '')
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .forEach((line) => {
-        const disabled = line.startsWith(SUB_DISABLED_MARKER);
-        if (line.startsWith('#') && !disabled) return;
-        const storedLine = disabled ? line.slice(SUB_DISABLED_MARKER.length).trim() : line;
-        const parts = storedLine.split(/\s+/).filter(Boolean);
-        const url = normalizeSubUrl(parts[0] || '');
-        if (isHttpUrl(url)) {
-          sources.push({
-            url,
-            name: providerNameFor(sources.length),
-            enabled: !disabled,
-          });
-        }
-      });
+    for (const raw of String(content || '').split('\n')) {
+      const line = raw.trim();
+      const disabled = line.startsWith(SUB_DISABLED_MARKER);
+      if (!line || (line.startsWith('#') && !disabled)) continue;
+      const entry = disabled ? line.slice(SUB_DISABLED_MARKER.length).trim() : line;
+      const [url] = entry.split(/\s+/, 1);
+      if (isHttpUrl(url)) sources.push({ url, enabled: !disabled });
+    }
     return normalizeStoredSubSourceList(sources);
   };
-
 
   const normalizeSubRuleModeValue = (value = '') =>
     String(value || '').trim().toLowerCase() == 'original'
@@ -6197,7 +6127,7 @@ exit "$kano_task_rc"`;
       ? SUB_CONVERT_MODE_LOCAL : SUB_CONVERT_MODE_PROVIDER;
   };
 
-  const fileSnapshotHelpersCmd = () => `
+  const fileSnapshotHelpersCmd = (paths = [], action = 'snapshot') => `
         snapshot_transaction_file() {
           name="$1"
           path="$2"
@@ -6223,15 +6153,27 @@ exit "$kano_task_rc"`;
           fi
           return 0
         }
-`;
+${transactionFilesCmd(paths, action, 'exit 1')}`;
 
-  const fileTransactionHelpersCmd = () => fileSnapshotHelpersCmd() + `
+  // 数字索引和订阅文件名沿用旧快照格式，恢复时按写入的逆序处理。
+  const transactionFilesCmd = (paths, action, onFailure) => {
+    const files = Object.entries(paths).map(([name, path]) => `${name} ${shellQuote(path)}`);
+    return action === 'restore'
+      ? files.reverse().map((file) => `restore_transaction_file ${file} || ${onFailure}`).join('\n')
+      : files.map((file) => `snapshot_transaction_file ${file}`).join('\n');
+  };
+
+  const fileTransactionHelpersCmd = (prefix, paths, kind, cleanup = '') => fileSnapshotHelpersCmd() + `
+        TX=/data/${prefix}.$$
+        restore_transaction() {
+          restore_rc=0
+          ${transactionFilesCmd(paths, 'restore', 'restore_rc=1')}
+          [ "$restore_rc" -eq 0 ]
+        }
         recover_stale_transactions() {
-          tx_prefix="$1"
-          restore_callback="$2"
           current_tx="$TX"
           now="$(date +%s 2>/dev/null || echo 0)"
-          for stale_tx in /data/"$tx_prefix".*; do
+          for stale_tx in /data/${prefix}.*; do
             [ -d "$stale_tx" ] || continue
             [ "$stale_tx" = "$current_tx" ] && continue
             stale_pid="\${stale_tx##*.}"
@@ -6250,7 +6192,7 @@ exit "$kano_task_rc"`;
               fi
             fi
             TX="$stale_tx"
-            if "$restore_callback"; then
+            if restore_transaction; then
               echo "TRANSACTION_RECOVERY=restored:$stale_tx"
               rm -rf "$stale_tx" 2>/dev/null || true
             else
@@ -6261,10 +6203,23 @@ exit "$kano_task_rc"`;
             fi
           done
           TX="$current_tx"
-          return 0
         }
-        `;
-
+        finish_transaction() {
+          rc=$?
+          trap - EXIT
+          if [ "$rc" -ne 0 ]; then
+            set +e
+            restore_transaction || { echo "F50_RECOVERY_${kind}=$TX"; exit 1; }
+          fi
+          ${cleanup}
+          rm -rf "$TX" 2>/dev/null || true
+          exit "$rc"
+        }
+        recover_stale_transactions
+        rm -rf "$TX" 2>/dev/null || true
+        mkdir -p "$TX"
+        trap finish_transaction EXIT
+        ${transactionFilesCmd(paths, 'snapshot')}`;
 
   const subRuleModePersistSidecarsCmd = (mode = SUB_RULE_MODE_TEMPLATE) => `
         KANO_MODE=${shellQuote(normalizeSubRuleModeValue(mode))}
@@ -6292,36 +6247,10 @@ exit "$kano_task_rc"`;
     const subUrlsText = buildSubUrlsFileText(storedSources, cleanMode, cleanConvertMode);
     const sourceRes = await runShellWithRoot(`
         set -e
-        TX=/data/kano_sub_persist.$$
         SUB=${shellQuote(CLASH_SUB_URLS)}
-        MODE=${shellQuote(CLASH_SUB_RULE_MODE_FILE)}
-        OPTIONS=${shellQuote(CLASH_POLICY_OPTIONS_FILE)}
-        ${fileTransactionHelpersCmd()}
-        restore_sub_transaction() {
-          restore_rc=0
-          restore_transaction_file options "$OPTIONS" || restore_rc=1
-          restore_transaction_file mode "$MODE" || restore_rc=1
-          restore_transaction_file subscription "$SUB" || restore_rc=1
-          [ "$restore_rc" -eq 0 ]
-        }
-        finish_sub_persist() {
-          rc=$?
-          trap - EXIT
-          if [ "$rc" -ne 0 ]; then
-            set +e
-            restore_sub_transaction || { echo "F50_RECOVERY_SUB=$TX"; exit 1; }
-          fi
-          rm -f "$SUB.kano_new.$$" 2>/dev/null || true
-          rm -rf "$TX" 2>/dev/null || true
-          exit "$rc"
-        }
-        recover_stale_transactions kano_sub_persist restore_sub_transaction
-        rm -rf "$TX" 2>/dev/null || true
-        mkdir -p "$TX"
-        trap finish_sub_persist EXIT
-        snapshot_transaction_file subscription "$SUB"
-        snapshot_transaction_file mode "$MODE"
-        snapshot_transaction_file options "$OPTIONS"
+        ${fileTransactionHelpersCmd('kano_sub_persist', {
+          subscription: CLASH_SUB_URLS, mode: CLASH_SUB_RULE_MODE_FILE, options: CLASH_POLICY_OPTIONS_FILE,
+        }, 'SUB', 'rm -f "$SUB.kano_new.$$" 2>/dev/null || true')}
         mkdir -p ${shellQuote(CLASH_PROXY_DIR)}
         ${subRuleModePersistSidecarsCmd(cleanMode)}
         SUB_NEW="$SUB.kano_new.$$"
@@ -6348,7 +6277,7 @@ exit "$kano_task_rc"`;
     const res = await runShellWithRoot(`
         if [ -f ${shellQuote(CLASH_SUB_URLS)} ]; then timeout 5s cat ${shellQuote(CLASH_SUB_URLS)}; fi
         `);
-    return res.success ? normalizeSubSourceList(parseStoredSubSourcesFromText(res.content || '')) : [];
+    return res.success ? enabledSubSources(parseStoredSubSourcesFromText(res.content || '')) : [];
   };
 
 
@@ -6376,8 +6305,8 @@ exit "$kano_task_rc"`;
     convertMode = SUB_CONVERT_MODE_PROVIDER,
   ) => {
     const storedSources = normalizeStoredSubSourceList(sources);
-    if (storedSources.length == 0 || normalizeSubSourceList(storedSources).length == 0) return false;
-    return await persistSubSourceState(storedSources, mode, convertMode);
+    if (!storedSources.some((source) => source.enabled)) return false;
+    return persistSubSourceState(storedSources, mode, convertMode);
   };
 
   const hasUserTemplateYaml = async () => {
@@ -10272,18 +10201,8 @@ btn_disabled.onclick = async () => {
   const normalizeIpLike = (value = '') => {
     const item = String(value || '').trim();
     try {
-      const parsed = KPR.cidr(item);
-      if (parsed.family !== 4) return '';
-      return item.includes('/') ? parsed.text : parsed.text.split('/')[0];
-    } catch (_) { return ''; }
-  };
-
-  const normalizeIpv6Like = (value = '') => {
-    const item = String(value || '').trim();
-    try {
-      const parsed = KPR.cidr(item);
-      if (parsed.family !== 6) return '';
-      return item.includes('/') ? parsed.text : parsed.text.split('/')[0];
+      const { text } = KPR.cidr(item);
+      return item.includes('/') ? text : text.split('/')[0];
     } catch (_) { return ''; }
   };
 
@@ -10333,8 +10252,11 @@ btn_disabled.onclick = async () => {
     const commentAt = text.indexOf('#');
     const address = (commentAt >= 0 ? text.slice(0, commentAt) : text).trim();
     const note = commentAt >= 0 ? deviceNoteText(text.slice(commentAt + 1)) : '';
-    const ipv6Full = address ? normalizeIpv6Like(address) : '';
-    const normalized = address ? (normalizeMac(address) || normalizeIpLike(address) || normalizeIpv6SuffixLike(address) || (isBypassableIpv6Address(ipv6Full) ? ipv6Full : '')) : '';
+    let normalized = normalizeMac(address) || normalizeIpv6SuffixLike(address);
+    if (address && !normalized) {
+      const ip = normalizeIpLike(address);
+      if (!ip.includes(':') || isBypassableIpv6Address(ip)) normalized = ip;
+    }
     return { address, note, normalized };
   };
   const readDeviceBypassNotes = (value = '') => {
@@ -10346,106 +10268,69 @@ btn_disabled.onclick = async () => {
     return notes;
   };
   const normalizeDeviceBypassText = (value = '') => {
-    const invalid = [];
-    const seen = new Set();
-    const rows = [];
+    const invalid = [], rows = new Set();
     String(value || '').split('\n').forEach((line, index) => {
-      const parsed = parseDeviceBypassLine(line);
-      if (!parsed.address) return;
-      if (/\s/.test(parsed.address)) { invalid.push(`${index + 1}: ${parsed.address}`); return; }
-      if (!parsed.normalized) { invalid.push(`${index + 1}: ${parsed.address}`); return; }
-      const key = parsed.normalized.toUpperCase();
-      if (seen.has(key)) return;
-      seen.add(key);
-      rows.push(parsed.normalized);
+      const { address, normalized } = parseDeviceBypassLine(line);
+      if (!address) return;
+      if (!normalized || /\s/.test(address)) invalid.push(`${index + 1}: ${address}`);
+      else rows.add(normalized);
     });
-    return { text: rows.join('\n') + (rows.length ? '\n' : ''), invalid };
+    return { text: [...rows].map((row) => row + '\n').join(''), invalid };
   };
   const saveDeviceNotes = (notes = {}) =>
     saveOverrideText(CLASH_DEVICE_NOTES_FILE, JSON.stringify(notes, null, 2) + '\n', '设备备注');
 
-  const normalizeDomainRuleText = (value = '') => {
-    const rows = [];
-    const seen = new Set();
-    String(value || '').split('\n').forEach((line) => {
-      let raw = line.trim();
-      if (!raw || raw.startsWith('#')) return;
-      if (raw.includes(',')) {
-        raw = raw.replace(/\s+/g, '');
-      } else {
-        raw = raw.replace(/^\+\./, '').replace(/^\./, '').toLowerCase();
-        if (!raw) return;
-        raw = `DOMAIN-SUFFIX,${raw}`;
-      }
-      if (!seen.has(raw)) {
-        seen.add(raw);
-        rows.push(raw);
-      }
-    });
-    return rows.join('\n') + (rows.length ? '\n' : '');
+  const normalizeDomainRuleText = (raw) => {
+    const domain = raw.replace(/^\+\./, '').replace(/^\./, '').toLowerCase();
+    return domain && `DOMAIN-SUFFIX,${domain}`;
   };
 
-  const normalizeIpRuleText = (value = '') => {
-    const rows = [];
-    const seen = new Set();
-    String(value || '').split('\n').forEach((line) => {
+  const normalizeIpRuleText = (raw) => {
+    const ip = normalizeIpLike(raw);
+    if (!ip) return '';
+    const v6 = ip.includes(':');
+    const target = ip.includes('/') ? ip : ip + (v6 ? '/128' : '/32');
+    return `${v6 ? 'IP-CIDR6' : 'IP-CIDR'},${target},no-resolve`;
+  };
+
+  const normalizePolicyRules = (value, normalize) => {
+    const rules = new Set();
+    for (const line of String(value || '').split('\n')) {
       const raw = line.trim();
-      if (!raw || raw.startsWith('#')) return;
-      let rule = raw.includes(',') ? raw.replace(/\s+/g, '') : '';
-      if (!rule) {
-        const ip = normalizeIpLike(raw);
-        const ipv6 = normalizeIpv6Like(raw);
-        if (!ip && !ipv6) return;
-        const ipRuleTarget = ip
-          ? (ip.includes('/') ? ip : `${ip}/32`)
-          : (ipv6.includes('/') ? ipv6 : `${ipv6}/128`);
-        rule = `${ip ? 'IP-CIDR' : 'IP-CIDR6'},${ipRuleTarget},no-resolve`;
-      }
-      if (!seen.has(rule)) {
-        seen.add(rule);
-        rows.push(rule);
-      }
-    });
-    return rows.join('\n') + (rows.length ? '\n' : '');
+      if (!raw || raw.startsWith('#')) continue;
+      const rule = raw.includes(',') ? raw.replace(/\s+/g, '') : normalize(raw);
+      if (rule) rules.add(rule + '\n');
+    }
+    return [...rules].join('');
   };
 
-  const kprBaseSavePolicyState = async (state) => {
+  const kprBaseSavePolicyState = async (state, normalizedDevice = normalizeDeviceBypassText(state.deviceBypass)) => {
     if (!state.options || !['tproxy', 'tun', 'off'].includes(state.options.traffic_mode) || !['auto', 'mixed', 'gvisor', 'system', 'mips'].includes(state.options.tun_stack || 'auto')) {
       createToast('流量模式或 TUN 协议栈无效', 'red', 8000);
       return false;
     }
-    const normalizedDevice = normalizeDeviceBypassText(state.deviceBypass || '');
     if (normalizedDevice.invalid.length > 0) {
       createToast(`直连设备列表格式错误：<br>${textToHtml(normalizedDevice.invalid.slice(0, 8).join('\n'))}`, 'red', 8000);
       return false;
     }
-    const normalizedRows = normalizedDevice.text.split('\n').filter(Boolean);
-    const suffixBypassRows = normalizedRows.filter((line) => !!normalizeIpv6SuffixLike(line));
-    const staticBypassRows = normalizedRows.filter((line) => !normalizeIpv6SuffixLike(line));
-    const staticDeviceText = staticBypassRows.join('\n') + (staticBypassRows.length ? '\n' : '');
-    const suffixBypassText = suffixBypassRows.join('\n') + (suffixBypassRows.length ? '\n' : '');
-    const macMirrorRows = normalizedRows
-      .map((line) => normalizeMac(line.trim()))
-      .filter(Boolean)
-      .filter((item, index, array) => array.indexOf(item) == index);
-    const macMirrorText = state.options.traffic_mode === 'tproxy' ? macMirrorRows.join('\n') + (macMirrorRows.length ? '\n' : '') : '';
-    const trafficMode = state.options.traffic_mode;
-    const transparent = trafficMode == 'tproxy' ? 'on' : 'off';
-    const ipv6 = state.options.ipv6 == 'on' ? 'on' : 'off';
-    const quicBlock = state.options.quic_block == 'on' ? 'on' : 'off';
-    const dnsHijack = state.options.dns_hijack === 'on' ? 'on' : 'off';
-    // DNS 端口由插件固定，不接受配置；见 parsePolicyOptionsText。
-    const dnsPort = String(F50_PORTS.dns);
+    const { traffic_mode: trafficMode } = state.options;
+    let staticDeviceText = '', suffixBypassText = '', macMirrorText = '';
+    for (const line of normalizedDevice.text.split('\n')) {
+      if (!line) continue;
+      if (normalizeIpv6SuffixLike(line)) suffixBypassText += line + '\n';
+      else staticDeviceText += line + '\n';
+      if (trafficMode === 'tproxy' && normalizeMac(line)) macMirrorText += line + '\n';
+    }
     const proxyGroup = String(state.options.proxy_group || 'Proxy').replace(/[\r\n]/g, '').trim() || 'Proxy';
     const subRuleMode = await readCurrentSubRuleMode();
     const optionsText = [
       `traffic_mode=${trafficMode}`,
-      `transparent=${transparent}`,
-      `ipv6=${ipv6}`,
+      `transparent=${trafficMode === 'tproxy' ? 'on' : 'off'}`,
+      `ipv6=${state.options.ipv6 == 'on' ? 'on' : 'off'}`,
       `tun_stack=${state.options.tun_stack || 'auto'}`,
-      `quic_block=${quicBlock}`,
-      `dns_hijack=${dnsHijack}`,
-      `dns_port=${dnsPort}`,
+      `quic_block=${state.options.quic_block == 'on' ? 'on' : 'off'}`,
+      `dns_hijack=${state.options.dns_hijack === 'on' ? 'on' : 'off'}`,
+      `dns_port=${F50_PORTS.dns}`,
       `proxy_group=${proxyGroup}`,
       `private_route_enabled=${state.options.private_route_enabled || "off"}`,
       `private_route_cidrs=${state.options.private_route_cidrs || ""}`,
@@ -10453,46 +10338,14 @@ btn_disabled.onclick = async () => {
       `KANO_SUB_RULE_MODE=${subRuleMode}`,
       '',
     ].join('\n');
-    const directDomain = normalizeDomainRuleText(state.directDomain || '');
-    const directIp = normalizeIpRuleText(state.directIp || '');
-    const proxyDomain = normalizeDomainRuleText(state.proxyDomain || '');
-    const rejectDomain = normalizeDomainRuleText(state.rejectDomain || '');
+    const writePolicy = (path, text) => `write_policy_file ${shellQuote(path)} 600 ${shellQuote(text)}`;
+    const writeDomains = (path, text) => writePolicy(path, normalizePolicyRules(text, normalizeDomainRuleText));
     if (!(await ensurePolicyToolsScript({ syncStorage: false }))) return false;
     const bootEnabled = await checkIsBootUp();
-    const snapshotPolicyFilesCmd = policyTransactionFiles()
-      .map((path, index) => `snapshot_transaction_file ${index} ${shellQuote(path)}`)
-      .join('\n');
-    const restorePolicyFilesCmd = policyTransactionFiles()
-      .map((path, index) => `restore_transaction_file ${index} ${shellQuote(path)} || restore_rc=1`)
-      .reverse()
-      .join('\n');
     const res = await runShellWithRoot(`
         set -e
-        TX=/data/kano_policy_save.$$
-        ${fileTransactionHelpersCmd()}
-        restore_policy_transaction() {
-          restore_rc=0
-          ${restorePolicyFilesCmd}
-          [ "$restore_rc" -eq 0 ]
-        }
-        finish_policy_save() {
-          rc=$?
-          trap - EXIT
-          if [ "$rc" -ne 0 ]; then
-            set +e
-            restore_policy_transaction || { echo "F50_RECOVERY_POLICY=$TX"; exit 1; }
-          fi
-          rm -rf "$TX" 2>/dev/null || true
-          exit "$rc"
-        }
-        recover_stale_transactions kano_policy_save restore_policy_transaction
-        rm -rf "$TX" 2>/dev/null || true
-        mkdir -p "$TX"
-        trap finish_policy_save EXIT
-        ${snapshotPolicyFilesCmd}
-        mkdir -p ${shellQuote(CLASH_POLICY_DIR)}
-        mkdir -p ${shellQuote(CLASH_DIR + "/Tools")}
-        mkdir -p ${shellQuote(CLASH_PROXY_DIR)}
+        ${fileTransactionHelpersCmd('kano_policy_save', policyTransactionFiles(), 'POLICY')}
+        mkdir -p ${shellQuote(CLASH_POLICY_DIR)} ${shellQuote(CLASH_DIR + '/Tools')} ${shellQuote(CLASH_PROXY_DIR)}
         write_policy_file() {
           target="$1"
           mode="$2"
@@ -10503,22 +10356,22 @@ btn_disabled.onclick = async () => {
           chmod "$mode" "$staged" 2>/dev/null || true
           mv -f "$staged" "$target" || return 1
         }
-        write_policy_file ${shellQuote(CLASH_DEVICE_BYPASS_FILE)} 600 ${shellQuote(staticDeviceText)}
-        write_policy_file ${shellQuote(CLASH_IPV6_BYPASS_SUFFIXES_FILE)} 600 ${shellQuote(suffixBypassText)}
-        write_policy_file ${shellQuote(CLASH_MAC_BYPASS_FILE)} 600 ${shellQuote(macMirrorText)}
+        ${writePolicy(CLASH_DEVICE_BYPASS_FILE, staticDeviceText)}
+        ${writePolicy(CLASH_IPV6_BYPASS_SUFFIXES_FILE, suffixBypassText)}
+        ${writePolicy(CLASH_MAC_BYPASS_FILE, macMirrorText)}
         if [ -f ${shellQuote(BOOT_FILE)} ]; then
           BOOT_TMP=${shellQuote(`${BOOT_FILE}.kano`)}.$$
           awk -v line=${shellQuote(LEGACY_BOOT_MAC_BYPASS_LINE)} '$0 != line { print }' ${shellQuote(BOOT_FILE)} > "$BOOT_TMP" &&
             mv "$BOOT_TMP" ${shellQuote(BOOT_FILE)}
           rm -f "$BOOT_TMP" 2>/dev/null || true
         fi
-        write_policy_file ${shellQuote(CLASH_DIRECT_DOMAIN_FILE)} 600 ${shellQuote(directDomain)}
-        write_policy_file ${shellQuote(CLASH_DIRECT_IP_FILE)} 600 ${shellQuote(directIp)}
-        write_policy_file ${shellQuote(CLASH_PROXY_DOMAIN_FILE)} 600 ${shellQuote(proxyDomain)}
-        write_policy_file ${shellQuote(CLASH_REJECT_DOMAIN_FILE)} 600 ${shellQuote(rejectDomain)}
+        ${writeDomains(CLASH_DIRECT_DOMAIN_FILE, state.directDomain)}
+        ${writePolicy(CLASH_DIRECT_IP_FILE, normalizePolicyRules(state.directIp, normalizeIpRuleText))}
+        ${writeDomains(CLASH_PROXY_DOMAIN_FILE, state.proxyDomain)}
+        ${writeDomains(CLASH_REJECT_DOMAIN_FILE, state.rejectDomain)}
         ${syncSafePolicyFilesCmd()}
-        write_policy_file ${shellQuote(CLASH_POLICY_OPTIONS_FILE)} 600 ${shellQuote(optionsText)}
-        write_policy_file ${shellQuote(CLASH_SUB_RULE_MODE_FILE)} 600 ${shellQuote(`KANO_SUB_RULE_MODE=${subRuleMode}\n`)}
+        ${writePolicy(CLASH_POLICY_OPTIONS_FILE, optionsText)}
+        ${writePolicy(CLASH_SUB_RULE_MODE_FILE, `KANO_SUB_RULE_MODE=${subRuleMode}\n`)}
         ${bootEnabled ? addBootLinesCmd() : ''}
         echo POLICY_STATE_COMMITTED
         touch "$TX/committed"
@@ -10527,12 +10380,9 @@ btn_disabled.onclick = async () => {
         echo POLICY_STATE_SAVED
         `, 60 * 1000);
     const policyOutput = String(res.content || '');
-    if (!policyOutput.includes('POLICY_STATE_COMMITTED')) {
-      createToast(`策略配置保存失败<br>${safeTextToHtml(res.content || '')}`, 'red', 8000);
-      return false;
-    }
-    invalidateBinarySnapshot();
-    if (!res.success || !policyOutput.includes('POLICY_STATE_SAVED')) {
+    const committed = policyOutput.includes('POLICY_STATE_COMMITTED');
+    if (committed) invalidateBinarySnapshot();
+    if (!committed || !res.success || !policyOutput.includes('POLICY_STATE_SAVED')) {
       createToast(`策略配置保存失败<br>${safeTextToHtml(policyOutput)}`, 'red', 8000);
       return false;
     }
@@ -10636,7 +10486,7 @@ btn_disabled.onclick = async () => {
       if (devAt < 0 || macAt < 0 || parts.includes('FAILED') || parts.includes('INCOMPLETE')) continue;
       const iface = parts[devAt + 1];
       if (/^(?:lo|KanoTun|tun\d*|utun\d*|rmnet.*|ccmni.*|seth.*|dummy.*)$/i.test(iface)) continue;
-      const ip = normalizeIpLike(kind) || normalizeIpv6Like(kind);
+      const ip = normalizeIpLike(kind);
       const mac = normalizeMac(parts[macAt + 1]);
       if (!ip || !mac) continue;
       if (snat.size && ip.includes(':') && !isLinkLocalAddress(ip)) {
@@ -10982,128 +10832,79 @@ btn_disabled.onclick = async () => {
             return true;
           });
         };
+        const append = (parent, tag, className, text = '') => {
+          const node = document.createElement(tag);
+          node.className = className;
+          node.textContent = text;
+          parent.appendChild(node);
+          return node;
+        };
+        const appendNote = (parent, address, className) => {
+          append(parent, 'span', className).dataset.noteFor = address.toUpperCase();
+        };
         const appendIpRow = (list, ip, linkLocal = false, label = '') => {
-          const ipRow = document.createElement('div');
-          ipRow.className = 'kp-ip' + (linkLocal ? ' kp-link-local' : '');
-          const ipEl = document.createElement('span');
-          ipEl.className = 'kp-ip-addr';
-          ipEl.textContent = ip;
-          if (label) {
-            const mappingLabel = document.createElement('span');
-            mappingLabel.className = 'kp-client-tag';
-            mappingLabel.textContent = label;
-            ipRow.appendChild(mappingLabel);
-          }
-          const ipNote = document.createElement('span');
-          ipNote.className = 'kp-ip-note';
-          ipNote.dataset.noteFor = ip.toUpperCase();
-          const noteBtn = document.createElement('button');
-          noteBtn.className = 'kp-note-btn';
-          noteBtn.textContent = '备注';
+          const row = append(list, 'div', linkLocal ? 'kp-ip kp-link-local' : 'kp-ip');
+          if (label) append(row, 'span', 'kp-client-tag', label);
+          append(row, 'span', 'kp-ip-addr', ip);
+          appendNote(row, ip, 'kp-ip-note');
+          const noteBtn = append(row, 'button', 'kp-note-btn', '备注');
           noteBtn.onclick = () => editDeviceNote(ip, noteBtn);
-          ipRow.appendChild(ipEl);
-          ipRow.appendChild(ipNote);
-          ipRow.appendChild(noteBtn);
-          if (!linkLocal) {
-            const addIp = document.createElement('button');
-            addIp.className = 'add_ip';
-            addIp.dataset.ip = ip;
-            addIp.textContent = '添加 IP';
-            addIp.onclick = () => appendDeviceBypassValue(ip);
-            ipRow.appendChild(addIp);
+          if (linkLocal) return;
+          const addIp = append(row, 'button', 'add_ip', '添加 IP');
+          addIp.dataset.ip = ip;
+          addIp.onclick = () => appendDeviceBypassValue(ip);
+          const suffix = ip.includes(':') && !/^f[cd]/i.test(ip) && extractIpv6SuffixCandidate(ip);
+          if (suffix) {
+            const button = append(row, 'button', 'add_suffix', '按后缀');
+            button.type = 'button';
+            button.title = `按固定后缀 ${suffix} 绕过，前缀变化时自动补全`;
+            button.addEventListener('click', () => appendDeviceBypassValue(suffix));
           }
-          if (!linkLocal && ip.includes(':') && !/^f[cd]/i.test(ip)) {
-            const suffix = extractIpv6SuffixCandidate(ip);
-            if (suffix) {
-              const addSuffix = document.createElement('button');
-              addSuffix.type = 'button';
-              addSuffix.className = 'add_suffix';
-              addSuffix.title = `按固定后缀 ${suffix} 绕过，前缀变化时自动补全`;
-              addSuffix.textContent = '按后缀';
-              addSuffix.addEventListener('click', () => appendDeviceBypassValue(suffix));
-              ipRow.appendChild(addSuffix);
-            }
-          }
-          list.appendChild(ipRow);
         };
         if (mappings.length) {
-          const section = document.createElement('section');
-          section.className = 'kp-client kp-snat-mappings';
-          const title = document.createElement('div');
-          title.className = 'kp-card-title';
-          title.textContent = '固定 IPv6 SNAT 映射';
+          const section = append(box, 'section', 'kp-client kp-snat-mappings');
+          const title = append(section, 'div', 'kp-card-title', '固定 IPv6 SNAT 映射');
           section.setAttribute('aria-label', title.textContent);
-          const hint = document.createElement('p');
-          hint.className = 'kp-mini';
-          hint.textContent = '这些是路由器的对外地址。终端在线状态以路由器的接入列表为准。';
-          const list = document.createElement('div');
-          list.className = 'kp-ip-list';
+          append(section, 'p', 'kp-mini', '这些是路由器的对外地址。终端在线状态以路由器的接入列表为准。');
+          const list = append(section, 'div', 'kp-ip-list');
           mappings.forEach(({ ip, label }) => appendIpRow(list, ip, false, label));
-          section.appendChild(title);
-          section.appendChild(hint);
-          section.appendChild(list);
-          box.appendChild(section);
         }
         if (!devices.length) {
           syncNotes();
           return;
         }
-        const summary = document.createElement('div');
-        summary.className = 'kp-scan-summary';
+        const summary = append(box, 'div', 'kp-scan-summary');
         const totalIps = devices.reduce((sum, device) => sum + device.ips.length, 0);
         const linkLocalIps = devices.reduce((sum, device) => sum + device.linkLocal, 0);
         summary.textContent = `找到 ${totalIps} 个邻居地址。列表可能包含离线缓存。`
           + (linkLocalIps ? ` ${linkLocalIps} 个链路本地地址已折叠。` : '');
-        box.appendChild(summary);
         devices.forEach((device) => {
-          const row = document.createElement('div');
-          row.className = 'kp-client';
-          const head = document.createElement('div');
-          head.className = 'kp-client-head';
-          const macEl = document.createElement('span');
-          macEl.className = 'kp-client-mac';
-          macEl.textContent = device.mac;
-          const macNote = document.createElement('span');
-          macNote.className = 'kp-client-note';
-          macNote.dataset.noteFor = device.mac.toUpperCase();
-          const tagEl = document.createElement('span');
-          tagEl.className = 'kp-client-tag';
-          tagEl.textContent = device.linkLocal ? `${device.routable} 可用 · ${device.linkLocal} 链路本地` : `${device.ips.length} 个地址`;
-          const sourceEl = document.createElement('span');
-          sourceEl.className = 'kp-client-tag';
-          sourceEl.textContent = device.source;
-          const macNoteBtn = document.createElement('button');
-          macNoteBtn.className = 'kp-note-btn';
-          macNoteBtn.textContent = '备注';
-          macNoteBtn.onclick = () => editDeviceNote(device.mac, macNoteBtn);
-          const addMac = document.createElement('button');
-          addMac.className = 'add_mac';
+          const row = append(box, 'div', 'kp-client');
+          const head = append(row, 'div', 'kp-client-head');
+          append(head, 'span', 'kp-client-mac', device.mac);
+          appendNote(head, device.mac, 'kp-client-note');
+          append(head, 'span', 'kp-client-tag', device.source);
+          append(head, 'span', 'kp-client-tag', device.linkLocal
+            ? `${device.routable} 可用 · ${device.linkLocal} 链路本地` : `${device.ips.length} 个地址`);
+          const noteBtn = append(head, 'button', 'kp-note-btn', '备注');
+          noteBtn.onclick = () => editDeviceNote(device.mac, noteBtn);
+          const addMac = append(head, 'button', 'add_mac', '添加 MAC');
           addMac.title = '将包含此 MAC 的全部 IPv4/IPv6 地址；若为下级路由器，可能代表多台设备';
-          addMac.textContent = '添加 MAC';
           addMac.onclick = async () => {
             const value = device.mac;
             if (!value || get('#mm_policy_device').disabled) return;
             const yes = await askConfirm('mm_mac_scope', '按 MAC 添加直连设备？', '将包含此 MAC 的全部 IP；若为下级路由器，可能代表多台终端。', undefined, undefined, addMac);
             if (yes) appendDeviceBypassValue(value);
           };
-          head.appendChild(macEl);
-          head.appendChild(macNote);
-          head.appendChild(sourceEl);
-          head.appendChild(tagEl);
-          head.appendChild(macNoteBtn);
-          head.appendChild(addMac);
-          const list = document.createElement('div');
-          list.className = 'kp-ip-list';
+          const list = append(row, 'div', 'kp-ip-list');
           const linkLocalRows = [];
           device.ips.forEach((ip) => {
             if (isLinkLocalAddress(ip)) linkLocalRows.push(ip);
             else appendIpRow(list, ip);
           });
           if (linkLocalRows.length) {
-            const toggle = document.createElement('button');
-            toggle.className = 'kp-link-local-toggle';
             const label = `显示 ${linkLocalRows.length} 个链路本地地址`;
-            toggle.textContent = label;
+            const toggle = append(row, 'button', 'kp-link-local-toggle', label);
             let expanded = false;
             toggle.onclick = () => {
               expanded = !expanded;
@@ -11111,14 +10912,7 @@ btn_disabled.onclick = async () => {
               if (expanded) linkLocalRows.forEach((ip) => appendIpRow(list, ip, true));
               toggle.textContent = expanded ? '收起链路本地地址' : label;
             };
-            row.appendChild(head);
-            row.appendChild(list);
-            row.appendChild(toggle);
-          } else {
-            row.appendChild(head);
-            row.appendChild(list);
           }
-          box.appendChild(row);
         });
         syncNotes();
       } catch (error) {
@@ -11222,11 +11016,7 @@ exit 1`, 10000);
         setButtonBusy(statusButton, false);
       }
     };
-    get('#mm_policy_save_apply').onclick = async () => {
-      const token = acquireCriticalOperation('保存网络与私网设置');
-      if (!token) return;
-      const button = get('#mm_policy_save_apply');
-      setButtonBusy(button, true, '应用中…');
+    get('#mm_policy_save_apply').onclick = () => runCriticalButtonOperation('保存网络与私网设置', get('#mm_policy_save_apply'), '应用中…', async () => {
       try {
         const selected = KPR.normalize({ enabled: get('#kpr_enabled').checked, cidrs: get('#kpr_cidrs').value, policy: get('#kpr_policy').value });
         const bypassCheck = normalizeDeviceBypassText(get('#mm_policy_device').value);
@@ -11264,11 +11054,8 @@ exit 1`, 10000);
         }
       } catch (error) {
         createToast(safeTextToHtml(error.message || String(error)), 'red', 10000);
-      } finally {
-        setButtonBusy(button, false);
-        await releaseCriticalOperation(token);
       }
-    };
+    });
   };
 
 
@@ -11293,47 +11080,52 @@ exit 1`, 10000);
 };
   const restartClashOk = async options => (await restartClash(options)).ok;
 
+  const coreButtonAction = (button, busyText, action) => {
+    const label = button.textContent;
+    return async () => {
+      await runCriticalOperation(label, async () => {
+        setButtonBusy(button, true, busyText);
+        try { return await action(); }
+        finally { setButtonBusy(button, false); }
+      });
+    };
+  };
   const btn_restart = createActionButton('重启核心');
-  btn_restart.onclick = async () => {
-    await runCriticalOperation('重启核心', async () => {
-      setButtonBusy(btn_restart, true, '重启中…');
-      try {
-        return await restartClashOk();
-      } finally {
-        setButtonBusy(btn_restart, false);
-      }
-    });
-  };
+  btn_restart.onclick = coreButtonAction(btn_restart, '重启中…', restartClashOk);
+  const stopBtn = createActionButton('停止核心');
+  stopBtn.onclick = coreButtonAction(stopBtn, '停止中…', () => networkRescue({ showOutput: false }));
 
-  // 一键上传
-  const uploadEl = document.createElement('input');
-  uploadEl.type = 'file';
-  uploadEl.accept = '.yaml,.yml,text/yaml,text/plain';
-  uploadEl.onchange = async (e) => {
-    const opener = document.activeElement;
-    try {
-      if (!e || !e.target || !e.target.files) return;
-      const file = e.target.files[0];
-      if (!file) return;
-      if (!(await ensureReady())) return;
-      // 检查文件大小
-      if (file.size > 2 * 1024 * 1024) {
-        createToast(`模板文件大小不能超过 ${2} MB`, 'red');
-        return;
+  const createImportInput = (accept, label, action, maxBytes) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = accept;
+    input.onchange = async (event) => {
+      const opener = document.activeElement;
+      try {
+        const file = event?.target?.files?.[0];
+        if (!file || !(await ensureReady())) return;
+        if (maxBytes && file.size > maxBytes) {
+          createToast('模板文件大小不能超过 2 MB', 'red');
+          return;
+        }
+        await runCriticalOperation(label, () => action(file, opener));
+      } finally {
+        input.value = '';
       }
-      await runCriticalOperation('上传模板', async () => saveTemplate(file, opener));
-    } finally {
-      uploadEl.value = '';
-    }
+    };
+    return input;
   };
+  const uploadEl = createImportInput('.yaml,.yml,text/yaml,text/plain', '上传模板', saveTemplate, 2 * 1024 * 1024);
+
+  const packageOutputValues = (output, prefix) => String(output || '').split('\n')
+    .filter((line) => line.startsWith(prefix)).map((line) => line.slice(prefix.length).trim()).filter(Boolean);
 
   const restoreConfigPackageFromFile = async (file, opener) => {
     const txId = `${Date.now()}_${createRandomString(6)}`;
+    // 先恢复依赖文件，最后替换运行配置。
     const backupFiles = configPackageBackupFiles();
-    const restoreFiles = [
-      ...backupFiles.filter((item) => item.label != 'config.yaml'),
-      ...backupFiles.filter((item) => item.label == 'config.yaml'),
-    ];
+    const restoreFiles = [...backupFiles.filter((item) => item.label !== 'config.yaml'),
+      ...backupFiles.filter((item) => item.label === 'config.yaml')];
     const requiredNames = backupFiles.filter((item) => !item.optional).map((item) => item.label);
     const restoreOrderText = restoreFiles.map((item) => item.label).join('\n');
     const confirmed = await askConfirm(
@@ -11372,32 +11164,22 @@ exit 1`, 10000);
       return false;
     }
     const requiredNamesCmd = requiredNames.map((name) => shellQuote(name)).join(' ');
-    const restoreStageFilesCmd = restoreFiles.map((item) => {
-      const mode = '600';
-      return `
-        stage_restore_file ${shellQuote(item.label)} ${shellQuote(item.path)} ${shellQuote(mode)} ${item.optional ? 1 : 0} || exit 1
-        `;
-    }).join('');
-    const restoreCommitFilesCmd = restoreFiles.map((item) => `
-        commit_restore_file ${shellQuote(item.label)} ${shellQuote(item.path)} || exit 1
-        `).join('');
-    const cleanupStagedFilesCmd = restoreFiles.map((item) => `rm -f ${shellQuote(item.path)}.kano_restore.$$ || true`).join('\n');
-    const restoreRollbackFilesCmd = restoreFiles.slice().reverse().map((item) => `
-        rollback_restore_file ${shellQuote(item.label)} ${shellQuote(item.path)} || restore_failed=1
-        `).join('');
-    const restorePostRollbackFilesCmd = restoreFiles.slice().reverse().map((item) => {
-      const mode = '600';
-      return `
-        name=${shellQuote(item.label)}
-        dst=${shellQuote(item.path)}
-        staged="$dst.kano_post_restore.$$"
-        if [ -f "$ROLLBACK_DIR/$name.had" ] && [ -f "$ROLLBACK_DIR/$name" ]; then
-          cp "$ROLLBACK_DIR/$name" "$staged" && chmod ${shellQuote(mode)} "$staged" 2>/dev/null && mv -f "$staged" "$dst" || exit 1
-        elif [ -f "$ROLLBACK_DIR/$name.absent" ]; then
-          rm -f "$dst" || exit 1
-        fi
-        `;
-    }).join('');
+    const fileArgs = restoreFiles.map(({ label, path }) => `${shellQuote(label)} ${shellQuote(path)}`);
+    const cleanupStagedFilesCmd = restoreFiles.map(({ path }) => `rm -f ${shellQuote(path)}.kano_restore.$$ || true`).join('\n');
+    const rollbackFilesCmd = (postCommit) => `
+        rollback_restore_file() {
+          name="$1"
+          dst="$2"
+          staged="$dst.${postCommit ? 'kano_post_restore' : 'kano_restore'}.$$"
+          rm -f "$staged" 2>/dev/null || true
+          if [ -f "$ROLLBACK_DIR/$name.had" ] && [ -f "$ROLLBACK_DIR/$name" ]; then
+            cp "$ROLLBACK_DIR/$name" "$staged" && chmod 600 "$staged" && mv -f "$staged" "$dst" || return 1
+          elif [ -f "$ROLLBACK_DIR/$name.absent" ]; then
+            rm -f "$dst" || return 1
+          fi
+        }
+        ${fileArgs.slice().reverse().map((args) =>
+          `rollback_restore_file ${args} || ${postCommit ? 'exit 1' : 'restore_failed=1'}`).join('\n')}`;
     const restoreRes = await runShellWithRoot(`
         set +e
         SRC=${shellQuote(uploadedPath)}
@@ -11407,23 +11189,12 @@ exit 1`, 10000);
         ${prepareYqRuntimeCmd()}
         COMMIT_STARTED=0
         COMMIT_DONE=0
-        rollback_restore_file() {
-          name="$1"
-          dst="$2"
-          staged="$dst.kano_restore.$$"
-          rm -f "$staged" 2>/dev/null || true
-          if [ -f "$ROLLBACK_DIR/$name.had" ] && [ -f "$ROLLBACK_DIR/$name" ]; then
-            cp "$ROLLBACK_DIR/$name" "$staged" && chmod 600 "$staged" && mv -f "$staged" "$dst" || return 1
-          elif [ -f "$ROLLBACK_DIR/$name.absent" ]; then
-            rm -f "$dst" || return 1
-          fi
-        }
         cleanup_restore_transaction() {
           rc=$?
           trap - EXIT
           if [ "$rc" -ne 0 ] && [ "$COMMIT_STARTED" = "1" ] && [ "$COMMIT_DONE" != "1" ]; then
             restore_failed=0
-            ${restoreRollbackFilesCmd}
+            ${rollbackFilesCmd(false)}
             if [ "$restore_failed" = 0 ]; then echo RESTORE_TRANSACTION_ROLLED_BACK
             else echo "F50_RECOVERY_PACKAGE=$ROLLBACK_DIR"; echo RESTORE_TRANSACTION_INCOMPLETE; fi
           fi
@@ -11524,9 +11295,8 @@ EOF_F50_RESTORE_MEMBERS
         stage_restore_file() {
           name="$1"
           dst="$2"
-          mode="$3"
           src="$STAGE/$name"
-          if [ "\${4:-0}" = 1 ] && [ ! -e "$src" ]; then echo "PRESERVED_OPTIONAL: $name"; return 0; fi
+          if [ "$3" = 1 ] && [ ! -e "$src" ]; then echo "PRESERVED_OPTIONAL: $name"; return 0; fi
           [ ! -L "$src" ] && [ ! -L "$dst" ] || return 1
           staged="$dst.kano_restore.$$"
           mkdir -p "$(dirname "$dst")" || return 1
@@ -11537,7 +11307,7 @@ EOF_F50_RESTORE_MEMBERS
             touch "$ROLLBACK_DIR/$name.absent" || return 1
           fi
           cp "$src" "$staged" || return 1
-          chmod "$mode" "$staged" || return 1
+          chmod 600 "$staged" || return 1
           touch "$ROLLBACK_DIR/$name.selected" || return 1
           echo "STAGED: $name"
         }
@@ -11559,9 +11329,9 @@ EOF_F50_RESTORE_MEMBERS
         fi
         mv -f "$STAGE/config.safe" "$STAGE/config.yaml" || exit 1
         unset F50_LIVE_CONFIG F50_FIXED_SECRET
-        ${restoreStageFilesCmd}
+        ${fileArgs.map((args, i) => `stage_restore_file ${args} ${restoreFiles[i].optional ? 1 : 0} || exit 1`).join('\n')}
         COMMIT_STARTED=1
-        ${restoreCommitFilesCmd}
+        ${fileArgs.map((args) => `commit_restore_file ${args} || exit 1`).join('\n')}
         COMMIT_DONE=1
         sync 2>/dev/null || true
         ${pruneKanoBackupsCmd()}
@@ -11571,11 +11341,7 @@ EOF_F50_RESTORE_MEMBERS
         `, 90 * 1000);
     const restoreOutput = String(restoreRes.content || '');
     if (!restoreRes.success || !restoreOutput.includes('RESTORE_DONE')) {
-      const missingFiles = restoreOutput
-        .split('\n')
-        .filter((line) => line.startsWith('RESTORE_MISSING: '))
-        .map((line) => line.replace(/^RESTORE_MISSING: /, '').trim())
-        .filter(Boolean);
+      const missingFiles = packageOutputValues(restoreOutput, 'RESTORE_MISSING: ');
       if (missingFiles.length > 0) {
         createToast(`配置包缺少必要文件，导入已停止<br>${textToHtml(missingFiles.join('\n'))}`, 'red', 10000);
       } else {
@@ -11584,10 +11350,14 @@ EOF_F50_RESTORE_MEMBERS
       return false;
     }
 
-    const packageRollbackDir = ((restoreOutput.split('\n').find((line) => line.startsWith('RESTORE_ROLLBACK_DIR=')) || '')
-      .replace(/^RESTORE_ROLLBACK_DIR=/, '')
-      .trim());
+    const [packageRollbackDir] = packageOutputValues(restoreOutput, 'RESTORE_ROLLBACK_DIR=');
     const restoreOriginalConfigOnly = (context) => restoreOrRemoveConfigAtRollback(rollbackPath, context);
+    const applyPackage = async ({ recovering = false } = {}) => {
+      const reload = await reloadConfigHot(oldControllerInfo);
+      if (reload.success) return reapplyPolicyRulesSilent();
+      if (!recovering) createToast(`配置热重载失败，已改用服务重启<br>${safeTextToHtml(reload.responseText || reload.content || '')}`, 'yellow');
+      return restartClashOk({ skipCheck: true });
+    };
     const rollbackRestoredPackage = async (context = '配置包导入', detail = '') => {
       if (!packageRollbackDir) {
         const configRestored = await restoreOriginalConfigOnly(context);
@@ -11602,7 +11372,7 @@ EOF_F50_RESTORE_MEMBERS
         set +e
         ROLLBACK_DIR=${shellQuote(packageRollbackDir)}
         [ -d "$ROLLBACK_DIR" ] || { echo "PACKAGE_ROLLBACK_MISSING: $ROLLBACK_DIR"; exit 1; }
-        ${restorePostRollbackFilesCmd}
+        ${rollbackFilesCmd(true)}
         sync 2>/dev/null || true
         rm -rf "$ROLLBACK_DIR" 2>/dev/null || true
         echo "PACKAGE_RESTORE_ROLLED_BACK"
@@ -11621,10 +11391,7 @@ EOF_F50_RESTORE_MEMBERS
         return true;
       }
       const sanitized = await sanitizeConfigForTProxy({ showToast: false, errorToast: false });
-      const reload = sanitized ? await reloadConfigHot(oldControllerInfo) : { success: false };
-      const runtimeRecovered = reload.success
-        ? await reapplyPolicyRulesSilent()
-        : await restartClashOk({ skipCheck: true });
+      const runtimeRecovered = sanitized ? await applyPackage({ recovering: true }) : await restartClashOk({ skipCheck: true });
       createToast(
         `${escapeHtml(context)}失败，已恢复导入前的配置${runtimeRecovered ? '和运行状态' : '；核心或网络策略未能恢复'}${detail ? `<br>${safeTextToHtml(detail)}` : ''}`,
         runtimeRecovered ? 'yellow' : 'red',
@@ -11637,65 +11404,31 @@ EOF_F50_RESTORE_MEMBERS
       await rollbackRestoredPackage('导入配置包清理');
       return false;
     }
-    if (wasRunning) {
-      const reloadRes = await reloadConfigHot(oldControllerInfo);
-      if (!reloadRes.success) createToast(`配置热重载失败，已改用服务重启<br>${safeTextToHtml(reloadRes.responseText || reloadRes.content || '')}`, 'yellow');
-      const runningOk = reloadRes.success ? await reapplyPolicyRulesSilent() : await restartClashOk({ skipCheck: true });
-      if (!runningOk) {
-        await rollbackRestoredPackage('导入配置包后启动');
-        return false;
-      }
+    if (wasRunning && !(await applyPackage())) {
+      await rollbackRestoredPackage('导入配置包后启动');
+      return false;
     }
 
     if (packageRollbackDir) {
       await runShellWithRoot(`rm -rf ${shellQuote(packageRollbackDir)} 2>/dev/null || true`);
     }
-    const restoredFiles = restoreOutput
-      .split('\n')
-      .filter((line) => line.startsWith('RESTORED: '))
-      .map((line) => line.replace(/^RESTORED: /, '').trim())
-      .filter(Boolean);
+    const restoredFiles = packageOutputValues(restoreOutput, 'RESTORED: ');
     createToast(`配置包已回灌${wasRunning ? '' : '，核心保持停止'}<br>已恢复文件：${textToHtml(restoredFiles.join('\n') || restoreOrderText)}`, 'green', 9000);
     if (wasRunning && refreshSubscriptionAfterRestore) await refreshSubscriptionAfterRestore();
     return true;
   };
 
-  const packageUploadEl = document.createElement('input');
-  packageUploadEl.type = 'file';
-  packageUploadEl.accept = '.tar.gz,.tgz,.zip,application/gzip,application/zip';
-  packageUploadEl.onchange = async (e) => {
-    const opener = document.activeElement;
-    try {
-      if (!e || !e.target || !e.target.files) return;
-      const file = e.target.files[0];
-      if (!file) return;
-      if (!(await ensureReady())) return;
-      await runCriticalOperation('导入配置包', async () => restoreConfigPackageFromFile(file, opener));
-    } finally {
-      packageUploadEl.value = '';
-    }
-  };
-
-
-  const stopBtn = createActionButton('停止核心');
-  stopBtn.onclick = async () => {
-    await runCriticalOperation('停止核心', async () => {
-      setButtonBusy(stopBtn, true, '停止中…');
-      try {
-        return await networkRescue({ showOutput: false });
-      } finally {
-        setButtonBusy(stopBtn, false);
-      }
-    });
-  };
+  const packageUploadEl = createImportInput('.tar.gz,.tgz,.zip,application/gzip,application/zip', '导入配置包', restoreConfigPackageFromFile);
 
   const backupBtn = createActionButton('导出配置包');
   backupBtn.onclick = async () => {
     if (!(await ensureReady({ readOnly: true }))) return;
-    const operationToken = acquireCriticalOperation('导出配置包');
-    if (!operationToken) return;
-    setButtonBusy(backupBtn, true, '导出中…');
-    try {
+    return runCriticalButtonOperation('导出配置包', backupBtn, '导出中…', async () => {
+      try { await exportConfigPackage(); }
+      catch (error) { createToast(`配置包导出失败<br>${safeTextToHtml(error?.message || String(error))}`, 'red'); }
+    });
+  };
+  const exportConfigPackage = async () => {
     createToast('正在导出猫猫配置包…', 'green');
     const t = `${Date.now()}_${Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')}`;
     const backupFiles = configPackageBackupFiles();
@@ -11794,18 +11527,9 @@ EOF_F50_RESTORE_MEMBERS
         PACK_READY=1
         `, 30 * 1000);
     if (!res.success) return createToast(`配置包导出失败<br>${safeTextToHtml(res.content || '')}`, 'red');
-    const outputLines = String(res.content || '').split('\n');
-    const packageName = ((outputLines.find((line) => line.startsWith('PACKAGE_NAME=')) || '')
-      .replace(/^PACKAGE_NAME=/, '')
-      .trim()) || `mm_config_package_${t}.tar.gz`;
-    const packedFiles = outputLines
-      .filter((line) => line.startsWith('PACKED: '))
-      .map((line) => line.replace(/^PACKED: /, '').trim())
-      .filter(Boolean);
-    const defaultedFiles = outputLines
-      .filter((line) => line.startsWith('DEFAULTED: '))
-      .map((line) => line.replace(/^DEFAULTED: /, '').trim())
-      .filter(Boolean);
+    const [packageName = `mm_config_package_${t}.tar.gz`] = packageOutputValues(res.content, 'PACKAGE_NAME=');
+    const packedFiles = packageOutputValues(res.content, 'PACKED: ');
+    const defaultedFiles = packageOutputValues(res.content, 'DEFAULTED: ');
     createToast(
       `配置包已导出<br>包含文件：${textToHtml([...packedFiles, ...defaultedFiles].join('\n') || '无')}` +
         (defaultedFiles.length ? `<br>已补默认文件：${textToHtml(defaultedFiles.join('\n'))}` : ''),
@@ -11820,12 +11544,6 @@ EOF_F50_RESTORE_MEMBERS
     document.body.appendChild(a);
     a.click();
     a.remove();
-    } catch (error) {
-      createToast(`配置包导出失败<br>${safeTextToHtml(error?.message || String(error))}`, 'red');
-    } finally {
-      setButtonBusy(backupBtn, false);
-      await releaseCriticalOperation(operationToken);
-    }
   };
 
   (async () => {
@@ -12867,9 +12585,7 @@ EOF_F50_RESTORE_MEMBERS
         throw new Error('无法读取订阅列表；更新已停止');
       }
       const sourceItems = parseStoredSubSourcesFromText(source.content || '');
-      if (sourceItems.length > 0) {
-        return includeDisabled ? sourceItems : normalizeSubSourceList(sourceItems);
-      }
+      if (sourceItems.length) return includeDisabled ? sourceItems : enabledSubSources(sourceItems);
       if (parseSubRuleModeFromText(source.content || '') === 'original'
         || /^# KANO_SUB_RULE_MODE=template[ \t]*\r?$/m.test(source.content || '')
         || ['subscription_original', 'uploaded_config'].includes(await readConfigSource())) return [];
@@ -12940,8 +12656,7 @@ EOF_F50_RESTORE_MEMBERS
 umask 077
 TX=${shellQuote(tx)}
 mkdir -p "$TX"
-${fileSnapshotHelpersCmd()}
-${paths.map((path, i) => `snapshot_transaction_file ${i} ${shellQuote(path)}`).join('\n')}
+${fileSnapshotHelpersCmd(paths)}
 ${subscriptionOptions ? `BOOT_SOURCE=${shellQuote(BOOT_FILE)}
 [ ! -L "$BOOT_SOURCE" ] || exit 1
 [ -f "$BOOT_SOURCE" ] || BOOT_SOURCE=/dev/null
@@ -13051,8 +12766,7 @@ echo SUBSCRIPTION_TRANSACTION_READY`, 20000);
     try {
     const rollback = await runShellWithRoot(`set -e
 TX=${shellQuote(tx)}
-${fileSnapshotHelpersCmd()}
-${paths.map((path, i) => ({ path, i })).reverse().map(({ path, i }) => `restore_transaction_file ${i} ${shellQuote(path)} || exit 1`).join('\n')}
+${fileSnapshotHelpersCmd(paths, 'restore')}
 echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
     restored = !!rollback.success && String(rollback.content || '').includes('SUBSCRIPTION_TRANSACTION_RESTORED');
     invalidateStatusSnapshot();
@@ -13660,23 +13374,18 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
           : '使用插件本地模板的规则和策略组');
       };
 
+      const subRows = () => Array.from(rowsEl.querySelectorAll('.mm_sub_row'));
       const syncRowNumbers = () => {
-        const rows = Array.from(rowsEl.querySelectorAll('.mm_sub_row'));
-        rows.forEach((row, idx) => {
+        subRows().forEach((row, idx, rows) => {
           const input = row.querySelector('.mm_sub_url_input');
-          if (input) {
-            const label = `订阅链接 ${idx + 1}`;
-            input.placeholder = label;
-            input.setAttribute('aria-label', label);
-          }
-          const upBtn = row.querySelector('.mm_sub_up_btn');
-          const downBtn = row.querySelector('.mm_sub_down_btn');
-          if (upBtn) upBtn.disabled = idx === 0;
-          if (downBtn) downBtn.disabled = idx === rows.length - 1;
+          input.placeholder = `订阅链接 ${idx + 1}`;
+          input.setAttribute('aria-label', input.placeholder);
+          row.querySelector('.mm_sub_up_btn').disabled = idx === 0;
+          row.querySelector('.mm_sub_down_btn').disabled = idx === rows.length - 1;
         });
       };
 
-      const addSubRow = (source = {}, index = rowsEl.children.length) => {
+      const addSubRow = (source = {}) => {
         const row = document.createElement('div');
         row.className = 'mm_sub_row';
         row.dataset.enabled = source.enabled === false ? 'false' : 'true';
@@ -13690,8 +13399,6 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
         input.inputMode = 'url';
         input.autocapitalize = 'off';
         input.spellcheck = false;
-        input.placeholder = `订阅链接 ${index + 1}`;
-        input.setAttribute('aria-label', input.placeholder);
         input.style.flex = '1 1 200px';
         input.style.minWidth = '0';
         input.style.padding = '9px 10px';
@@ -13712,36 +13419,29 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
         });
         const controls = document.createElement('div');
         controls.style.cssText = 'display:flex;gap:5px;flex:0 0 auto;align-items:center;';
-        const upBtn = document.createElement('button');
-        upBtn.type = 'button';
-        upBtn.className = 'mm_sub_up_btn';
-        upBtn.textContent = '↑';
-        upBtn.title = '上移';
-        upBtn.setAttribute('aria-label', '上移订阅');
-        upBtn.style.cssText = 'font-size:clamp(12px,.64rem,13.5px);padding:6px 8px;min-width:30px;';
-        upBtn.addEventListener('click', () => {
-          if (row.previousElementSibling) {
-            rowsEl.insertBefore(row, row.previousElementSibling);
+        const addControl = (name, text, width = 48) => {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = `mm_sub_${name}_btn`;
+          button.textContent = text;
+          button.style.cssText = `font-size:clamp(12px,.64rem,13.5px);padding:6px 8px;min-width:${width}px;`;
+          controls.appendChild(button);
+          return button;
+        };
+        for (const [name, arrow, title] of [['up', '↑', '上移'], ['down', '↓', '下移']]) {
+          const button = addControl(name, arrow, 30);
+          button.title = title;
+          button.setAttribute('aria-label', title + '订阅');
+          button.addEventListener('click', () => {
+            const up = name === 'up';
+            const neighbor = up ? row.previousElementSibling : row.nextElementSibling;
+            if (!neighbor) return;
+            if (up) rowsEl.insertBefore(row, neighbor);
+            else rowsEl.insertBefore(neighbor, row);
             syncRowNumbers();
-          }
-        });
-        const downBtn = document.createElement('button');
-        downBtn.type = 'button';
-        downBtn.className = 'mm_sub_down_btn';
-        downBtn.textContent = '↓';
-        downBtn.title = '下移';
-        downBtn.setAttribute('aria-label', '下移订阅');
-        downBtn.style.cssText = 'font-size:clamp(12px,.64rem,13.5px);padding:6px 8px;min-width:30px;';
-        downBtn.addEventListener('click', () => {
-          if (row.nextElementSibling) {
-            rowsEl.insertBefore(row.nextElementSibling, row);
-            syncRowNumbers();
-          }
-        });
-        const toggleBtn = document.createElement('button');
-        toggleBtn.type = 'button';
-        toggleBtn.className = 'mm_sub_toggle_btn';
-        toggleBtn.style.cssText = 'font-size:clamp(12px,.64rem,13.5px);min-width:48px;padding:6px 8px;';
+          });
+        }
+        const toggleBtn = addControl('toggle', '');
         const syncToggleState = () => {
           const enabled = row.dataset.enabled != 'false';
           toggleBtn.textContent = enabled ? '禁用' : '启用';
@@ -13753,11 +13453,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
           row.dataset.enabled = row.dataset.enabled == 'false' ? 'true' : 'false';
           syncToggleState();
         };
-        const removeBtn = document.createElement('button');
-        removeBtn.type = 'button';
-        removeBtn.className = 'mm_sub_remove_btn';
-        removeBtn.style.cssText = 'font-size:clamp(12px,.64rem,13.5px);min-width:48px;padding:6px 8px;';
-        removeBtn.textContent = '删除';
+        const removeBtn = addControl('remove', '删除');
         removeBtn.onclick = () => {
           if (rowsEl.children.length <= 1) {
             input.value = '';
@@ -13768,24 +13464,20 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
           row.remove();
           syncRowNumbers();
         };
-        controls.append(upBtn, downBtn, toggleBtn, removeBtn);
         row.appendChild(input);
         row.appendChild(controls);
         rowsEl.appendChild(row);
         syncToggleState();
-        syncRowNumbers();
         return input;
       };
 
-      if (currentSources.length > 0) {
-        currentSources.forEach((source, index) => addSubRow(source, index));
-      } else {
-        addSubRow();
-      }
+      (currentSources.length ? currentSources : [{}]).forEach(addSubRow);
+      syncRowNumbers();
       syncRuleMode();
       addBtn.onclick = () => {
-        const addedInput = addSubRow();
-        if (addedInput && typeof addedInput.focus === 'function') addedInput.focus({ preventScroll: true });
+        const input = addSubRow();
+        syncRowNumbers();
+        input.focus?.({ preventScroll: true });
       };
       clearBtn.onclick = async () => {
         const confirmed = await askConfirm(
@@ -13799,14 +13491,14 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
         if (!confirmed) return;
         resetChildren(rowsEl);
         addSubRow();
+        syncRowNumbers();
       };
 
-      const snapshotSubSources = () => JSON.stringify(
-        Array.from(rowsEl.querySelectorAll('.mm_sub_row')).map((row) => ({
-          url: String(row.querySelector('.mm_sub_url_input')?.value || '').trim(),
-          enabled: row.dataset.enabled != 'false',
-        })).filter((item) => item.url),
-      );
+      const readRows = () => subRows().map((row) => ({
+        url: row.querySelector('.mm_sub_url_input').value.trim(),
+        enabled: row.dataset.enabled != 'false',
+      }));
+      const snapshotSubSources = () => JSON.stringify(readRows().filter((item) => item.url));
       const snapshotSubOptions = () => JSON.stringify([
         preferredConvertMode, ruleModeSelect.value, !!el.querySelector('#mm_sub_replace_custom')?.checked,
         option('auto')?.checked, option('interval')?.value, option('rescue')?.value.trim(),
@@ -13818,19 +13510,9 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
       const closeBtn = el.querySelector('#mm_sub_close_btn');
       const closeSubDialog = bindDialogKeyboard(el, closeToast, opener, closeBtn, rowsEl.querySelector('.mm_sub_url_input'));
       closeBtn.onclick = createDirtyCloseGuard(closeSubDialog, isSubDirty, closeBtn);
-      submitBtn.onclick = async () => {
-        const sources = Array.from(rowsEl.querySelectorAll('.mm_sub_row')).map((row) => ({
-          url: row.querySelector('.mm_sub_url_input').value,
-          enabled: row.dataset.enabled != 'false',
-        }));
-
-        const hasSubscriptionUrl = sources.some((source) => String(source.url || '').trim());
-
-        const operationToken = acquireCriticalOperation('保存并更新订阅');
-        if (!operationToken) return;
-
-        setButtonBusy(submitBtn, true, '处理中…');
-
+      submitBtn.onclick = () => runCriticalButtonOperation('保存并更新订阅', submitBtn, '处理中…', async () => {
+        const sources = readRows();
+        const hasSubscriptionUrl = sources.some((source) => source.url);
         try {
           createToast('正在处理订阅…', 'yellow');
           if (!hasSubscriptionUrl && !gist && (!optionsEl || optionsEl.disabled)
@@ -13864,11 +13546,8 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
           if (e?.name === 'OperationCancelled') return;
           operationFinish(false, e.message || String(e));
           createToast(`处理订阅失败<br>${safeTextToHtml(e && e.message ? e.message : e)}`, 'red');
-        } finally {
-          setButtonBusy(submitBtn, false);
-          await releaseCriticalOperation(operationToken);
         }
-      };
+      });
     };
 
     // 创建订阅链接按钮
@@ -13882,10 +13561,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
 };
 
     const updateSubBtn = createActionButton('更新订阅');
-    updateSubBtn.onclick = async () => {
-      const operationToken = acquireCriticalOperation('更新订阅');
-      if (!operationToken) return;
-      setButtonBusy(updateSubBtn, true, '更新中\u2026');
+    updateSubBtn.onclick = async () => runCriticalButtonOperation('更新订阅', updateSubBtn, '更新中…', async () => {
       try {
         operationStage('检查订阅');
         if (!(await ensureReady({ readOnly: true }))) return;
@@ -13894,9 +13570,9 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
           // 空来源走 updateSubProviders 的早退路径，内部不会 operationFinish，由这里收尾。
           operationFinish(await updateSubProviders([], undefined, undefined, updateSubBtn));
           return;
-        }        const storedSources = await readCurrentSubSources({ includeDisabled: true });
-        const sources = normalizeSubSourceList(storedSources);
-        validateSubscriptionMode(storedSources, ruleMode);
+        }
+        const storedSources = await readCurrentSubSources({ includeDisabled: true });
+        const { enabled: sources } = validateSubscriptionMode(storedSources, ruleMode);
         const convertMode = await readSavedSubConvertMode();
         if (storedSources.length > 0 && sources.length == 0) {
           createToast('所有订阅链接均已禁用；请先启用至少一个订阅。', 'yellow', 7000);
@@ -13916,11 +13592,8 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
         if (error?.name === 'OperationCancelled') return;
         operationFinish(false, error.message || String(error));
         createToast(safeTextToHtml(error.message || String(error)), 'red', 10000);
-      } finally {
-        setButtonBusy(updateSubBtn, false);
-        await releaseCriticalOperation(operationToken);
       }
-    };
+    });
 
     const applySavedOverrides = async () => {
       createToast('正在重建配置并应用自定义规则…', 'yellow');

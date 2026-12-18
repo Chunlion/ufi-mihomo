@@ -305,7 +305,9 @@ test('export cleanup runs on the device after the browser handler has returned',
   let script = '';
   try {
     const config = write(dir, 'config.yaml', 'secret: fixture\n');
-    await run(slice('backupBtn.onclick =', '\n  (async () => {') + 'backupBtn.onclick', {
+    await run(slice('const runCriticalButtonOperation', 'let advancedAccessCache')
+      + slice('const packageOutputValues =', 'const restoreConfigPackageFromFile =')
+      + slice('backupBtn.onclick =', '\n  (async () => {') + 'backupBtn.onclick', {
       backupBtn, crypto: require('node:crypto').webcrypto, ensureReady: async () => true,
       acquireCriticalOperation: () => ({}), releaseCriticalOperation: async () => {}, setButtonBusy() {}, createToast() {}, safeTextToHtml: String,
       configPackageBackupFiles: () => [{ label: 'config.yaml', path: config }], buildDefaultOverrideJs: () => '', defaultRuleOverrideConfig: () => ({}),
@@ -340,7 +342,7 @@ for (const name of ['../escape', '..', '/absolute', 'dir/../escape', 'dir\\escap
   test('configuration restore validates fallback ZIP listings before extraction / ' + name, async () => {
     const dir = temp(); let script = '';
     try {
-      const restore = run(slice('const restoreConfigPackageFromFile =', 'const packageUploadEl =') + 'restoreConfigPackageFromFile', {
+      const restore = run(slice('const packageOutputValues =', 'const packageUploadEl =') + 'restoreConfigPackageFromFile', {
         createRandomString: () => 'fixture', configPackageBackupFiles: () => [{ label: 'config.yaml', path: path.join(dir, 'config.yaml') }],
         askConfirm: async () => true, textToHtml: String, safeTextToHtml: String, createToast() {},
         getCorePid: async () => '', buildControllerInfo: async () => ({}),
@@ -1521,7 +1523,7 @@ test('IPv6 bypass suffixes wait for a LAN /64 instead of using an uplink', () =>
 test('config-package cleanup removes neighbor stages even if commit never started', async () => {
   const dir = temp(), target = write(dir, 'config.yaml', 'original'), input = write(dir, 'upload.zip', 'archive');
   let script = '';
-  const restore = run(slice('const restoreConfigPackageFromFile =', 'const packageUploadEl =')
+  const restore = run(slice('const packageOutputValues =', 'const packageUploadEl =')
     + 'restoreConfigPackageFromFile', {
     createRandomString: () => 'fixture',
     configPackageBackupFiles: () => [{ label: 'config.yaml', path: target }],

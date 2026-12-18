@@ -225,6 +225,7 @@ function installers(overrides = {}, realEntry = false) {
   const api = vm.runInNewContext('let lastInstallDiagnostic = prior, f50PackageInput = null;\n'
     + source.slice(source.indexOf('const F50_OPERATION_MARK ='), source.indexOf('async function installF50PackageAtDevicePath'))
     + (realEntry ? source.slice(source.indexOf('const acquireCriticalOperation ='), source.indexOf('const runCriticalButtonOperation =')) : '')
+    + source.slice(source.indexOf('async function recoverF50IdleLease('), source.indexOf('async function f50Command('))
     + source.slice(source.indexOf('async function ensureF50InstallLease()'), source.indexOf('  // KPR: dual-stack'))
     + '\n({network:installF50PackageFromNetwork,choose:chooseF50Package,diagnostic:()=>lastInstallDiagnostic,run:runCriticalOperation,state:()=>deviceTaskUncertain,operation:()=>activeCriticalOperation})', {
     prior, document: { createElement: () => input, body: { appendChild() {} } },

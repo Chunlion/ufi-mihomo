@@ -16,7 +16,8 @@ const slice = (start, end, text = source) => {
   return text.slice(from, to);
 };
 const updateFunction = slice('const updateSubProviders = async', 'const readCurrentSubSources = async');
-const clickHandler = slice('updateSubBtn.onclick = async', 'const applySavedOverrides = async');
+const clickHandler = slice('const runCriticalButtonOperation', 'let advancedAccessCache')
+  + slice('updateSubBtn.onclick = async', 'const applySavedOverrides = async');
 
 for (const configSource of ['uploaded_config', 'subscription_original']) {
   for (const saved of [true, false]) {
@@ -46,7 +47,7 @@ for (const configSource of ['uploaded_config', 'subscription_original']) {
         normalizeSubSourceList: (value) => value,
         normalizeSubRuleModeValue: (value) => value,
         normalizeSubConvertModeValue: (value) => value,
-        validateSubscriptionMode() {},
+        validateSubscriptionMode: (stored) => ({ stored, enabled: stored }),
         createToast() {},
         safeTextToHtml: (value) => value,
         readYamlObject: async () => ({ ok: true, value: { 'proxy-providers': { Provider1: { type: 'http' } } } }),

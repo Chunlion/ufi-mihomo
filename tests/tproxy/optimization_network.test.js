@@ -102,8 +102,8 @@ test('saving an old network dialog preserves newer notes and merges inline edits
     return elements.get(id);
   };
   get('#mm_policy_device').value = '192.168.0.4 # inline note';
-  const handler = slice("get('#mm_policy_save_apply').onclick", '\n    };\n  };');
-  run(deviceNoteHelpers + handler + '\n};', {
+  const handler = slice("get('#mm_policy_save_apply').onclick", '\n  };');
+  run(deviceNoteHelpers + slice('const runCriticalButtonOperation', 'let advancedAccessCache') + handler, {
     ...deviceNoteContext, F50_PORTS: { dns: 1053 }, get, state: { options: {} },
     deviceNotes: { '192.168.0.2': 'stale note' },
     readPolicyState: async () => ({ deviceNotes: { ...stored } }),
@@ -373,8 +373,8 @@ test('network dialog validates bypass list before saving notes and retains input
   };
   get('#mm_policy_traffic_mode').value = 'tun';
   get('#mm_policy_device').value = 'not-an-ip-or-mac';
-  const handler = slice("get('#mm_policy_save_apply').onclick", '\n    };\n  };');
-  run(deviceNoteHelpers + handler + '\n};', {
+  const handler = slice("get('#mm_policy_save_apply').onclick", '\n  };');
+  run(deviceNoteHelpers + slice('const runCriticalButtonOperation', 'let advancedAccessCache') + handler, {
     ...deviceNoteContext, F50_PORTS: { dns: 1053 }, get,
     state: { options: { traffic_mode: 'tproxy', ipv6: 'off', tun_stack: 'auto', quic_block: 'off', dns_hijack: 'on', private_route_enabled: 'off', private_route_cidrs: '', private_route_policy: '' }, deviceBypass: '' },
     deviceNotes: {}, readPolicyState: async () => ({ deviceNotes: {} }),

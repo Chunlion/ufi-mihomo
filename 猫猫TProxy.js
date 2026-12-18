@@ -2828,7 +2828,9 @@ f50_start_service() {
     *'subscription URL must be HTTPS without userinfo'*|*'subscription URL must use HTTP(S), no userinfo'*|*'empty provider URL'*) F50_START_CODE=invalid_subscription ;;
     panel_config_reload_failed:*|curl_executable_unavailable) F50_START_CODE=service_finalize_failed ;;
     *original_config_invalid*|*CONFIG_TEST_FAILED*|*'configuration is not a YAML mapping'*|*'yq parse failed'*|*'rules must be a list'*) F50_START_CODE=invalid_config ;;
-    *iptables*|*ip6tables*|*policy*|*route*|*downstream*|*network*|*tun*|*TUN*|*listener*) F50_START_CODE=network_apply_failed ;;
+    *iptables*|*ip6tables*|*policy*|*route*|*downstream*|*network_apply*|*tun*|*TUN*|*listener*) F50_START_CODE=network_apply_failed ;;
+    *'network is unreachable'*) F50_START_CODE=service_failed ;;
+    *network*) F50_START_CODE=network_apply_failed ;;
     *) case "$F50_START_RC" in 124|137) F50_START_CODE=start_timeout ;; esac ;;
   esac
   if [ "$F50_START_RC" = 0 ] && [ -z "$start_cause" ]; then
@@ -2897,6 +2899,8 @@ f50_inspect${stage}
 // Preflight counts unpacked files and copied data. The old tree is moved on the
 // same filesystem. Reject symlinks in staging before probing any component.
 function buildF50InstallScript(uploaded) {
+  const replacedProxyEntries = 'Clash.Core|GeoIP.dat|GeoSite.dat|WebUI|Clash.log|.git';
+  const preservedSettings = 'Tools/gist-sync Tools/subscription-settings.json Tools/subscription-state.json Tools/template.yaml Tools/template.base.yaml Tools/override.js Tools/rule_override.json Tools/rule_override_applied.json Tools/sub_rule_mode.conf Tools/sub_user_agent.conf Tools/device_notes.json Tools/config_source.conf Policy/options.conf Policy/device_bypass.txt Policy/ipv6_bypass_suffixes.txt Policy/direct_domain.list Policy/direct_ip.list Policy/proxy_domain.list Policy/reject_domain.list';
   const staged = arguments.length > 1;
   const patch = staged && /^F50_PATCH=(\/data\/\.f50-check\.[a-zA-Z0-9]{6,12}):([a-f0-9]{64})\r?$/m.exec(arguments[1]);
   if (staged && !patch) throw new Error('F50_INSTALL_CODE=service_patch_failed');
@@ -3017,12 +3021,28 @@ archive_bytes=$(printf '%s\\n' "$archive_listing" | awk '$1 ~ /^[0-9]+$/ && $NF 
 case "$archive_bytes" in ''|*[!0-9]*) echo F50_INSTALL_WARNING=archive_size_unknown; archive_bytes=0 ;; esac
 required_kb=$(( (archive_bytes + 1023) / 1024 + 51200 ))
 if [ -d "$F50_ROOT" ]; then
-  old_kb=$(f50_limit 20 du -sk "$F50_ROOT/Proxy" "$F50_ROOT/Tools/gist-sync" 2>/dev/null | awk '{s+=$1} END {print s+0}')
+  # Full packages replace the binaries and UI. Core-less patches copy the entire tree first.
+  old_kb=$(
+    if printf '%s\\n' "$names" | grep -Eq '(^|/)Proxy/Clash[.]Core$'; then
+      set --
+      for rel in ${preservedSettings}; do
+        [ ! -e "$F50_ROOT/$rel" ] || set -- "$@" "$F50_ROOT/$rel"
+      done
+      for src in "$F50_ROOT"/Proxy/* "$F50_ROOT"/Proxy/.[!.]* "$F50_ROOT"/Proxy/..?*; do
+        [ -e "$src" ] || continue
+        case "\${src##*/}" in ${replacedProxyEntries}) continue ;; esac
+        set -- "$@" "$src"
+      done
+    else
+      set -- "$F50_ROOT"
+    fi
+    if [ "$#" -gt 0 ]; then f50_limit 20 du -sk "$@" 2>/dev/null | awk '{s+=$1} END {print s+0}'; else echo 0; fi
+  )
   required_kb=$((required_kb + old_kb))
 fi
 avail_kb=$(df -k "$F50_DATA" 2>/dev/null | awk 'NR==2{print $4}')
 case "$avail_kb" in ''|*[!0-9]*) f50_install_fail data_space_unknown; exit 1 ;; esac
-[ "$avail_kb" -ge "$required_kb" ] || { f50_install_fail data_space_insufficient_for_archive; exit 1; }
+[ "$avail_kb" -ge "$required_kb" ] || { f50_install_fail data_space_insufficient_for_archive "F50_SPACE_KB=available:$avail_kb required:$required_kb"; exit 1; }
 mkdir -p "$STAGE" || { f50_install_fail stage_create_failed; exit 1; }
 unzip_output=$(f50_limit 35 unzip -q "$ZIP" -d "$STAGE" 2>&1); unzip_rc=$?
 [ "$unzip_rc" = 0 ] || { f50_install_fail unzip_failed "$unzip_output"; exit 1; }
@@ -3074,7 +3094,7 @@ if f50_root_has_data; then HAD_OLD=1; fi
 [ ! -s "$F50_ROOT/Proxy/config.yaml" ] || HAD_USER_CONFIG=1
 f50_preserve_user_data() {
 # Preserve templates too: they are user-editable, not disposable executable resources.
-for rel in Tools/gist-sync ${F50_PROXY_USER_DATA.map((name) => `Proxy/${name}`).join(' ')} Tools/subscription-settings.json Tools/subscription-state.json Tools/template.yaml Tools/template.base.yaml Tools/override.js Tools/rule_override.json Tools/rule_override_applied.json Tools/sub_rule_mode.conf Tools/sub_user_agent.conf Tools/device_notes.json Tools/config_source.conf Policy/options.conf Policy/device_bypass.txt Policy/ipv6_bypass_suffixes.txt Policy/direct_domain.list Policy/direct_ip.list Policy/proxy_domain.list Policy/reject_domain.list; do
+for rel in ${preservedSettings} ${F50_PROXY_USER_DATA.map((name) => `Proxy/${name}`).join(' ')}; do
   src="$F50_ROOT/$rel"; dst="$PKG/$rel"
   [ -e "$src" ] || continue
   [ ! -L "$src" ] || { f50_install_fail user_data_symlink; return 1; }
@@ -3083,7 +3103,7 @@ done
 # Custom provider/rule files under Proxy are user data, not part of executable/UI replacement.
 for src in "$F50_ROOT"/Proxy/* "$F50_ROOT"/Proxy/.[!.]* "$F50_ROOT"/Proxy/..?*; do
   [ -e "$src" ] || continue
-  case "\${src##*/}" in Clash.Core|GeoIP.dat|GeoSite.dat|WebUI|Clash.log|.git|${F50_PROXY_USER_DATA.join('|')}) continue ;; esac
+  case "\${src##*/}" in ${replacedProxyEntries}|${F50_PROXY_USER_DATA.join('|')}) continue ;; esac
   # 链接一律不跟随（含目录内子链接）：cp -pPR 保留链接本身，避免把目标内容搬进包后随回滚丢失。
   [ -z "$(find "$src" -type l 2>/dev/null)" ] || { f50_install_fail user_data_symlink; return 1; }
   dst="$PKG/Proxy/\${src##*/}"

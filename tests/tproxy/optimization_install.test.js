@@ -18,6 +18,7 @@ function installCase(options = {}) {
   const startOutput = options.startOutput || 'START_STATE=started_verified_process';
   writePackage('Scripts/Clash.Service', `#!/bin/sh
 if [ "$1" = version ]; then echo F50_CONTROLLER=8.0.0-compat.2.3; exit 0; fi
+${options.verifyStopped ? 'case "$1" in verify-stopped|verify-clean) exit 0 ;; esac' : ''}
 echo started > "$CLASH_ROOT/started"
 printf '%s\\n' ${quote(startOutput)}
 exit ${options.startRc || 0}
@@ -32,7 +33,8 @@ exit ${options.startRc || 0}
   if (options.missing) fs.rmSync(path.join(pkg, options.missing));
   if (options.old) {
     write(root, 'Proxy/config.yaml', config + 'custom-old: retained\n');
-    write(root, 'Proxy/Clash.Core', 'old core');
+    write(root, 'Proxy/Clash.Core', options.tightSpace ? Buffer.alloc(512 * 1024) : 'old core');
+    if (options.largeProvider) write(root, 'Proxy/proxies/local.yaml', Buffer.alloc(512 * 1024));
     write(root, 'Scripts/Clash.Service', '#!/bin/sh\necho START_STATE=started_verified_process\n');
     if (options.stopped) write(root, 'Policy/stopped', 'explicit stop');
   }
@@ -51,8 +53,9 @@ f50_limit() {
  *) "$@";;
  esac
 }
+${options.tightSpace ? 'df() { echo header; echo "fixture 100000 48544 51456 49% /data"; }' : ''}
 unzip() {
-  if [ "$1" = -Z1 ]; then printf '%s\\n' ${quote(options.unsafeZip ? '../escape' : 'Scripts/clashctl_arm64')}; return 0; fi
+  if [ "$1" = -Z1 ]; then printf '%s\\n' ${quote(options.unsafeZip ? '../escape' : 'Scripts/clashctl_arm64')} ${options.missing === 'Proxy/Clash.Core' ? '' : 'Proxy/Clash.Core'}; return 0; fi
   if [ "$1" = -l ]; then echo '4096 10 files'; return 0; fi
   if [ "$1" = -q ]; then cp -R ${quote(pkg + '/.')} "$4/"; return $?; fi
   return 1
@@ -169,6 +172,28 @@ for (const [name, options, status] of [
   });
 }
 
+for (const [name, options, fits] of [
+  ['full package replaces old core', {}, true],
+  ['full package copies provider data', { largeProvider: true }, false],
+  ['patch copies old core', { missing: 'Proxy/Clash.Core' }, false],
+]) test('upgrade space check / ' + name, { skip: !yq }, () => {
+  const { dir, result } = installCase({ old: true, tightSpace: true, ...options });
+  try {
+    assert.equal(result.status, fits ? 0 : 1, result.stdout + result.stderr);
+    assert.match(result.stdout, fits ? /^KANO_INSTALL_OK=1$/m : /^F50_INSTALL_CODE=data_space_insufficient_for_archive$/m);
+    if (!fits) assert.match(result.stdout, /^F50_SPACE_KB=available:51456 required:\d+$/m);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('fresh install defers activation on a confirmed offline service error', { skip: !yq }, () => {
+  const { dir, root, result } = installCase({ startOutput: 'F50_ERROR=dial tcp: network is unreachable', startRc: 1, verifyStopped: true });
+  try {
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /^F50_INSTALL_STATUS=installed_waiting_network$/m);
+    assert.ok(fs.existsSync(path.join(root, 'Policy/stopped')));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('first installation without subscriptions installs components and keeps the core stopped', { skip: !yq }, () => {
   const { dir, root, result } = installCase({ config: 'proxies: []\nrules: [MATCH,DIRECT]\n' });
   try {
@@ -217,6 +242,7 @@ for (const [name, options, code] of [
   ['start timeout', { old: true, running: true, startRc: 124 }, 'start_timeout'],
   ['invalid core config', { old: true, running: true, startOutput: 'F50_ERROR=original_config_invalid', startRc: 1 }, 'invalid_config'],
   ['network application failure', { old: true, running: true, startOutput: 'F50_ERROR=iptables_apply_failed', startRc: 8 }, 'network_apply_failed'],
+  ['route failure on fresh install', { startOutput: 'F50_ERROR=route: network is unreachable', startRc: 1, verifyStopped: true }, 'network_apply_failed'],
   ['service patch failure', { old: true, running: true, patchFailure: true }, 'service_patch_failed'],
   ['backup rename failure', { old: true, running: true, backupRenameFailure: true }, 'backup_rename_failed'],
   ['candidate activation rename failure', { old: true, running: true, commitFailure: true }, 'commit_failed'],

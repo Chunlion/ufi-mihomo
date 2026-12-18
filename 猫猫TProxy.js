@@ -1265,6 +1265,7 @@ const F50_DIAGNOSTIC_LABELS = {
   network_rules_remain: '猫猫网络规则仍有残留；安装已停止。',
   owned_route_table_still_used_by_foreign_rule: '猫猫路由表仍被其他规则引用；未删除共享路由。',
 };
+const F50_CURL_ERRORS = { 6: '域名解析失败', 7: '无法连接下载服务器', 22: '下载服务器返回错误状态', 28: '下载超时', 35: 'SSL 握手失败', 47: '重定向次数过多', 56: '接收下载数据中断', 60: '下载服务器 SSL 证书无效' };
 function f50Diagnostic(content, fallback = '操作失败') {
   const safe = sanitizeSubscriptionSecrets(String(content || ''))
     .replace(/(?:https?|ss|ssr|vmess|vless|trojan|tuic|hysteria2?):\/\/[^\s"'<>]+/gi, '[URL_REDACTED]')
@@ -1281,8 +1282,7 @@ function f50Diagnostic(content, fallback = '操作失败') {
   if (/^F50_OPERATION_RECOVERY_BUSY$/m.test(safe)) summary = '设备任务记录锁被占用；请稍后重试，持续占用时执行“恢复网络”。';
   const downloadFailure = safe.match(/^ARCHIVE_DOWNLOAD_FAILED=(\d+)$/m);
   if (downloadFailure) {
-    const curlCodes = { 6: '域名解析失败', 7: '无法连接下载服务器', 22: '下载服务器返回错误状态', 28: '下载超时', 35: 'SSL 握手失败', 47: '重定向次数过多', 56: '接收下载数据中断', 60: '下载服务器 SSL 证书无效' };
-    summary = '组件包下载失败：' + (curlCodes[Number(downloadFailure[1])] || ('curl 退出码 ' + downloadFailure[1])) + '；已依次尝试全部下载源，详见下方日志。';
+    summary = '组件包下载失败：' + (F50_CURL_ERRORS[Number(downloadFailure[1])] || ('curl 退出码 ' + downloadFailure[1])) + '；已依次尝试全部下载源，详见下方日志。';
   }
   if (code === 'old_environment_cleanup_failed' && cleanup) summary += ' ' + (labels[cleanup] || cleanup);
   if (!downloadFailure && !code && /timeout|timed out|超时/i.test(safe)) summary = '操作失败：设备命令超时；请查看“状态与日志”。';
@@ -1313,6 +1313,94 @@ function f50Diagnostic(content, fallback = '操作失败') {
   return {code, summary: summary.slice(0, 280), details, serviceRc, rollback, componentsInstalled, transactionState, ok: false};
 }
 function f50Error(content) { return f50Diagnostic(content).summary; }
+
+// 反馈截图只使用固定文案、已知错误码和数值，原始设备输出留在“状态与日志”。
+function f50InstallReport(diagnostic, phase) {
+  const {details = '', componentsInstalled, rollback, serviceRc} = diagnostic;
+  let code = Object.hasOwn(F50_DIAGNOSTIC_LABELS, diagnostic.code) ? diagnostic.code : '';
+  const archiveError = [...details.matchAll(/^ARCHIVE_(?:DOWNLOAD_FAILED|VERIFY_FAILED)=(\d{1,3}|unzip_missing|zip)$/gm)].pop()?.[1];
+  const curl = /^\d+$/.test(archiveError) ? archiveError : '';
+  const space = details.match(/^F50_SPACE_KB=available:(\d+) required:(\d+)$/m);
+  const http = details.match(/^HTTP (\d{3})$/m)?.[1];
+  const busy = details.match(/^F50_OPERATION_(?:RECOVERY_)?BUSY$/m)?.[0];
+  const cleanup = details.match(/^F50_CLEAN_ERROR=(ip6?tables_(?:missing|snapshot_failed|(?:nat|mangle|filter)_unreadable)|route_snapshot_failed|journal_restore_incomplete|network_rules_remain|process_table_unreadable|process_respawned|tun_ownership_unverified|owned_route_table_still_used_by_foreign_rule)$/m)?.[1];
+  if (/^ARCHIVE_SPACE_LOW=/m.test(details)) code = 'data_space_low';
+  if (archiveError === 'unzip_missing') code = 'unzip_missing';
+  if (archiveError === 'zip') code = 'archive_list_failed';
+  let stage = '执行安装', reason = F50_DIAGNOSTIC_LABELS[code]?.split('；')[0], action = '打开“状态与日志”查看最近一次安装详情，确认设备空闲后重试。';
+  if (/^F50_ERROR=device_completion_unknown$/m.test(details)) {
+    stage = '确认设备执行结果'; code = 'device_completion_unknown';
+    reason = '页面没有收到执行回执，设备可能仍在安装。';
+    action = '先重新连接 F50，查看“状态与日志”。确认任务已结束后再执行“恢复网络”。';
+  } else if (/^F50_ERROR=gist_transaction_pending$/m.test(details)) {
+    stage = '检查同步任务'; code = 'gist_transaction_pending';
+    reason = '上次 Gist 同步尚未完成。'; action = '先在 Gist 加密同步中确认上次同步结果，完成恢复后再安装。';
+  } else if (busy || code === 'installation_busy' || code === 'install_transaction_pending') {
+    stage = '获取安装锁'; code = busy || code;
+    reason = '设备上仍有任务或上次安装留下的操作锁。';
+    action = '等待其他页面的任务结束。确认没有安装或更新在运行后，点“恢复网络”再重试。';
+  } else if (code.startsWith('data_space_') || /No space left on device/i.test(details)) {
+    stage = '检查存储空间';
+    if (space) reason = '设备 /data 可用 ' + Math.floor(space[1]/1024) + ' MiB，本次安装需要 ' + Math.ceil(space[2]/1024) + ' MiB。';
+    else if (/No space left on device/i.test(details)) { code = 'data_space_low'; reason = '设备写入文件时空间不足。'; }
+    action = code === 'data_space_unknown' ? '检查 /data 是否正常挂载，确认管理页有读取权限。' : '清理设备上的无用文件，腾出足够空间后重试。无需删除订阅配置。';
+  } else if (code === 'uploaded_package_cleanup_failed') {
+    stage = '清理上次上传的组件包'; action = '确认其他安装已结束，检查 UFI 上传目录的写入权限后重试。';
+  } else if (phase === '上传组件包' && !code) {
+    stage = phase; code = http ? 'HTTP ' + http : 'upload_failed';
+    reason = http === '413' ? '上传的组件包超过了服务端大小限制。' : http ? '设备拒绝了上传请求。' : '未收到有效的上传结果。';
+    action = http === '413' ? '改用“在线安装/更新”。' : '重新连接 F50 管理页后再上传，或改用“在线安装/更新”。';
+  } else if (phase === '检查本地组件包') {
+    stage = phase; code = details.includes('不是 ZIP') ? 'invalid_zip' : 'file_unreadable';
+    reason = code === 'invalid_zip' ? '所选文件不是有效的 ZIP 组件包。' : '浏览器无法读取所选文件。';
+    action = '将完整组件包下载到本机，直接选择 ZIP 文件，不要解压。';
+  } else if (/^(archive_|zip_|unzip_|unsafe_archive|invalid_package_root)/.test(code)) {
+    stage = code === 'unzip_failed' ? '解压组件包' : '校验组件包';
+    action = code === 'unzip_missing' ? '先在设备上恢复 unzip 工具，再重新安装。' : '重新下载完整 ZIP 包，用“导入组件包”安装，避免复用原缓存。';
+  } else if (/^F50_ERROR=curl_executable_unavailable$/m.test(details) && !code) {
+    stage = '准备下载组件包'; code = 'curl_executable_unavailable';
+    reason = '设备上没有可用的 curl 下载工具。'; action = '在手机或电脑上下载完整 ZIP 包，再点“导入组件包”。';
+  } else if (curl || (/^下载组件包|^下载并校验组件包/.test(phase) && !code)) {
+    stage = '下载组件包'; code = curl ? 'curl ' + curl : 'download_failed';
+    reason = curl ? (F50_CURL_ERRORS[curl] || '下载请求未完成') + '，未能获取完整组件包。' : '设备未能下载完整组件包。';
+    action = '检查 F50 的' + (curl === '6' ? ' DNS 和联网状态' : '联网状态和系统时间') + '，也可以手动下载 ZIP 后点“导入组件包”。';
+  } else if (cleanup || /^old_environment_|^process_|^network_rules_remain|^journal_restore/.test(code)) {
+    stage = code === 'old_environment_cleanup_failed' ? '停止旧服务并恢复网络' : '检查旧运行环境';
+    if (cleanup) {
+      code = cleanup;
+      reason = F50_DIAGNOSTIC_LABELS[cleanup]?.split('；')[0] || (cleanup.startsWith('ip') ? '无法读取设备防火墙规则。' : cleanup === 'tun_ownership_unverified' ? '无法确认 KanoTun 接口归属。' : '无法读取设备路由表。');
+    }
+    action = '检查管理页的 root 权限，执行“恢复网络”。确认旧服务停止后再安装。';
+  } else if (componentsInstalled || code === 'finalization_failed') {
+    stage = '安装收尾'; code = details.match(/^F50_INSTALL_WARNING=(lock_cleanup_failed|staging_cleanup_failed)$/m)?.[1] || code || 'finalization_failed';
+    reason = code === 'lock_cleanup_failed' ? '安装锁未能删除。' : code === 'staging_cleanup_failed' ? '安装临时目录清理失败。' : '组件已写入，但收尾未完成。';
+    action = '先在“状态与日志”确认核心状态。若仍提示任务占用，确认设备空闲后点“恢复网络”。';
+  } else if (/^(controller_|core_|yaml_parser_|service_(script|protocol|patch)|missing_|panel_(candidate|postcheck)|unexpected_panel|template_|executable_)/.test(code)) {
+    stage = code.startsWith('panel_') ? '校验面板文件' : code.startsWith('template_') ? '校验配置模板' : '检查组件和启动脚本';
+    action = /executable|permission/.test(code) ? '确认设备为 ARM64 架构，且 /data 允许执行程序。' : '重新获取与插件配套的完整组件包，用“导入组件包”安装。';
+  } else if (/^(invalid_config|invalid_subscription|config|secret_|panel_config|user_data_|preserve_|gist_)/.test(code)) {
+    stage = '迁移和校验配置';
+    action = code === 'invalid_subscription' ? '检查订阅地址，使用不含账号密码的 HTTP 或 HTTPS 链接。' : '备份现有配置，检查 YAML 格式及配置目录的读写权限后重试。';
+  } else if (/^(network_apply|tun|service_failed|service_finalize|start_timeout|activation_)/.test(code)) {
+    stage = code === 'network_apply_failed' ? '应用网络接管规则' : '启动并验证核心';
+    const cause = details.match(/^F50_(?:INSTALL_CAUSE|ERROR)=(ip6?tables_apply_failed|policy_apply_failed|core_start_failed|curl_executable_unavailable)$/m)?.[1];
+    if (cause) {
+      code = cause;
+      reason = cause.startsWith('ip') ? '无法写入 ' + cause.split('_')[0] + ' 防火墙规则。'
+        : cause === 'core_start_failed' ? 'Mihomo 核心未能启动。' : cause === 'policy_apply_failed' ? '代理策略应用失败。' : '设备缺少可用的 curl 工具。';
+    }
+    action = '执行“恢复网络”，检查设备联网状态和端口占用，再重试安装。';
+  } else if (/^(backup_|commit_|target_|stale_|stopped_|patch_merge)/.test(code)) {
+    stage = '替换组件目录'; action = '保留原目录和备份，检查 /data 可用空间和写入权限后重试。';
+  } else if (/^(stage_create|package_directory|lock_write)/.test(code)) {
+    stage = '准备安装目录'; action = '检查设备 /data 的可用空间和写入权限。';
+  } else if (['检查旧运行环境','检查缓存组件包','获取安装锁','解压、校验并安装组件','清理旧环境并安装组件'].includes(phase)) stage = phase;
+  const state = componentsInstalled ? '组件已安装，未回滚' : rollback === 'restored' ? '已恢复安装前状态'
+    : rollback === 'restored_stopped' ? '已回滚，核心已停止' : rollback ? '回滚未完成' : '';
+  if (rollback && !['restored','restored_stopped'].includes(rollback)) action = '请保留备份，暂停重装。先到“状态与日志”检查回滚详情。';
+  return {stage, reason:reason || '未收到明确的失败原因。', action, state,
+    reference:(code || 'unknown') + (/^\d{1,3}$/.test(serviceRc) ? ' · 服务退出码 ' + serviceRc : '')};
+}
 
 function f50StartResult(response = {}, fallback = '') {
   const diagnostic=f50Diagnostic(response.content || fallback);
@@ -3337,7 +3425,6 @@ async function installF50PackageAtDevicePath(uploaded) {
     clearF50OperationInFlight();
     lastInstallDiagnostic = f50Diagnostic(error?.message || String(error), '安装失败：未获取到具体原因');
     operationFinish(false, lastInstallDiagnostic.summary);
-    createToast(safeTextToHtml(lastInstallDiagnostic.summary) + '<br>详细进度与错误原因见“状态与日志”。', 'red', 15000);
     return false;
   }
 }
@@ -3422,12 +3509,11 @@ async function installF50PackageFromNetwork() {
   return runCriticalOperation('安装核心', async () => {
     if (!(await confirmF50OperationNotInFlight())) return false;
     lastInstallDiagnostic = null;
-    operationStage('下载组件包');
+    operationStage('获取安装锁');
     const ready = await ensureF50InstallLease();
     if (!ready.success) {
       lastInstallDiagnostic = f50Diagnostic(ready.content);
       operationFinish(false, lastInstallDiagnostic.summary);
-      createToast(safeTextToHtml(lastInstallDiagnostic.summary), 'red', 15000);
       return false;
     }
     try { await cleanupF50UploadedPackage(); }
@@ -3435,11 +3521,11 @@ async function installF50PackageFromNetwork() {
       if (error?.name === 'OperationCancelled') throw error;
       lastInstallDiagnostic = f50Diagnostic(error?.message || String(error));
       operationFinish(false, lastInstallDiagnostic.summary);
-      createToast(safeTextToHtml(lastInstallDiagnostic.summary), 'red', 15000);
       return false;
     }
     // 页面中断或安装事务失败时保留完整包，下次可离线重试。
     // 能复用就省一次 67MB 传输；不能复用（缺失/损坏/版本不配套）就地清掉。
+    operationStage('检查缓存组件包');
     const reuseCached = await offerCachedArchive();
     markF50OperationInFlight('安装');
     if (reuseCached) operationStage('复用上次下载的组件包');
@@ -3451,8 +3537,6 @@ async function installF50PackageFromNetwork() {
       const detail = archive.content || archive.message || '组件包下载失败';
       lastInstallDiagnostic = f50Diagnostic(detail);
       operationFinish(false, '组件包下载失败');
-      // toast 显示人话摘要；完整各源日志保留在诊断详情（“状态与日志”）里。
-      createToast('组件包下载失败<br>' + safeTextToHtml(lastInstallDiagnostic.summary || detail), 'red', 15000);
       return false;
     }
     const installed = await installF50PackageAtDevicePath(DOWNLOAD_ZIP);
@@ -3481,21 +3565,18 @@ async function chooseF50Package() {
       const file = f50PackageInput.files && f50PackageInput.files[0];
     f50PackageInput.value = '';
     if (!file) return;
-    try {
-      const header = new Uint8Array(await file.slice(0, 4).arrayBuffer());
-      if (header.length !== 4 || header[0] !== 0x50 || header[1] !== 0x4b || header[2] !== 0x03 || header[3] !== 0x04) {
-        throw new Error('所选文件不是 ZIP 组件包；请重新选择完整的组件包。');
-      }
-    } catch (error) {
-      createToast(safeTextToHtml(error?.message || '无法读取所选文件；请重新选择组件包。'), 'red', 9000);
-      return;
-    }
     await runCriticalOperation('安装核心', async () => {
         if (!(await confirmF50OperationNotInFlight())) return false;
         lastInstallDiagnostic = null;
         let uploaded = '';
         let startedInstall = false;
         try {
+          operationStage('检查本地组件包');
+          const header = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+          if (header.length !== 4 || header[0] !== 0x50 || header[1] !== 0x4b || header[2] !== 0x03 || header[3] !== 0x04) {
+            throw new Error('所选文件不是 ZIP 组件包；请重新选择完整的组件包。');
+          }
+          operationStage('获取安装锁');
           const ready = await ensureF50InstallLease();
           if (!ready.success) throw new Error(ready.content);
           await cleanupF50UploadedPackage();
@@ -3506,13 +3587,10 @@ async function chooseF50Package() {
           startedInstall = true;
           return await installF50PackageAtDevicePath(uploaded);
         } catch (error) {
-          if (!startedInstall && error?.name !== 'OperationCancelled') clearF50OperationInFlight();
+          if (error?.name === 'OperationCancelled') return false;
+          if (!startedInstall) clearF50OperationInFlight();
           lastInstallDiagnostic = f50Diagnostic(error && (error.message || String(error)));
-          const message = lastInstallDiagnostic.summary;
-          operationFinish(false, message);
-          // 租约冲突不是“安装失败”，是设备还在跑上一次任务；把两者分开说，免得用户以为组件包坏了。
-          const blockedByDevice = /^F50_OPERATION_(?:RECOVERY_)?BUSY$/m.test(String(error && (error.message || error)));
-          createToast((blockedByDevice ? '设备仍在执行上一次操作<br>' : '安装失败<br>') + safeTextToHtml(message), 'red', 15000);
+          operationFinish(false, lastInstallDiagnostic.summary);
           return false;
         } finally {
           if (uploaded) {
@@ -4168,6 +4246,16 @@ echo NETWORK_SETTINGS_RESTORED`, 20000);
 #mm_operation_progress[data-result=failed] .mm-op-fill{background:#ec8189;animation:none}
 #mm_operation_progress[data-result=done] .mm-op-fill{background:#81d7a4;animation:none}
 #mm_operation_progress .mm-op-foot{display:flex;justify-content:space-between;gap:8px;color:#9caec6;font-size:11px;margin-top:6px}
+#mm_operation_progress[data-report]{width:min(404px,calc(100vw - 24px));max-height:calc(100dvh - 32px);overflow:auto;background:#172131;padding:12px 20px 18px;box-shadow:0 0 0 100vmax #080f1bd9}
+#mm_operation_progress[data-report] .mm-op-title{color:#ffa7ad;font-size:17px}
+#mm_operation_progress[data-report] button{width:44px;height:44px;margin-right:-12px;font-size:24px}
+#mm_operation_progress[data-report] button:focus-visible{outline:2px solid #81d7bf}
+#mm_operation_progress[data-report] .mm-op-phase{font-size:16px;line-height:1.55;max-height:none;margin:4px 0 14px;color:inherit}
+#mm_operation_progress[data-report] .mm-op-track{display:none}
+#mm_operation_progress[data-report] .mm-op-foot{border-top:1px solid #3b4b63;padding-top:12px;font-size:12px;color:#c2cee0;flex-wrap:wrap}
+#mm_operation_progress[data-report] .mm-op-count{font:13px/1.5 monospace;overflow-wrap:anywhere}
+#mm_operation_progress[data-report] .mm-op-phase small{display:block;color:#aebed5;font-size:13px;margin:12px 0 2px}
+#mm_operation_progress[data-report] .mm-op-phase strong{display:block;font-size:18px}
 @keyframes mm_op_wait{0%{transform:translateX(-100%)}100%{transform:translateX(440%)}}
 @media(prefers-reduced-motion:reduce){#mm_operation_progress .mm-op-fill{animation:none!important;transition:none}}
 `;
@@ -4214,6 +4302,9 @@ echo NETWORK_SETTINGS_RESTORED`, 20000);
       finish(ok, message) {
         // Final lease errors may downgrade a body success, never the reverse.
         if (disposed || (terminal && (ok !== false || element.dataset.result === 'failed'))) return;
+        const report = label === '安装核心' && ok === false && message && lastInstallDiagnostic
+          ? f50InstallReport(lastInstallDiagnostic, get('.mm-op-phase').textContent) : null;
+        if (report) { suspended = false; reveal(); }
         terminal = true;
         clearInterval(timer); clearTimeout(revealTimer); clearTimeout(closeTimer); revealTimer = null;
         if (!shown) {
@@ -4224,7 +4315,7 @@ echo NETWORK_SETTINGS_RESTORED`, 20000);
         element.dataset.pending = 'false';
         element.dataset.result = ok === true ? 'done' : ok === false ? 'failed' : 'ended';
         element.setAttribute('aria-busy', 'false');
-        const safe = sanitizeSubscriptionSecrets(message || (ok === true ? '操作已完成' : ok === false ? '操作失败；请查看错误详情' : '操作已结束，结果未确认'));
+        const safe = report ? report.stage : sanitizeSubscriptionSecrets(message || (ok === true ? '操作已完成' : ok === false ? '操作失败；请查看错误详情' : '操作已结束，结果未确认'));
         setText(get('.mm-op-phase'), safe); get('.mm-op-phase').title = safe;
         if (ok === true) { get('.mm-op-fill').style.width = '100%'; get('.mm-op-track').setAttribute('aria-valuenow', '100'); }
         else get('.mm-op-track').removeAttribute('aria-valuenow');
@@ -4232,6 +4323,20 @@ echo NETWORK_SETTINGS_RESTORED`, 20000);
         setText(get('button'), '\u00d7');
         get('button').setAttribute('aria-label', '关闭');
         tick();
+        if (report) {
+          element.dataset.report = 'install';
+          element.setAttribute('aria-label', '猫猫 TProxy 安装未完成');
+          setText(get('.mm-op-title'), '猫猫 TProxy · 安装未完成');
+          const body = get('.mm-op-phase');
+          body.innerHTML = '<strong></strong><small>失败原因</small><span></span><small>处理办法</small><div></div>';
+          setText(body.querySelector('strong'), report.stage);
+          setText(body.querySelector('span'), report.reason);
+          setText(body.querySelector('div'), report.action);
+          if (report.state) { const state = document.createElement('small'); state.textContent = report.state; body.appendChild(state); }
+          setText(get('.mm-op-count'), report.reference);
+          setText(get('.mm-op-time'), '可截图反馈');
+          get('button').focus();
+        }
         if (ok !== false) closeTimer = setTimeout(() => progress.dispose(), 1600);
       },
       dispose() { disposed = true; clearInterval(timer); clearTimeout(revealTimer); clearTimeout(closeTimer); element.remove(); },

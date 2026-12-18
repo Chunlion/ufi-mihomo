@@ -429,13 +429,15 @@ test('cleanup failure retains the original installation error', async () => {
 
 for (const bytes of ['<html>download failed</html>', '', 'PK', 'PK\u0005\u0006']) {
   test('invalid local package is rejected before upload / ' + JSON.stringify(bytes), async () => {
-    const toasts = [];
-    const { api, input, calls } = installers({ createToast: text => toasts.push(text) });
+    const results = [];
+    const { api, input, calls } = installers({ operationFinish: (ok, message) => results.push({ ok, message }) });
     input.files = [new Blob([bytes])];
     await api.choose();
     await input.onchange();
     assert.deepEqual(calls, []);
-    assert.match(toasts[0], /不是 ZIP 组件包/);
+    assert.equal(results[0].ok, false);
+    assert.match(results[0].message, /不是 ZIP 组件包/);
+    assert.equal(api.diagnostic().details, results[0].message);
   });
 }
 

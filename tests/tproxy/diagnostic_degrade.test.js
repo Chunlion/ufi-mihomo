@@ -22,6 +22,35 @@ test('every emitted installation failure has a Chinese diagnostic', () => {
   for (const code of codes) assert.match(labels[code] || '', /[\u4e00-\u9fff]/, code);
 });
 
+const installReport = vm.runInNewContext(slice('const F50_DIAGNOSTIC_LABELS =', 'function f50StartResult')
+  + '\n(input, phase) => f50InstallReport(f50Diagnostic(input), phase)', { sanitizeSubscriptionSecrets: String });
+
+for (const [input, phase, stage, reason, action] of [
+  ['F50_OPERATION_BUSY', '获取安装锁', '获取安装锁', /操作锁/, /恢复网络/],
+  ['ARCHIVE_DOWNLOAD_FAILED=22\nARCHIVE_DOWNLOAD_FAILED=6', '下载组件包', '下载组件包', /域名解析/, /DNS/],
+  ['HTTP 413', '上传组件包', '上传组件包', /大小限制/, /在线安装/],
+  ['所选文件不是 ZIP 组件包', '检查本地组件包', '检查本地组件包', /ZIP/, /不要解压/],
+  ['F50_INSTALL_CODE=data_space_insufficient_for_archive\nF50_SPACE_KB=available:117424 required:200178', '', '检查存储空间', /114 MiB.*196 MiB/, /清理/],
+  ['F50_INSTALL_CODE=unzip_failed', '', '解压组件包', /超时/, /完整 ZIP/],
+  ['F50_INSTALL_CODE=network_apply_failed\nF50_INSTALL_CAUSE=iptables_apply_failed\nF50_ROLLBACK=blocked_by_cleanup', '', '应用网络接管规则', /iptables/, /保留备份/],
+  ['F50_INSTALL_COMPONENTS_OK=1\nF50_INSTALL_CODE=finalization_failed\nF50_INSTALL_WARNING=lock_cleanup_failed', '', '安装收尾', /安装锁/, /确认核心状态/],
+]) test('install feedback / ' + stage, () => {
+  const report = installReport(input, phase);
+  assert.equal(report.stage, stage);
+  assert.match(report.reason, reason);
+  assert.match(report.action, action);
+  assert.notEqual(report.reference, 'unknown');
+});
+
+test('install screenshot excludes arbitrary device output while retaining verified rollback and exit code', () => {
+  const report = installReport('F50_INSTALL_CODE=service_failed\nF50_ERROR=private_fixture\nhttps://example.invalid/private_fixture\nSTART_SERVICE_RC=8\nF50_ROLLBACK=restored');
+  assert.match(report.state, /已恢复/);
+  assert.match(report.reference, /service_failed.*8/);
+  for (const result of [report, installReport('F50_INSTALL_CODE=private_fixture\nF50_ERROR=private_fixture', 'private_fixture')]) {
+    assert.doesNotMatch(JSON.stringify(result), /private_fixture|example\.invalid/);
+  }
+});
+
 function harness(overrides = {}, realShell = false) {
   const dialogs = [];
   // 诊断现在是「先开窗、后填充」：showInfoDialog 立即拿到骨架，各区块随后写 innerHTML/textContent。

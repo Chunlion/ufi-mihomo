@@ -30,8 +30,12 @@ jobs:
           cache-dependency-path: gist-sync/native/go.sum
       - name: Build the component package
         run: python3 scripts/build_gist_sync.py
+      - name: Minify the single-file plugin
+        run: |
+          npm install --no-save --no-package-lock esbuild
+          node scripts/compact_plugin.js --release
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
-        run: gh release upload "$TAG" "$(ls *TProxy.js)#TProxy.js" tproxy-yq.zip --clobber
+        run: gh release upload "$TAG" "dist/猫猫TProxy.js#TProxy.js" tproxy-yq.zip --clobber

@@ -1105,10 +1105,11 @@ test('uninstall artifact cleanup preserves its own task registry', () => {
     const receipt = write(dev, 'kano_tproxy_tasks/mm_fixture.1', 'running task');
     const log = write(data, 'kano_clash_start.log', 'old log');
     write(dev, 'kano_boot_write.lock/pid', '2147483647\n');
-    const constants = Object.fromEntries(['KANO_SUBSCRIPTION_RAW', 'KANO_SUBSCRIPTION_YAML', 'KANO_SUBSCRIPTION_MODE_CHECK', 'KANO_TEMPLATE_WRITE_CHECK', 'KANO_TEMPLATE_FLOW_DEBUG', 'DOWNLOAD_ZIP', 'DOWNLOAD_LOG', 'DOWNLOAD_SOURCE_FILE', 'LOG_FILE', 'KANO_YQ_RUNTIME_DIR', 'KANO_INSTALL_TOOLBOX_DIR'].map(name => [name, path.join(dir, name)]));
-    const script = run(slice('const removePluginOwnedArtifactsCmd =', 'const networkRescue =') + 'removePluginOwnedArtifactsCmd()', { ...constants, shellQuote: quote })
-      .replaceAll('/data/', data + '/').replaceAll('/dev/', dev + '/');
-    const result = shell(script);
+    const removePluginOwnedArtifactsCmd = run(slice('const removePluginOwnedArtifactsCmd =', 'const networkRescue =') + 'removePluginOwnedArtifactsCmd');
+    const script = shellApi(source, '', { removePluginOwnedArtifactsCmd }).uninstall()[2].script
+      .replaceAll('/dev/', dev + '/')
+      .replace('f50_runtime_guard || exit 1', 'f50_runtime_guard() { return 0; }\nf50_runtime_guard || exit 1');
+    const result = shell(script, { F50_ROOT: path.join(data, 'clash') });
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.equal(fs.readFileSync(receipt, 'utf8'), 'running task');
     assert.ok(!fs.existsSync(log)); assert.ok(!fs.existsSync(path.join(dev, 'kano_boot_write.lock')));

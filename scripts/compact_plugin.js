@@ -76,11 +76,34 @@ function compact(input) {
   sizes.dead = Buffer.byteLength(source);
   return { source, sizes };
 }
-if (require.main === module) {
+function minifyPlugin(input) {
+  // UFI-TOOLS imports the script block. The device update tools identify it by these two names.
+  const version = input.match(/^\/\/ 猫猫TProxy v.*$/m)[0];
+  const markers = input.match(/^const F50_(?:COMPAT_VERSION|PORTS) = .*$/gm);
+  assert.equal(markers.length, 2);
+  const { code } = require('esbuild').transformSync(input, {
+    minify: true, charset: 'utf8', legalComments: 'none',
+    banner: ['//<script>', version, ...markers.map(line => '// ' + line)].join('\n'),
+    footer: '//</script >',
+  });
+  const body = code.match(/^\/\/<script>\n([\s\S]+)\/\/<\/script >\n$/)[1];
+  assert.doesNotMatch(body, /<\/script\b/i);
+  parse(body);
+  return code;
+}
+if (require.main === module && process.argv[2] === '--release') {
+  const path = require('node:path');
+  const root = path.resolve(__dirname, '..');
+  const source = fs.readFileSync(path.join(root, '猫猫TProxy.js'), 'utf8');
+  const code = minifyPlugin(source);
+  fs.mkdirSync(path.join(root, 'dist'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'dist/猫猫TProxy.js'), code);
+  console.log(`dist/猫猫TProxy.js: ${Buffer.byteLength(source)} -> ${Buffer.byteLength(code)} bytes`);
+} else if (require.main === module) {
   const [input, output] = process.argv.slice(2);
   assert.ok(input && output, 'Usage: node scripts/compact_plugin.js INPUT OUTPUT');
   const result = compact(fs.readFileSync(input, 'utf8'));
   fs.writeFileSync(output, result.source);
   console.log(JSON.stringify(result.sizes));
 }
-module.exports = { compact, parse, visit, semantics };
+module.exports = { compact, minifyPlugin, parse, visit, semantics };

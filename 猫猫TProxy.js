@@ -61,9 +61,6 @@ for (const profile of Object.values(F50_FIXED_PROFILES)) {
 const F50_COMPAT_VERSION = '8.0.0-compat.2.3';
 const F50_ORIGINAL_MANAGED_KEYS = ['bind-address', 'allow-lan', 'external-controller', 'tproxy-port'];
 const F50_ORIGINAL_DNS_KEYS = ['enable', 'listen'];
-// 仅剩测试切片边界用途：运行期已改用 CONTROLLED_TUN_KEYS（inet6-address/mtu 等交回用户）。
-// tests/tproxy/run_tests.js 用这个符号截取整形代码段，删掉会让 slice 失败。
-const F50_ORIGINAL_TUN_KEYS = [...new Set(Object.values(PROFILE_DELTA).flatMap((profile) => Object.keys(profile.tun)))];
 // 只保留删掉就断链的键：iptables 的 TPROXY/DNS 劫持端口、面板 API 端口、LAN 可达性。
 // 其余（mode/ipv6/端口/external-ui/dns 解析参数/sniffer/profile）全部可由用户自定义。
 const CONTROLLED_TOP_KEYS = F50_ORIGINAL_MANAGED_KEYS;
@@ -4556,11 +4553,9 @@ exit "$delete_rc"
   const CLASH_SAFE_REJECT_DOMAIN_FILE = `${CLASH_SAFE_POLICY_DIR}/reject_domain.list`;
   const KANO_TEMPLATE_WRITE_CHECK = '/data/kano_template_write_check.out';
   const KANO_TEMPLATE_FLOW_DEBUG = '/data/kano_template_flow_debug.out';
-  const KANO_YQ_RUNTIME_DIR = '/data/kano_yq_runtime';
   const BOOT_FILE = '/sdcard/ufi_tools_boot.sh';
   const F50_FILES_DIR = '/data/data/com.minikano.f50_sms/files';
-  const KANO_INSTALL_TOOLBOX_DIR = '/data/kano_tproxy_tools';
-  const KANO_INSTALL_TOOLBOX_BIN = `${KANO_INSTALL_TOOLBOX_DIR}/bin`;
+  const KANO_INSTALL_TOOLBOX_BIN = '/data/kano_tproxy_tools/bin';
   const LOG_FILE = '/data/clash/Proxy/Clash.log';
   const DOWNLOAD_ZIP = '/data/kano_clash.zip';
   const DOWNLOAD_LOG = '/data/kano_mihomo_latest.dlog';
@@ -5277,40 +5272,21 @@ exit "$kano_task_rc"`;
 
   // ===== File and boot helpers =====
 
+  const configFile = path => ({ path, label: path.split('/').pop() });
   const configPackageBackupFiles = () => [
-    { label: 'config.yaml', path: CLASH_CONFIG },
-    { label: 'template.yaml', path: CLASH_TEMPLATE },
-    { label: 'template.base.yaml', path: CLASH_TEMPLATE_BASE },
-    { label: 'subscription_urls.txt', path: CLASH_SUB_URLS },
-    { label: 'override.js', path: CLASH_OVERRIDE_JS },
-    { label: 'rule_override.json', path: CLASH_RULE_OVERRIDE_JSON },
-    { label: 'rule_override_applied.json', path: CLASH_RULE_OVERRIDE_APPLIED_JSON },
-    { label: 'sub_rule_mode.conf', path: CLASH_SUB_RULE_MODE_FILE },
-    { label: 'sub_user_agent.conf', path: CLASH_SUB_USER_AGENT_FILE },
-    { label: 'config_source.conf', path: CLASH_CONFIG_SOURCE_FILE },
-    { label: 'options.conf', path: CLASH_POLICY_OPTIONS_FILE },
-    { label: 'mac_bypass.txt', path: CLASH_MAC_BYPASS_FILE },
-    { label: 'device_bypass.txt', path: CLASH_DEVICE_BYPASS_FILE, optional: true },
-    { label: 'ipv6_bypass_suffixes.txt', path: CLASH_IPV6_BYPASS_SUFFIXES_FILE, optional: true },
-    { label: 'device_notes.json', path: CLASH_DEVICE_NOTES_FILE, optional: true },
-    { label: 'direct_domain.list', path: CLASH_DIRECT_DOMAIN_FILE, optional: true },
-    { label: 'direct_ip.list', path: CLASH_DIRECT_IP_FILE, optional: true },
-    { label: 'proxy_domain.list', path: CLASH_PROXY_DOMAIN_FILE, optional: true },
-    { label: 'reject_domain.list', path: CLASH_REJECT_DOMAIN_FILE, optional: true },
+    ...[CLASH_CONFIG, CLASH_TEMPLATE, CLASH_TEMPLATE_BASE, CLASH_SUB_URLS, CLASH_OVERRIDE_JS,
+      CLASH_RULE_OVERRIDE_JSON, CLASH_RULE_OVERRIDE_APPLIED_JSON, CLASH_SUB_RULE_MODE_FILE,
+      CLASH_SUB_USER_AGENT_FILE, CLASH_CONFIG_SOURCE_FILE, CLASH_POLICY_OPTIONS_FILE, CLASH_MAC_BYPASS_FILE].map(configFile),
+    ...[CLASH_DEVICE_BYPASS_FILE, CLASH_IPV6_BYPASS_SUFFIXES_FILE, CLASH_DEVICE_NOTES_FILE,
+      CLASH_DIRECT_DOMAIN_FILE, CLASH_DIRECT_IP_FILE, CLASH_PROXY_DOMAIN_FILE, CLASH_REJECT_DOMAIN_FILE]
+      .map(path => ({ ...configFile(path), optional: true })),
   ];
 
   const editableLocalFiles = () => [
-    { label: 'config.yaml', path: CLASH_CONFIG, allowEmpty: false },
-    { label: 'subscription_urls.txt', path: CLASH_SUB_URLS, allowEmpty: true },
-    { label: 'template.yaml', path: CLASH_TEMPLATE, allowEmpty: false },
-    { label: 'template.base.yaml', path: CLASH_TEMPLATE_BASE, allowEmpty: false },
-    { label: 'override.js', path: CLASH_OVERRIDE_JS, allowEmpty: true },
-    { label: 'rule_override.json', path: CLASH_RULE_OVERRIDE_JSON, allowEmpty: true },
-    { label: 'rule_override_applied.json', path: CLASH_RULE_OVERRIDE_APPLIED_JSON, allowEmpty: true },
-    { label: 'sub_rule_mode.conf', path: CLASH_SUB_RULE_MODE_FILE, allowEmpty: true },
-    { label: 'options.conf', path: CLASH_POLICY_OPTIONS_FILE, allowEmpty: true },
-    { label: 'config_source.conf', path: CLASH_CONFIG_SOURCE_FILE, allowEmpty: true },
-  ];
+    CLASH_CONFIG, CLASH_SUB_URLS, CLASH_TEMPLATE, CLASH_TEMPLATE_BASE, CLASH_OVERRIDE_JS,
+    CLASH_RULE_OVERRIDE_JSON, CLASH_RULE_OVERRIDE_APPLIED_JSON, CLASH_SUB_RULE_MODE_FILE,
+    CLASH_POLICY_OPTIONS_FILE, CLASH_CONFIG_SOURCE_FILE,
+  ].map(path => ({ ...configFile(path), allowEmpty: !path.endsWith('.yaml') }));
 
   const findEditableLocalFile = (path = '') =>
     editableLocalFiles().find((fileInfo) => fileInfo.path == path) || null;
@@ -9100,36 +9076,6 @@ find_runtime_pid() {
 
   const removePluginOwnedArtifactsCmd = () => `(
   cleanup_rc=0
-  for artifact in \
-    ${shellQuote(KANO_SUBSCRIPTION_RAW)} ${shellQuote(KANO_SUBSCRIPTION_YAML)} \
-    ${shellQuote(KANO_SUBSCRIPTION_MODE_CHECK)} ${shellQuote(KANO_TEMPLATE_WRITE_CHECK)} \
-    ${shellQuote(KANO_TEMPLATE_FLOW_DEBUG)} ${shellQuote(DOWNLOAD_ZIP)} ${shellQuote(DOWNLOAD_LOG)} \
-    ${shellQuote(DOWNLOAD_SOURCE_FILE)} ${shellQuote(LOG_FILE)} \
-    /data/kano_policy_boot.log /data/kano_policy_boot.previous.log \
-    /data/kano_clash_config_test.log /data/kano_clash_start.log \
-    /data/kano_clash_repair_zip_test.out /data/kano_clash_repair_unzip.out /data/kano_clash_repair_config.err \
-    /data/kano_yq_expression_smoke.err /data/kano_yq_repair.zip \
-    /data/kano_template_node_check.err /data/kano_template_upload_check.err \
-    /data/kano_clash_zip_test.out /data/kano_clash_unzip.out /data/kano_policy_script_check.out \
-    /data/kano_config_package_archive_test.out /data/kano_config_package_archive_list.out /data/kano_config_package_yaml_test.out \
-    /data/kano_runtime_landed_check.err /data/kano_yaml_after_override.yaml /data/kano_ui_rules_patch.yaml \
-    /data/mm_uninstall_backup.err       /data/kano_yq_repair.zip.new.* /data/kano_clash.zip.new.* /data/kano_mihomo_latest.dlog.verify \
-    /data/kano_mihomo_api_*.out /data/kano_mihomo_api_*.err /data/kano_ui_rules_*.txt \
-    /data/kano_helper_bundled_* /data/kano_helper_gitee_* \
-    /data/kano_clash_install.* /data/kano_clash_repair.* /data/kano_clash_user_backup.* \
-    /data/clash.before_install.* /data/clash.before_repair.* /data/clash.failed_repair.* \
-    /data/kano_policy_save.* /data/kano_sub_persist.* /data/kano_template_upload_* \
-    /data/kano_subscription_save_* /data/kano_network_save_* /data/kano_subscription_urls_before_template_* \
-    /data/kano_config_package_[0-9]* /data/kano_config_package_restore_* \
-    ${shellQuote(KANO_YQ_RUNTIME_DIR)} ${shellQuote(KANO_INSTALL_TOOLBOX_DIR)}; do
-    [ -e "$artifact" ] || [ -L "$artifact" ] || continue
-    rm -rf "$artifact" || cleanup_rc=1
-    if [ -e "$artifact" ] || [ -L "$artifact" ]; then
-      printf 'UNINSTALL_ARTIFACT_REMAINS:%s\\n' "$artifact"
-      cleanup_rc=1
-    fi
-  done
-  # Never remove the shared UFI upload directory or another plugin's boot entries.
   for lock in /dev/kano_boot_write.lock /dev/kano_clash_boot.lock /dev/kano_policy_apply.lock; do
     [ -d "$lock" ] || continue
     owner="$(cat "$lock/pid" 2>/dev/null)"
@@ -10120,26 +10066,27 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
 
 
 
-  const btn_enabled = document.createElement('button');
-  btn_enabled.classList.add('btn');
-  btn_enabled.textContent = '在线安装/更新';
+  const createActionButton = (label, ...classes) => {
+    const button = document.createElement('button');
+    button.classList.add('btn', ...classes);
+    button.textContent = label;
+    return button;
+  };
+
+  const btn_enabled = createActionButton('在线安装/更新');
   btn_enabled.onclick = async () => {
     setButtonBusy(btn_enabled, true, '安装中…');
     try { return await installF50PackageFromNetwork(); }
     finally { setButtonBusy(btn_enabled, false); }
   };
-  const localPackageBtn = document.createElement('button');
-  localPackageBtn.classList.add('btn');
-  localPackageBtn.textContent = '导入组件包';
+  const localPackageBtn = createActionButton('导入组件包');
   localPackageBtn.onclick = chooseF50Package;
   // 上个页面没跑完就消失了，设备端可能还在装：先给个提示，别让人以为是没装过。
   const pendingOperation = readF50OperationInFlight();
   if (pendingOperation) {
     createToast(`上次${escapeHtml(pendingOperation.label)}（${new Date(pendingOperation.at).toLocaleTimeString()} 开始）可能仍在设备上执行；请先在“状态与日志”确认设备空闲，再开始新的操作。`, 'yellow', 12000);
   }
-  const btn_disabled = document.createElement('button');
-  btn_disabled.classList.add('btn', 'kano-danger');
-  btn_disabled.textContent = '卸载插件';
+  const btn_disabled = createActionButton('卸载插件', 'kano-danger');
 
 btn_disabled.onclick = async () => {
   if (!(await confirmF50OperationNotInFlight(btn_disabled))) return;
@@ -11346,9 +11293,7 @@ exit 1`, 10000);
 };
   const restartClashOk = async options => (await restartClash(options)).ok;
 
-  const btn_restart = document.createElement('button');
-  btn_restart.classList.add('btn');
-  btn_restart.textContent = '重启核心';
+  const btn_restart = createActionButton('重启核心');
   btn_restart.onclick = async () => {
     await runCriticalOperation('重启核心', async () => {
       setButtonBusy(btn_restart, true, '重启中…');
@@ -11732,9 +11677,7 @@ EOF_F50_RESTORE_MEMBERS
   };
 
 
-  const stopBtn = document.createElement('button');
-  stopBtn.classList.add('btn');
-  stopBtn.textContent = '停止核心';
+  const stopBtn = createActionButton('停止核心');
   stopBtn.onclick = async () => {
     await runCriticalOperation('停止核心', async () => {
       setButtonBusy(stopBtn, true, '停止中…');
@@ -11746,9 +11689,7 @@ EOF_F50_RESTORE_MEMBERS
     });
   };
 
-  const backupBtn = document.createElement('button');
-  backupBtn.classList.add('btn');
-  backupBtn.textContent = '导出配置包';
+  const backupBtn = createActionButton('导出配置包');
   backupBtn.onclick = async () => {
     if (!(await ensureReady({ readOnly: true }))) return;
     const operationToken = acquireCriticalOperation('导出配置包');
@@ -12059,21 +12000,15 @@ EOF_F50_RESTORE_MEMBERS
       }
     };
 
-    const refresh = document.createElement('button');
-    refresh.classList.add('btn');
-    refresh.textContent = '刷新面板';
+    const refresh = createActionButton('刷新面板');
     refresh.onclick = async () => refreshPanel();
 
-    webPanelToggleBtn = document.createElement('button');
-    webPanelToggleBtn.classList.add('btn');
-    webPanelToggleBtn.textContent = isWebPanelVisible() ? '隐藏面板' : '显示面板';
+    webPanelToggleBtn = createActionButton(isWebPanelVisible() ? '隐藏面板' : '显示面板');
     webPanelToggleBtn.onclick = async () => {
       await setWebPanelVisible(!isWebPanelVisible(), { load: true });
     };
 
-    const open = document.createElement('button');
-    open.classList.add('btn');
-    open.textContent = '打开新窗口';
+    const open = createActionButton('打开新窗口');
     open.onclick = async () => {
       const url = zashboardPanelUrl;
       const panelWindow = window.open(url || 'about:blank', '_blank');
@@ -12097,9 +12032,7 @@ EOF_F50_RESTORE_MEMBERS
       }
     };
 
-    const controllerSettingsBtn = document.createElement('button');
-    controllerSettingsBtn.classList.add('btn');
-    controllerSettingsBtn.textContent = '面板连接';
+    const controllerSettingsBtn = createActionButton('面板连接');
     controllerSettingsBtn.onclick = async () => {
       if (!(await ensureAdvanced())) return;
       await showControllerSettingsDialog({
@@ -12111,10 +12044,8 @@ EOF_F50_RESTORE_MEMBERS
       });
     };
 
-    const boot_on = document.createElement('button');
+    const boot_on = createActionButton('开机自启');
     boot_on.id = 'clash_boot_on';
-    boot_on.classList.add('btn');
-    boot_on.textContent = '开机自启';
     boot_on.style.background = '';
     const applyBootButtonState = (state) => {
       const status = state && state.state || 'disabled';
@@ -12159,9 +12090,7 @@ EOF_F50_RESTORE_MEMBERS
       .catch((error) => console.error('[KANO] 开机自启状态检查失败:', error));
     refreshBootButtonState();
 
-    const showLogBtn = document.createElement('button');
-    showLogBtn.classList.add('btn');
-    showLogBtn.textContent = '状态与日志';
+    const showLogBtn = createActionButton('状态与日志');
     showLogBtn.onclick = async () => {
       if (lastInstallDiagnostic && !lastInstallDiagnostic.ok) {
         lastInstallDiagnostic.viewed = true;
@@ -12177,9 +12106,7 @@ EOF_F50_RESTORE_MEMBERS
       }
     };
 
-    const userAgentBtn = document.createElement('button');
-    userAgentBtn.classList.add('btn');
-    userAgentBtn.textContent = '订阅 User-Agent';
+    const userAgentBtn = createActionButton('订阅 User-Agent');
     userAgentBtn.onclick = async () => {
       let currentValue;
       try {
@@ -12234,9 +12161,7 @@ EOF_F50_RESTORE_MEMBERS
       };
     };
 
-    const rescueBtn = document.createElement('button');
-    rescueBtn.classList.add('btn', 'kano-danger');
-    rescueBtn.textContent = '恢复网络';
+    const rescueBtn = createActionButton('恢复网络', 'kano-danger');
     rescueBtn.onclick = async () => {
       if (!(await ensureAdvanced())) return;
       const confirmed = await askConfirm(
@@ -12258,9 +12183,7 @@ EOF_F50_RESTORE_MEMBERS
       }
     };
 
-    const clearCacheBtn = document.createElement('button');
-    clearCacheBtn.classList.add('btn');
-    clearCacheBtn.textContent = '清理缓存';
+    const clearCacheBtn = createActionButton('清理缓存');
     clearCacheBtn.onclick = async () => {
       if (!(await ensureAdvanced())) return;
       const confirmed = await askConfirm(
@@ -13562,9 +13485,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
       await loadSelected();
     };
 
-    const editBtn = document.createElement('button');
-    editBtn.classList.add('btn');
-    editBtn.textContent = '配置文件';
+    const editBtn = createActionButton('配置文件');
     editBtn.onclick = async () => {
       try {
         if (!(await ensureReady({ readOnly: true }))) return;
@@ -13951,9 +13872,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
     };
 
     // 创建订阅链接按钮
-    const subBtn = document.createElement('button');
-    subBtn.classList.add('btn');
-    subBtn.textContent = '订阅设置';
+    const subBtn = createActionButton('订阅设置');
     subBtn.onclick = async () => {
   return runCriticalOperation('读取订阅设置', async () => {
     if (!(await ensureReady({ readOnly: true }))) return false;
@@ -13962,9 +13881,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
   });
 };
 
-    const updateSubBtn = document.createElement('button');
-    updateSubBtn.classList.add('btn');
-    updateSubBtn.textContent = '更新订阅';
+    const updateSubBtn = createActionButton('更新订阅');
     updateSubBtn.onclick = async () => {
       const operationToken = acquireCriticalOperation('更新订阅');
       if (!operationToken) return;
@@ -14420,9 +14337,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
       render();
     };
 
-    const templateOverrideBtn = document.createElement('button');
-    templateOverrideBtn.classList.add('btn');
-    templateOverrideBtn.textContent = '配置与规则';
+    const templateOverrideBtn = createActionButton('配置与规则');
     templateOverrideBtn.onclick = async () => {
       let ruleOverride, jsOverrideSaved;
       try {
@@ -14501,9 +14416,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
       };
     };
 
-    const policyToolsBtn = document.createElement('button');
-    policyToolsBtn.classList.add('btn');
-    policyToolsBtn.textContent = '网络设置';
+    const policyToolsBtn = createActionButton('网络设置');
     policyToolsBtn.onclick = async () => {
       try {
         if (!(await ensureReady({ readOnly: true }))) return;
@@ -14513,9 +14426,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
       }
     };
 
-    const quickRunBtn = document.createElement('button');
-    quickRunBtn.classList.add('btn');
-    quickRunBtn.textContent = '安装/启动';
+    const quickRunBtn = createActionButton('安装/启动');
     quickRunBtn.onclick = async () => {
       if (!(await ensureAdvanced())) return false;
       setButtonBusy(quickRunBtn, true, '处理中…');

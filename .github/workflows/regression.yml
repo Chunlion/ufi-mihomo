@@ -56,5 +56,7 @@ jobs:
             unshare --net sh -c 'ip link set lo up; exec node scripts/verify_plugin.js'
       - name: Verify delivery packages
         run: |
+          npm install --no-save --no-package-lock esbuild
+          node scripts/compact_plugin.js --release
           node scripts/report_plugin.js
           python3 scripts/package_plugin.py

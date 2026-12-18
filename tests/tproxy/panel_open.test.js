@@ -48,7 +48,8 @@ test('panel settings open without subscription backend checks and retain access 
   for (const allowed of [true, false]) {
     let accessChecks = 0, opened = 0;
     const button = { classList: { add() {} } };
-    const click = vm.runInNewContext(slice('    const controllerSettingsBtn =', '    const boot_on =')
+    const click = vm.runInNewContext(slice('  const createActionButton =', '  const btn_enabled =')
+      + slice('    const controllerSettingsBtn =', '    const boot_on =')
       + '\ncontrollerSettingsBtn.onclick', {
       document: { createElement: () => button },
       ensureAdvanced: async () => { accessChecks++; return allowed; },
@@ -56,6 +57,7 @@ test('panel settings open without subscription backend checks and retain access 
       showControllerSettingsDialog: async () => { opened++; },
     });
     await click();
+    assert.equal(button.textContent, '面板连接');
     assert.equal(accessChecks, 1);
     assert.equal(opened, Number(allowed));
   }

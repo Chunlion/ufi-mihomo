@@ -16,13 +16,13 @@ const native = read('gist-sync/native/normalize.go');
 const reference = read('tests/gist-sync/baseline-normalizer.js');
 
 // JS 侧直接执行常量段拿真实数组，避免正则漏判别名（CONTROLLED_DNS_KEYS = F50_ORIGINAL_DNS_KEYS）
-// 和多行定义（F50_RESTORE_EXCLUDED_KEYS）。PROFILE_DELTA 只是为了那行 F50_ORIGINAL_TUN_KEYS 可执行。
+// 和多行定义（F50_RESTORE_EXCLUDED_KEYS）。
 function pluginConstants() {
   const from = plugin.indexOf('const F50_ORIGINAL_MANAGED_KEYS');
   const to = plugin.indexOf('function buildF50EmergencyScript', from);
   assert.ok(from > 0 && to > from, '插件受控键常量段缺失');
   const tail = ';({tun:CONTROLLED_TUN_KEYS,dns:CONTROLLED_DNS_KEYS,top:CONTROLLED_TOP_KEYS,excluded:F50_RESTORE_EXCLUDED_KEYS})';
-  return vm.runInNewContext(`const PROFILE_DELTA={tproxy4:{tun:{}}};\n${plugin.slice(from, to)}${tail}`);
+  return vm.runInNewContext(plugin.slice(from, to) + tail);
 }
 const constants = pluginConstants();
 const sorted = (values) => [...new Set(values)].sort();

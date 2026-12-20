@@ -216,9 +216,25 @@ test('optional snapshot failure falls back to the config file probe', async () =
   assert.doesNotMatch(h.dialogs[0].html, /配置文件：helper unavailable/);
 });
 
+test('config diagnostics reuse Service metadata and only probe older components once', async () => {
+  let status = { configExists: true, configSize: 2048 }, calls = 0;
+  const read = vm.runInNewContext(
+    slice('  let binarySnapshotCache =', '  const providerNameFor =') + 'readBinarySnapshot', {
+      readStatusSnapshot: async () => status, shellQuote: JSON.stringify, KANO_HELPER_PATH: '/fixture/helper',
+      CLASH_CONFIG: '/fixture/config', CLASH_POLICY_OPTIONS_FILE: '/fixture/options',
+      runShellWithRoot: async () => { calls++; throw new Error('missing helper'); },
+    });
+  assert.equal((await read()).configSize, 2048);
+  status = { configExists: false, configSize: 0 };
+  assert.equal((await read()).configExists, false);
+  assert.equal(calls, 0);
+  status = {};
+  assert.equal(await read(), null);
+  assert.equal(await read(), null);
+  assert.equal(calls, 1);
+});
+
 test('a throwing helper probe reads as unavailable, so the negative cache still applies', async () => {
-  // 只读通道失败若直接冒泡，readBinarySnapshot 就设不了 binarySnapshotUnavailableUntil，
-  // 每次开诊断都会为一个不存在的 helper 多跑一次 shell。
   const api = vm.runInNewContext(
     slice('  const runBinaryHelperJson =', '  const readBinarySnapshot =') + '\n({run: runBinaryHelperJson})',
     { shellQuote: value => `'${value}'`, KANO_HELPER_PATH: '/data/clash/Tools/f50-helper', parseBinaryHelperJsonOutput: () => ({ ok: true }) },

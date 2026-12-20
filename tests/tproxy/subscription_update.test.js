@@ -41,7 +41,7 @@ for (const configSource of ['uploaded_config', 'subscription_original']) {
         ensureCompatBackend: async () => true,
         f50GistManaged: async () => null,
         readConfigSource: async () => configSource,
-        readCurrentSubRuleMode: async () => 'original',
+        readSubscriptionFile: async () => ({ stored: sources, mode: 'original' }),
         readSavedSubConvertMode: async () => 'local',
         readCurrentSubSources: async () => sources,
         normalizeSubSourceList: (value) => value,
@@ -73,7 +73,7 @@ test('uploaded config in template mode only refreshes its providers', async () =
     operationStage() {},
     operationFinish: (ok) => assert.equal(ok, true),
     ensureReady: async () => true,
-    readCurrentSubRuleMode: async () => 'template',
+    readSubscriptionFile: async () => { throw new Error('custom providers do not use saved subscriptions'); },
     readConfigSource: async () => 'uploaded_config',
     readCurrentSubSources: async () => { throw new Error('custom providers do not use saved subscriptions'); },
     updateSubProviders: async (sources) => {

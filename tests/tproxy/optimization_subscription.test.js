@@ -44,9 +44,8 @@ for (const convertMode of ['provider', 'local']) for (const saved of [true, fals
   test(`applying the subscription template uses the save transaction / ${convertMode} / ${saved}`, async () => {
     const calls = [], stored = [...sources, { url: 'https://disabled.example/sub', enabled: false }];
     const apply = subscriptionApi(slice('const overwriteConfigByTemplate = async', 'const readEditableLocalFile = async') + 'overwriteConfigByTemplate', {
-      readConfigSource: async () => 'template.yaml', readCurrentSubSources: async () => stored,
-      readCurrentSubRuleMode: async () => 'template',
-      runShellWithRoot: async () => ({ success: true, content: '# KANO_SUB_CONVERT_MODE=' + convertMode + '\n' }),
+      readConfigSource: async () => 'template.yaml',
+      readSubscriptionFile: async () => ({ stored, mode: 'template', text: '# KANO_SUB_CONVERT_MODE=' + convertMode + '\n' }),
       inspectConfigNodeSource: async () => ({ ok: true, source: 'saved_subscription' }),
       hasUserTemplateYaml: async () => true, askConfirm: async () => true,
       saveSubSources: async (...args) => { calls.push(plain(args)); return saved; },
@@ -333,8 +332,8 @@ for (const configSource of ['uploaded_config', 'template.yaml', 'subscription_or
     const refresh = run('let refreshSubscriptionAfterRestore;'
       + slice('refreshSubscriptionAfterRestore = async', 'const updateSubProviders = async') + 'refreshSubscriptionAfterRestore', {
       ...subContext,
-      readCurrentSubSources: async () => sources,
-      readCurrentSubRuleMode: async () => mode, readSavedSubConvertMode: async () => 'local',
+      readSubscriptionFile: async () => ({ stored: sources, mode }), readSavedSubConvertMode: async () => 'local',
+      normalizeSubSourceList: items => items,
       readConfigSource: async () => configSource,
       updateSubProviders: async (...args) => { calls.push(plain(args)); return true; },
       forceUpdateProvidersFromConfig: async () => { throw new Error('restore must not bypass subscription downloads'); },
@@ -521,7 +520,9 @@ function saveCase({ failAt = '', running = true, fresh = false, fallback = false
   const api = subscriptionApi(extra, {
     ...constants, BOOT_FILE: boot, activeCriticalOperation: null, createRandomString: () => 'fixture',
     validateLocalSubscriptionUrl: () => ({ ok: true }),
-    readCurrentSubSources: async () => stored, readConfigSource: async () => legacy ? 'subscription_original' : custom ? 'uploaded_config' : 'template.yaml',
+    readCurrentSubSources: async () => stored,
+    readSubscriptionFile: async () => ({ stored, mode: legacy ? 'original' : 'template' }),
+    readConfigSource: async () => legacy ? 'subscription_original' : custom ? 'uploaded_config' : 'template.yaml',
     readCurrentSubRuleMode: async () => legacy ? 'original' : 'template',
     inspectConfigNodeSource: async () => ({ ok: true, source: 'saved_subscription' }),
     hasUserTemplateYaml: async () => true, askConfirm: async () => true,
@@ -743,6 +744,22 @@ for (const options of [{ legacy: true }, { legacy: true, migrateLegacy: true },
   });
 }
 
+test('subscription rows and both mode headers come from one file read', async () => {
+  let reads = 0;
+  const api = subscriptionApi(slice('const readCurrentSubSources = async', 'const saveSubSources =')
+    + '({ readSubscriptionFile, readSavedSubConvertMode })', {
+    runShellWithRoot: async () => {
+      reads++;
+      return { success: true, content: '# KANO_SUB_RULE_MODE=original\n# KANO_SUB_CONVERT_MODE=local\nhttps://one.example/sub\n' };
+    },
+  });
+  const { stored, mode, text } = await api.readSubscriptionFile();
+  assert.equal(stored.length, 1);
+  assert.equal(mode, 'original');
+  assert.equal(await api.readSavedSubConvertMode(text), 'local');
+  assert.equal(reads, 1);
+});
+
 for (const mode of ['original', 'template']) test(`a saved ${mode} header with no URLs prevents migration from retained providers`, async () => {
   const read = subscriptionApi(slice('const readCurrentSubSources = async', 'const saveSubSources =') + 'readCurrentSubSources', {
     runShellWithRoot: async () => ({ success: true, content: `# KANO_SUB_RULE_MODE=${mode}\r\n` }),
@@ -785,7 +802,7 @@ for (const options of [{ disabled: true }, { custom: true }, { running: false },
 test('applying an embedded template regenerates from the base before copying it to runtime', async () => {
   const calls = [];
   const apply = subscriptionApi(slice('const overwriteConfigByTemplate = async', 'const readEditableLocalFile = async') + 'overwriteConfigByTemplate', {
-    readConfigSource: async () => 'template.yaml', readCurrentSubSources: async () => [],
+    readConfigSource: async () => 'template.yaml', readSubscriptionFile: async () => ({ stored: [], mode: 'template', text: '' }),
     runShellWithRoot: async () => { calls.push('copy'); return { success: true, content: '' }; },
     inspectConfigNodeSource: async () => ({ ok: true, source: 'template_embedded' }),
     hasUserTemplateYaml: async () => true,

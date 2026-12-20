@@ -4328,9 +4328,6 @@ echo NETWORK_SETTINGS_RESTORED`, 20000);
     statusSnapshotGeneration++;
     statusSnapshotCache = null;
     statusSnapshotPromise = null;
-    controllerInfoCache = null;
-    controllerInfoCacheExpiresAt = 0;
-    controllerInfoLoadPromise = null;
     zashboardPanelUrl = '';
     panelLoadPromise = null;
   }
@@ -4369,7 +4366,7 @@ exit 0`;
         value = JSON.parse(line.slice('F50_SNAPSHOT='.length));
         if (typeof value.corePid !== 'string' || typeof value.apiOk !== 'boolean') throw new Error('Invalid runtime snapshot');
       } else if (r?.success && text.includes('F50_SNAPSHOT_FALLBACK=1')) {
-        const fields = Object.fromEntries(text.split(/\r?\n/).filter(l => l.includes('=')).map(l => {const i=l.indexOf('=');return [l.slice(0,i),l.slice(i+1)];}));
+        const fields = parseKeyValueOutput(text);
         value = {corePid: fields.F50_CORE_PID || '', apiOk: false, processReadStatus: 'ok',
           configReadStatus: fields.F50_INSTALL_STATE === 'missing' ? 'missing' : 'unavailable',
           installState: fields.F50_INSTALL_STATE, trafficMode: 'unknown',
@@ -4543,9 +4540,6 @@ exit "$delete_rc"
   const SUB_CONVERT_MODE_LOCAL = 'local';
   const SUB_DISABLED_MARKER = '# KANO_SUB_DISABLED ';
   const KANO_PROVIDER_USER_AGENT = 'clash.meta';
-  // Controller settings and the helper snapshot are shared by several widgets during panel refresh.
-  // Explicit actions still request a fresh value after they change the configuration.
-  const CONTROLLER_INFO_CACHE_TTL = 1500;
   const ADVANCED_ACCESS_CACHE_TTL = 30 * 1000;
   const ADVANCED_ACCESS_FAILURE_CACHE_TTL = 2 * 1000;
   const KANO_HELPER_PATH = `${CLASH_DIR}/Tools/kano-f50-helper`;
@@ -5896,89 +5890,50 @@ exit "$kano_task_rc"`;
     });
 
   let binarySnapshotCache = null;
-  let binarySnapshotExpiresAt = 0;
-  let binarySnapshotLoadPromise = null;
-  let binarySnapshotUnavailableUntil = 0;
 
   const parseBinaryHelperJsonOutput = (content = '') => {
     const text = String(content || '').trim();
-    if (!text) return null;
-    const candidates = [text, ...text.split('\n').map((line) => line.trim()).filter(Boolean).reverse()];
-    for (const candidate of candidates) {
-      const attempts = [candidate];
-      const firstBrace = candidate.indexOf('{');
-      const lastBrace = candidate.lastIndexOf('}');
-      if (firstBrace >= 0 && lastBrace > firstBrace) {
-        const sliced = candidate.slice(firstBrace, lastBrace + 1);
-        if (sliced != candidate) attempts.push(sliced);
-      }
-      for (const attempt of attempts) {
-        try {
-          const value = JSON.parse(attempt);
-          if (value && typeof value == 'object' && value.ok === true) return value;
-        } catch (_) {}
-      }
+    // 兼容多行 JSON 以及宿主在输出首尾附加的提示。
+    for (const line of [text, ...text.split('\n').reverse()]) {
+      const start = line.indexOf('{'), end = line.lastIndexOf('}');
+      if (start < 0 || end <= start) continue;
+      try {
+        const value = JSON.parse(line.slice(start, end + 1));
+        if (value?.ok === true) return value;
+      } catch (_) {}
     }
     return null;
   };
 
   const runBinaryHelperJson = async (command, args = [], timeout = 15 * 1000, run = runShellWithRoot) => {
-    const commandArgs = [command, ...args].map((value) => shellQuote(String(value))).join(' ');
-    let res;
-    // 只读探测通道失败时按「helper 不可用」处理：异常若直接冒泡，readBinarySnapshot 就设不了
-    // 负缓存，每次开诊断都会为一个不存在的 helper 多跑一次 shell。
+    const helper = shellQuote(KANO_HELPER_PATH);
+    const commandArgs = [command, ...args].map(shellQuote).join(' ');
     try {
-      res = await run(
-        `[ -x ${shellQuote(KANO_HELPER_PATH)} ] || exit 127; ${shellQuote(KANO_HELPER_PATH)} ${commandArgs}`,
-        timeout,
-      );
+      const res = await run(`[ -x ${helper} ] || exit 127; ${helper} ${commandArgs}`, timeout);
+      return res.success ? parseBinaryHelperJsonOutput(res.content) : null;
     } catch (_) {
       return null;
     }
-    if (!res.success) return null;
-    return parseBinaryHelperJsonOutput(res.content || '');
   };
-
 
   const readBinarySnapshot = async ({ fresh = false, run = runShellWithRoot } = {}) => {
-    const now = Date.now();
-    if (!fresh && binarySnapshotCache && binarySnapshotExpiresAt > now) return binarySnapshotCache;
-    // Missing/failed optional helper is negative-cached briefly so a clean install does not
-    // spawn repeated root-shell probes while several status widgets initialize together.
-    if (!fresh && binarySnapshotUnavailableUntil > now) return null;
-    if (!fresh && binarySnapshotLoadPromise) return binarySnapshotLoadPromise;
-    const loadPromise = runBinaryHelperJson('snapshot', [
-      '--config', CLASH_CONFIG,
-      '--options', CLASH_POLICY_OPTIONS_FILE,
-    ], 15 * 1000, run);
-    binarySnapshotLoadPromise = loadPromise;
-    try {
-      const snapshot = await loadPromise;
-      if (binarySnapshotLoadPromise != loadPromise) return snapshot;
-      if (snapshot) {
-        binarySnapshotCache = snapshot;
-        binarySnapshotExpiresAt = Date.now() + KANO_HELPER_SNAPSHOT_TTL;
-        binarySnapshotUnavailableUntil = 0;
-      } else if (!fresh) {
-        binarySnapshotUnavailableUntil = Date.now() + 5000;
-      }
-      return snapshot;
-    } finally {
-      if (binarySnapshotLoadPromise == loadPromise) binarySnapshotLoadPromise = null;
+    const status = await readStatusSnapshot({ fresh }).catch(() => null);
+    if (typeof status?.configExists === 'boolean' && Number.isFinite(status.configSize)) {
+      return { configExists: status.configExists, configSize: status.configSize };
     }
+    // 旧 Service 缺少文件信息时才单独探测。缓存进行中的请求，失败后 5 秒内不重复探测。
+    if (!fresh && binarySnapshotCache?.expires > Date.now()) return binarySnapshotCache.pending;
+    const pending = runBinaryHelperJson('snapshot', [
+      '--config', CLASH_CONFIG, '--options', CLASH_POLICY_OPTIONS_FILE,
+    ], 15000, run);
+    const entry = { pending, expires: Infinity };
+    binarySnapshotCache = entry;
+    const snapshot = await pending;
+    entry.expires = Date.now() + (snapshot ? KANO_HELPER_SNAPSHOT_TTL : 5000);
+    return snapshot;
   };
 
-  const invalidateBinarySnapshot = () => {
-    binarySnapshotCache = null;
-    binarySnapshotExpiresAt = 0;
-    binarySnapshotLoadPromise = null;
-    binarySnapshotUnavailableUntil = 0;
-  };
-
-
-
-
-
+  const invalidateBinarySnapshot = () => { binarySnapshotCache = null; };
 
   const providerNameFor = (index = 0) => `Provider${index + 1}`;
   let subscriptionPreferences = null;
@@ -6108,13 +6063,16 @@ exit "$kano_task_rc"`;
     return normalizeSubConvertModeValue(match ? match[1] : '');
   };
 
-  const readSavedSubConvertMode = async () => {
-    const res = await hostRunShellWithRoot.call(globalThis, `
-      if [ -f ${shellQuote(CLASH_SUB_URLS)} ]; then cat ${shellQuote(CLASH_SUB_URLS)} || exit 1; fi
-      if [ -s ${shellQuote(CLASH_CONFIG)} ]; then printf '\\nKANO_CONFIG_PRESENT=1\\n'; fi
-    `, 10 * 1000).then(f50ShellReply);
-    if (!res.success) throw new Error('读取订阅转换模式失败，未修改配置');
-    const text = String(res.content || '');
+  const subFileCmd = (reader = 'timeout 5s cat') => `
+    if [ -f ${shellQuote(CLASH_SUB_URLS)} ]; then ${reader} ${shellQuote(CLASH_SUB_URLS)} || exit 1; fi
+    if [ -s ${shellQuote(CLASH_CONFIG)} ]; then printf '\\nKANO_CONFIG_PRESENT=1\\n'; fi`;
+
+  const readSavedSubConvertMode = async (text) => {
+    if (text === undefined) {
+      const res = await hostRunShellWithRoot.call(globalThis, subFileCmd('cat'), 10000).then(f50ShellReply);
+      if (!res.success) throw new Error('读取订阅转换模式失败，未修改配置');
+      text = String(res.content || '');
+    }
     const match = text.match(/^# KANO_SUB_CONVERT_MODE=(provider|local)\s*$/im);
     if (match) return normalizeSubConvertModeValue(match[1]);
     if (!/^KANO_CONFIG_PRESENT=1$/m.test(text)) return SUB_CONVERT_MODE_PROVIDER;
@@ -6274,9 +6232,7 @@ ${transactionFilesCmd(paths, action, 'exit 1')}`;
   
 
   const readSavedSubSourcesForTemplate = async () => {
-    const res = await runShellWithRoot(`
-        if [ -f ${shellQuote(CLASH_SUB_URLS)} ]; then timeout 5s cat ${shellQuote(CLASH_SUB_URLS)}; fi
-        `);
+    const res = await runShellWithRoot(subFileCmd());
     return res.success ? enabledSubSources(parseStoredSubSourcesFromText(res.content || '')) : [];
   };
 
@@ -7802,36 +7758,11 @@ KANO_WRITE_CHECK_EOF
     }
   };
 
-  let controllerInfoCache = null;
-  let controllerInfoCacheExpiresAt = 0;
-  let controllerInfoLoadPromise = null;
-
-  const readControllerInfo = async ({ fresh = false } = {}) => {
+  const buildControllerInfo = async ({ fresh = false } = {}) => {
     const data = await readStatusSnapshot({ fresh });
     const controller = data.externalController || `127.0.0.1:${F50_PORTS.controller}`;
     return { ...normalizeController(controller), externalController: controller, secret: data.secret || '', secretSet: !!data.secret,
       usingFallbackController: !data.externalController, usingFallbackSecret: !data.secret, configSource: data.externalController ? 'config' : 'controller_fallback' };
-  };
-
-  const buildControllerInfo = async ({ fresh = false } = {}) => {
-    const now = Date.now();
-    if (!fresh && controllerInfoCache && controllerInfoCacheExpiresAt > now) {
-      return controllerInfoCache;
-    }
-    if (controllerInfoLoadPromise) return controllerInfoLoadPromise;
-
-    const loadPromise = readControllerInfo({ fresh });
-    controllerInfoLoadPromise = loadPromise;
-    try {
-      const info = await loadPromise;
-      if (controllerInfoLoadPromise == loadPromise) {
-        controllerInfoCache = info;
-        controllerInfoCacheExpiresAt = Date.now() + CONTROLLER_INFO_CACHE_TTL;
-      }
-      return info;
-    } finally {
-      if (controllerInfoLoadPromise == loadPromise) controllerInfoLoadPromise = null;
-    }
   };
 
   const invalidateControllerInfo = () => {
@@ -9596,23 +9527,15 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
       const pidPromise = getCorePid();
       const runtimeStatePromise = settle('运行状态', checkInstallState({ fresh: true, run: probeShell }), { state: 'unknown', message: '读取失败' });
       const bootStatePromise = inspectBootIntegration(probeShell);
-      const configPromise = readBinarySnapshot({ run: probeShell }).catch(() => null).then((snapshot) => {
-        if (snapshot) {
-          return {
-            success: true,
-            content: `exists=${snapshot.configExists === true ? 1 : 0}\nsize=${Number(snapshot.configSize) || 0}`,
-          };
-        }
-        return probeShell(`
+      const configPromise = readBinarySnapshot({ run: probeShell }).catch(() => null).then(async (snapshot) => {
+        if (snapshot) return snapshot;
+        const res = await probeShell(`
           if [ -f ${shellQuote(CLASH_CONFIG)} ]; then
-            size="$(wc -c < ${shellQuote(CLASH_CONFIG)} 2>/dev/null | tr -d ' ')"
             echo "exists=1"
-            echo "size=\${size:-0}"
-          else
-            echo "exists=0"
-            echo "size=0"
-          fi
-          `);
+            echo "size=$(wc -c < ${shellQuote(CLASH_CONFIG)} 2>/dev/null)"
+          fi`);
+        const output = String(res.content || '');
+        return { configExists: /^exists=1$/m.test(output), configSize: Number(output.match(/^size=\s*(\d+)/m)?.[1] || 0) };
       });
       const processPromise = pidPromise.then((pid) => probeShell(`
         PID=${shellQuote(String(pid || ''))}
@@ -9720,7 +9643,7 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
         pid,
         controllerInfo,
         policyState,
-        configRes,
+        { configExists, configSize },
         processRes,
         versionRes,
         connectionsRes,
@@ -9734,7 +9657,7 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
           raw: '', apiBase: '未读取', externalController: '', secretSet: false, usingFallbackController: false,
         }),
         settle('网络设置', readPolicyState(probeShell), { options: {} }),
-        settle('配置文件', configPromise, { success: false, content: '' }),
+        settle('配置文件', configPromise, { configExists: false, configSize: 0 }),
         settle('核心进程详情', processPromise, { success: false, content: '' }),
         settle('控制 API', versionPromise, { success: false, statusCode: 0, message: '未读取' }),
         settle('活动连接', connectionsPromise, { success: false, responseText: '' }),
@@ -9742,10 +9665,6 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
         settle('Zashboard', panelPromise, { success: false, content: '' }),
       ]);
       if (generation !== diagnosticGeneration) return;
-      const configLines = String(configRes.content || '').split('\n');
-      const configExists = (configLines.find((line) => line == 'exists=1'));
-      const configSize = (configLines.find((line) => line.startsWith('size=')) || 'size=0')
-        .replace(/^size=/, '');
       const proc = parseKeyValueOutput(processRes.content || '');
       let connectionStatus = pid
         ? (connectionsRes.success ? '已连接' : '无法读取')
@@ -11966,22 +11885,9 @@ EOF_F50_RESTORE_MEMBERS
     };
 
     const parseLegacySubConfig = (content = '') => {
-      const lines = String(content)
-        .split('\n')
-        .map((line) => line.trim())
-        .filter((line) => line && !line.startsWith('#'));
-      const urlLine = lines[0] || '';
-      const urls = urlLine
-        .split(/\s+/)
-        .map(normalizeSubUrl)
-        .filter(Boolean);
-      if (urls.length == 0 || !urls.every((url) => isHttpUrl(url))) {
-        return [];
-      }
-      return urls.map((url, index) => ({
-        url,
-        name: providerNameFor(index),
-      }));
+      const first = String(content).split('\n').map((line) => line.trim()).find((line) => line && !line.startsWith('#'));
+      const urls = first ? first.split(/\s+/) : [];
+      return urls.every(isHttpUrl) ? urls.map((url, index) => ({ url, name: providerNameFor(index) })) : [];
     };
 
     const parseLegacySubUrlsFromText = (content = '') => {
@@ -12472,9 +12378,9 @@ EOF_F50_RESTORE_MEMBERS
         await updateSubProviders([]);
         return;
       }
-      const sources = await readCurrentSubSources();
-      const mode = await readCurrentSubRuleMode();
-      const convertMode = await readSavedSubConvertMode();
+      const { stored, mode, text } = await readSubscriptionFile(configSource);
+      const sources = normalizeSubSourceList(stored);
+      const convertMode = await readSavedSubConvertMode(text);
       if (configSource == 'subscription_original' || mode == 'original') {
         createToast('旧订阅原配置已保留；请先在订阅设置中迁移到本地模板，再更新', 'yellow', 8000);
         return;
@@ -12576,24 +12482,33 @@ EOF_F50_RESTORE_MEMBERS
 ;
 
     const readCurrentSubSources = async ({ includeDisabled = false } = {}) => {
-      const source = await runShellWithRoot(`
-        if [ -f ${shellQuote(CLASH_SUB_URLS)} ]; then timeout 5s cat ${shellQuote(CLASH_SUB_URLS)}; fi
-        `);
+      const { stored } = await readSubscriptionFile();
+      return includeDisabled ? stored : normalizeSubSourceList(stored);
+    };
+
+    const readSubscriptionFile = async (configSource) => {
+      const source = await runShellWithRoot(subFileCmd());
       if (!source.success) {
         createToast(`无法读取订阅源；旧配置迁移未执行。<br>${safeTextToHtml(source.content || '')}`, 'red', 9000);
         appendTemplateFlowDebug('readCurrentSubSources failed before legacy migration');
         throw new Error('无法读取订阅列表；更新已停止');
       }
-      const sourceItems = parseStoredSubSourcesFromText(source.content || '');
-      if (sourceItems.length) return includeDisabled ? sourceItems : enabledSubSources(sourceItems);
-      if (parseSubRuleModeFromText(source.content || '') === 'original'
-        || /^# KANO_SUB_RULE_MODE=template[ \t]*\r?$/m.test(source.content || '')
-        || ['subscription_original', 'uploaded_config'].includes(await readConfigSource())) return [];
+      const text = String(source.content || '');
+      const stored = parseStoredSubSourcesFromText(text);
+      const mode = parseSubRuleModeFromText(text);
+      if (stored.length || mode === 'original' || /^# KANO_SUB_RULE_MODE=template[ \t]*\r?$/m.test(text)
+        || ['subscription_original', 'uploaded_config'].includes(configSource ?? await readConfigSource())) {
+        return { stored, mode, text };
+      }
+      // 迁移会改写文件，后续按新文件判定转换模式。
+      return { stored: await migrateSubConfig(), mode };
+    };
 
+    const migrateSubConfig = async () => {
       const res = await runShellWithRoot(`
         if [ -f ${shellQuote(CLASH_CONFIG)} ]; then timeout 5s cat ${shellQuote(CLASH_CONFIG)}; fi
         `);
-      if (!res.success || !res.content) return await migrateLegacySubscriptionSources({ showToast: true });
+      if (!res.success || !res.content) return migrateLegacySubscriptionSources();
       const legacySources = parseLegacySubConfig(res.content);
       if (legacySources.length > 0) {
         if (!(await persistSubSourceState(legacySources, SUB_RULE_MODE_TEMPLATE, await readSavedSubConvertMode()))) {
@@ -12807,10 +12722,9 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
         createToast('当前配置已保留；如需改用模板，请在“配置与规则”中点击“应用模板”', 'yellow', 8000);
         return false;
       }
-      const storedSources = await readCurrentSubSources({ includeDisabled: true });
+      const { stored: storedSources, mode: currentMode, text } = await readSubscriptionFile(configSource);
       const sources = normalizeSubSourceList(storedSources);
-      const currentMode = await readCurrentSubRuleMode();
-      const currentConvertMode = await readSavedSubConvertMode();
+      const currentConvertMode = await readSavedSubConvertMode(text);
       if (currentMode == 'original' || configSource == 'subscription_original') {
         if (!confirm) {
           createToast('旧订阅原配置已保留；请先迁移到本地模板', 'yellow', 8000);
@@ -13216,12 +13130,9 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
       let preferences = null, preferencesError = '';
       try { preferences = await loadSubscriptionPreferences(); }
       catch (error) { preferencesError = error && error.message ? error.message : ''; }
-      const [currentSources, currentConvertMode, currentRuleMode, configSource] = await Promise.all([
-        readCurrentSubSources({ includeDisabled: true }),
-        readSavedSubConvertMode(),
-        readCurrentSubRuleMode(),
-        readConfigSource(),
-      ]);
+      const configSource = await readConfigSource();
+      const { stored: currentSources, mode: currentRuleMode, text } = await readSubscriptionFile(configSource);
+      const currentConvertMode = await readSavedSubConvertMode(text);
       const gist = configSource === 'uploaded_config' ? await f50GistManaged() : null;
       let gistOverview = '';
       if (gist) {
@@ -13565,15 +13476,15 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
       try {
         operationStage('检查订阅');
         if (!(await ensureReady({ readOnly: true }))) return;
-        const ruleMode = await readCurrentSubRuleMode();
-        if (await readConfigSource() == 'uploaded_config') {
+        const configSource = await readConfigSource();
+        if (configSource === 'uploaded_config') {
           // 空来源走 updateSubProviders 的早退路径，内部不会 operationFinish，由这里收尾。
           operationFinish(await updateSubProviders([], undefined, undefined, updateSubBtn));
           return;
         }
-        const storedSources = await readCurrentSubSources({ includeDisabled: true });
+        const { stored: storedSources, mode: ruleMode, text } = await readSubscriptionFile(configSource);
         const { enabled: sources } = validateSubscriptionMode(storedSources, ruleMode);
-        const convertMode = await readSavedSubConvertMode();
+        const convertMode = await readSavedSubConvertMode(text);
         if (storedSources.length > 0 && sources.length == 0) {
           createToast('所有订阅链接均已禁用；请先启用至少一个订阅。', 'yellow', 7000);
           return;

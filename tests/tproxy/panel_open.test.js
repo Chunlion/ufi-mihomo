@@ -121,7 +121,6 @@ function harness({ guard = async () => ({ ok: true }), info = async () => ({ por
   let checks = 0, clock = 0;
   const open = {};
   const api = vm.runInNewContext(slice('  let statusSnapshotCache =', '  function shouldShowOperationProgress(')
-    + 'let controllerInfoCache = null, controllerInfoCacheExpiresAt = 0, controllerInfoLoadPromise = null;\n'
     + slice('  function invalidateStatusSnapshot()', '  // One read-only device request')
     + source.match(/  const invalidateControllerInfo = \(\) => \{[\s\S]*?\n  \};/)[0]
     + slice('  const buildPanelUrl =', '  function renderRuntimeStatus(')

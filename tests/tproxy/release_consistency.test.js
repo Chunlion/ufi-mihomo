@@ -110,7 +110,8 @@ test('legacy sources migrate once; saved and custom configurations bypass migrat
   for (const configSource of ['template.yaml', 'uploaded_config', 'subscription_original']) {
     let saved = '', migrations = 0, legacyReads = 0;
     const sources = [{ name: 'Test', url: 'https://example.com/nodes.yaml' }];
-    const read = vm.runInNewContext(slice('    const migrateLegacySubscriptionSources =', '    const inspectConfigNodeSource =')
+    const read = vm.runInNewContext(slice('  const subFileCmd =', '  const readSavedSubConvertMode =')
+      + slice('    const migrateLegacySubscriptionSources =', '    const inspectConfigNodeSource =')
       + slice('    const readCurrentSubSources =', '    const saveSubSources =') + '\nreadCurrentSubSources', {
       CLASH_SUB_URLS: '/subscriptions', CLASH_CONFIG: '/config', SUB_RULE_MODE_TEMPLATE: 'template',
       shellQuote: quote, normalizeSubSourceList: items => items,

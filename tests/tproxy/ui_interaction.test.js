@@ -573,35 +573,22 @@ test('updateRuntimeGuidance switches quick bar and web panel placeholder across 
   };
   doc.querySelector = (sel) => queryMap[sel] || null;
 
-  const { renderRuntimeStatus } = vm.runInNewContext(
-    slice('  let currentRuntimeUiState =', '  let runningStatusRequestId =') + '\n({ renderRuntimeStatus })',
-    { document: doc, setText: (el, t) => { el.textContent = t; }, resetChildren: (el) => { el.children.length = 0; } },
-  );
-
-  renderRuntimeStatus('stopped', '猫猫 - 未安装', null);
-  assert.equal(bar.hidden, false);
-  assert.equal(quickPrimary.dataset.quickAction, 'install_or_start');
-  assert.equal(emptyBox.hidden, false);
-  assert.equal(emptyTitle.textContent, '组件尚未安装');
-
-  renderRuntimeStatus('error', '猫猫 - API 未通', null);
-  assert.equal(bar.hidden, false);
-  assert.equal(quickPrimary.dataset.quickAction, 'logs');
-  assert.equal(emptyTitle.textContent, '控制 API 暂不可用');
-
-  iframe.setAttribute('src', 'http://192.168.0.1:7788/ui/#/');
-  renderRuntimeStatus('healthy', '猫猫 - API 正常', null);
-  assert.equal(bar.hidden, true);
-  assert.equal(emptyBox.hidden, true);
-
-  // Verify runQuickAction routes local_package to localPackageBtn (not btn_enabled)
+  // The actual listener query runs before runtime guidance adds data-quick-action.
+  doc.querySelectorAll = selector => {
+    const selectors = selector.split(',').map(s => s.trim().replace('#IFRAME_KANO ', ''));
+    return [quickPrimary, quickSecondary, emptyBtn].filter(btn => selectors.some(s =>
+      s === '[data-quick-action]' ? 'quickAction' in btn.dataset :
+      s === '[data-panel-tool]' ? 'panelTool' in btn.dataset :
+      s.startsWith('.') && btn.classList.contains(s.slice(1))));
+  };
   const clicks = [];
-  const runQuickAction = vm.runInNewContext(
-    slice('    const runQuickAction = (action) => {', '    Array.from(document.querySelectorAll(') + '\nrunQuickAction',
+  const { renderRuntimeStatus } = vm.runInNewContext(
+    slice('  let currentRuntimeUiState =', '  let runningStatusRequestId =')
+      + slice('    const runQuickAction = (action) => {', '    let colTimer = null;') + '\n({ renderRuntimeStatus })',
     {
+      document: doc, setText: (el, t) => { el.textContent = t; }, resetChildren: (el) => { el.children.length = 0; },
       quickRunBtn: { click: () => clicks.push('quickRun') },
       localPackageBtn: { click: () => clicks.push('localPackage') },
-      btn_enabled: { click: () => clicks.push('onlineInstall') },
       subBtn: { click: () => clicks.push('sub') },
       showLogBtn: { click: () => clicks.push('logs') },
       controllerSettingsBtn: { click: () => clicks.push('controller') },
@@ -609,11 +596,31 @@ test('updateRuntimeGuidance switches quick bar and web panel placeholder across 
       refresh: { click: () => clicks.push('refresh') },
     },
   );
-  runQuickAction('install_or_start');
-  runQuickAction('local_package');
-  runQuickAction('logs');
-  runQuickAction('refresh_panel');
-  assert.deepEqual(clicks, ['quickRun', 'localPackage', 'logs', 'refresh']);
+
+  renderRuntimeStatus('stopped', '猫猫 - 未安装', null);
+  assert.equal(bar.hidden, false);
+  assert.equal(quickPrimary.dataset.quickAction, 'install_or_start');
+  assert.equal(quickSecondary.dataset.quickAction, 'local_package');
+  assert.equal(emptyBox.hidden, false);
+  assert.equal(emptyTitle.textContent, '组件尚未安装');
+  quickPrimary.click();
+  quickSecondary.click();
+
+  renderRuntimeStatus('stopped', '猫猫 - 已停止', null);
+  quickSecondary.click();
+  renderRuntimeStatus('error', '猫猫 - API 未通', null);
+  assert.equal(bar.hidden, false);
+  assert.equal(quickPrimary.dataset.quickAction, 'logs');
+  assert.equal(emptyTitle.textContent, '控制 API 暂不可用');
+  quickPrimary.click();
+  quickSecondary.click();
+  emptyBtn.click();
+
+  iframe.setAttribute('src', 'http://192.168.0.1:7788/ui/#/');
+  renderRuntimeStatus('healthy', '猫猫 - API 正常', null);
+  assert.equal(bar.hidden, true);
+  assert.equal(emptyBox.hidden, true);
+  assert.deepEqual(clicks, ['quickRun', 'localPackage', 'sub', 'logs', 'controller', 'logs']);
 });
 
 test('syncConfigIpv6Preference syncs ipv6/dns.ipv6 on toggle or template mode and clears empty tun.inet6-address', () => {

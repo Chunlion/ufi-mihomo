@@ -51,7 +51,7 @@ jobs:
       - name: Run regression tests
         # Device shell fixtures use root; mocked public URLs must stay off the Internet.
         run: |
-          sudo env PATH="$PATH" F50_TEST_YQ="$F50_TEST_YQ" F50_TEST_QEMU="$F50_TEST_QEMU" \
+          sudo env PATH="$PATH" F50_TEST_YQ="$F50_TEST_YQ" F50_TEST_QEMU="$F50_TEST_QEMU" F50_TEST_MIHOMO="$F50_TEST_MIHOMO" \
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD" \
             unshare --net sh -c 'ip link set lo up; exec node scripts/verify_plugin.js'
       - name: Verify delivery packages

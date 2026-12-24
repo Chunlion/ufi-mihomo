@@ -478,6 +478,33 @@ test('actual ARM64 Controller prepares cached HTTP provider offline and restores
   assert.deepEqual(restored['proxy-groups'], original['proxy-groups']);
   assert.deepEqual(restored.rules, original.rules);
   assert.equal(fs.readFileSync(f.cachePath, 'utf8'), cachedNodes);
+  // Provider parsing differs from the top-level proxies parser: duplicate names and
+  // filtered-out entries are skipped; a filter leaving no usable node must fail.
+  const converterFile = path.join(f.dir, 'converter_arm64');
+  const bundled = spawnSync('unzip', ['-p', path.join(root, 'tproxy-yq.zip'), 'Tools/kano-f50-helper-converter'], { maxBuffer: 16 * 1024 * 1024 });
+  assert.equal(bundled.status, 0, String(bundled.stderr));
+  fs.writeFileSync(converterFile, bundled.stdout, { mode: 0o755 });
+  const converter = write(f.dir, 'Tools/kano-f50-helper-converter', '#!/bin/sh\nexec ' + quote(networkGuard) + ' ' + quote(qemu) + ' ' + quote(converterFile) + ' "$@"\n');
+  fs.chmodSync(converter, 0o755);
+  const node = { name: 'Existing', type: 'socks5', server: '192.0.2.1', port: 1080 };
+  const uri = 'vless://c6bbd1bb-42e5-4e16-bfc6-526733a39d52@192.0.2.1:443?security=none&type=tcp#demo';
+  for (const [label, raw, opts, rc] of [
+    ['merged cache node', 'base: &base {type: socks5, server: 192.0.2.1, port: 1080}\nproxies: [{<<: *base, name: Existing}]\n', {}, 0],
+    ['duplicates', JSON.stringify({proxies:[node,node]}), {}, 0],
+    ['filtered invalid node', JSON.stringify({proxies:[node,{name:'Filtered',type:'no-such-protocol'}]}), {filter:'^Existing$'}, 0],
+    ['filter removes every node', cachedNodes, {filter:'^Absent$'}, 1],
+    ['share link', uri, {}, 0], ['base64 share link', Buffer.from(uri).toString('base64'), {}, 0],
+  ]) {
+    const cfg = structuredClone(original);
+    Object.assign(cfg['proxy-providers'][cacheProviderName], opts);
+    fs.writeFileSync(f.configPath, JSON.stringify(cfg)); fs.writeFileSync(f.cachePath, raw);
+    const check = f.run('boot', '"$binary" prepare || exit 1', env);
+    assert.equal(check.status, rc, label + ': ' + check.stdout + check.stderr);
+    assert.deepEqual(read(f.configPath)['proxy-providers'], cfg['proxy-providers']);
+    assert.equal(fs.readFileSync(f.cachePath, 'utf8'), raw);
+    assert.ok(!fs.readdirSync(path.join(f.dir, 'Proxy')).some(name => name.includes('.original.')));
+  }
+  fs.writeFileSync(f.configPath, JSON.stringify(original));
   const invalid = 'proxies:\n  - {name: Invalid, type: no-such-protocol}\n';
   fs.writeFileSync(f.cachePath, invalid);
   const before = fs.readFileSync(f.configPath, 'utf8');

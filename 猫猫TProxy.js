@@ -818,9 +818,9 @@ NEW=''
 // sniffer/profile 的显式 null 是核心接受的值，恢复时保留。
 // 否则 yq 合并直接报错，会把整个启动拖成 F50_ERROR=original_config_merge_failed。
 // 上传配置遇下载故障时，只在临时配置中将有有效缓存的 HTTP provider 投影为 file；启动后原样恢复 HTTP 模式。
-// 核心 -t 不解析 provider 文件中的节点，先内联缓存节点校验（跨 provider 的 dialer-proxy 仅在临时校验中移除）。
+// 用临时 inline provider 保留原过滤与覆写规则，让核心检验实际可用节点；分享链接只转换临时副本。
 // 注释放在 JS 侧而非生成的脚本里：设备脚本每多一行都是安装包体积。
-function buildF50OriginalConfigFunctions() { return `# KANO_ORIGINAL_CONFIG_PRESERVATION=26
+function buildF50OriginalConfigFunctions() { return `# KANO_ORIGINAL_CONFIG_PRESERVATION=27
 ${buildF50RedactFunction()}
 f50_save_original_config() {
   case "$1" in start|restart|prepare|boot) ;; *) return 0 ;; esac
@@ -881,11 +881,15 @@ EOF_F50_HTTP_PROVIDERS
     case "$cache" in /*) file="$cache";; *) file="$proxy_root/$cache";; esac
     file=$(readlink -f "$file" 2>/dev/null) || { printf '%s\\n' "$output"; return "$rc"; }
     case "$file" in "$proxy_root"/*) ;; *) printf '%s\\n' "$output"; return "$rc";; esac
-    if [ ! -f "$file" ] || [ ! -s "$file" ] ||
-       ! "$yq" e -e 'tag == "!!map" and ((.proxies | tag) == "!!seq") and ((.proxies | length) > 0) and (.proxies | all_c((tag == "!!map") and ((.name | tag) == "!!str") and ((.type | tag) == "!!str")))' "$file" >/dev/null 2>&1; then
-      printf '%s\\n' "$output"; return "$rc"
+    [ -f "$file" ] && [ -s "$file" ] || { printf '%s\\n' "$output"; return "$rc"; }
+    if ! "$yq" e -e 'tag == "!!map" and ((.proxies | tag) == "!!seq")' "$file" >/dev/null 2>&1; then
+      converted="$F50_ORIGINAL_CANDIDATE.converted"
+      trap 'rm -f "$converted"' EXIT
+      conversion=$("$CLASH_ROOT/Tools/kano-f50-helper-converter" convert-subscription --input "$file" --output "$converted" 2>/dev/null) &&
+        printf '%s\\n' "$conversion" | "$yq" e -e '.ok == true and .format == "share-links"' - >/dev/null 2>&1 || { printf '%s\\n' "$output"; return "$rc"; }
+      file="$converted"
     fi
-    if ! "$yq" e -P -o=yaml 'explode(.) | pick(["proxies"]) | del(.proxies[].dialer-proxy)' "$file" > "$F50_ORIGINAL_CANDIDATE" ||
+    if ! F50_CACHE_DOC="$file" "$yq" e $F50_YQ_MERGE_FLAG -e -P -o=yaml '."proxy-providers"[strenv(F50_CACHED_PROVIDER)] | .type = "inline" | .payload = (load(strenv(F50_CACHE_DOC)) | explode(.) | .proxies) | select((.payload | tag) == "!!seq" and (.payload | any_c((tag == "!!map") and ((.name | tag) == "!!str") and ((.type | tag) == "!!str")))) | {"proxy-providers":{"F50_CACHE_PROBE": .}}' "$cfg" > "$F50_ORIGINAL_CANDIDATE" ||
        ! "$CLASH_ROOT/Proxy/Clash.Core" -t -d "$proxy_root" -f "$F50_ORIGINAL_CANDIDATE" >/dev/null 2>&1; then
       printf '%s\\n' "$output"
       echo F50_ERROR=provider_cache_invalid
@@ -1025,7 +1029,7 @@ disable_unsupported_ipv6_dns_hijack() {
   return `(set -e
 F50_SERVICE_TARGET=${service}
 [ -f "$F50_SERVICE_TARGET" ] && [ ! -L "$F50_SERVICE_TARGET" ] || { echo F50_ERROR=service_patch_unsafe; exit 1; }
-if grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$F50_SERVICE_TARGET" && grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=26' "$F50_SERVICE_TARGET" &&
+if grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$F50_SERVICE_TARGET" && grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=27' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_CURL_ABSOLUTE=1' "$F50_SERVICE_TARGET" && grep -qx '# KANO_TUN_IPV6_RETURN=4' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_IPV6_DNS_SPLIT=15' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
@@ -1078,14 +1082,14 @@ if ! grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$SERVICE"; then
   ' "$SERVICE" > "$TMP" || exit 1
   patch_finish
 fi
-if ! grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=26' "$SERVICE"; then
+if ! grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=27' "$SERVICE"; then
 TMP="$SERVICE.original.$$"
 patch_setup
 printf '%s' ${shellQuote(functions)} > "$FUNCTIONS" || exit 1
 panel_guarded=$(grep -Ec '^  # KANO_PANEL_WRITE_GUARD=[12]$' "$SERVICE" || true)
 panel_skip=$(grep -c '^  # KANO_PANEL_WRITE_GUARD=2$' "$SERVICE" || true)
 awk -v functions="$FUNCTIONS" -v panel_guarded="$panel_guarded" -v panel_skip="$panel_skip" -v panel_check=${shellQuote(buildF50PanelConfigCheck())} '
-  /^# KANO_ORIGINAL_CONFIG_PRESERVATION=([123456789]|1[0-9]|2[0-5])$/ { skipping=1 }
+  /^# KANO_ORIGINAL_CONFIG_PRESERVATION=([123456789]|1[0-9]|2[0-6])$/ { skipping=1 }
   skipping && $0 != "action=$1" { next }
   $0 == "action=$1" { skipping=0 }
   $0 == "f50_save_original_config \\"$action\\" || exit 1" || $0 == "f50_prepare_cached_providers \\"$action\\" || exit 1" || $0 == "f50_restore_original_config || exit 1" { next }
@@ -1177,7 +1181,7 @@ awk -v functions="$FUNCTIONS" -v retry_gate=${shellQuote(bootRetryGate)} -v stop
     print "    sleep 1"
     print "  done"; retrying=0; next
   }
-  /^# KANO_ORIGINAL_CONFIG_PRESERVATION=26$/ {
+  /^# KANO_ORIGINAL_CONFIG_PRESERVATION=27$/ {
     print retry_gate
     boot_gate++
   }

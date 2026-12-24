@@ -685,3 +685,4 @@ Git 变更：`猫猫TProxy.js`、`gist-sync/native/normalize.go`、`gist-sync/na
 - 上传配置在 start/restart/boot 预取 HTTP provider 失败时，仅对有可读、非空且经核心节点校验的缓存临时使用 file provider。启动后恢复原 HTTP 定义、更新间隔和其他配置；无效或缺失缓存仍报原错误。Service 兼容补丁更新到 26，组件包构建同步更新。
 - 顶部快速栏两个动态按钮纳入初始化事件绑定，修复“导入本地组件包”等按钮无响应。
 - 回归覆盖 HTTP 403/503、超时、无效或缺失缓存、多 provider 失败、配置恢复与实际按钮点击。发布版 ARM64 控制器通过 QEMU 隔离网络验证，Mihomo v1.19.35 Linux 核心验证节点和恢复配置。未进行 F50 实机启动或网络接管。
+- 复核修正（Service 27）：按 provider 的过滤、排除与覆写规则验证 YAML 缓存。包内转换器可识别的分享链接及 Base64 分享链接只转换临时副本。过滤后无节点仍失败。新增重复名称、过滤、锚点和分享链接回归；CI 显式向该测试传入核心路径。

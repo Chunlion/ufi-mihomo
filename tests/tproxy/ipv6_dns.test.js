@@ -151,6 +151,99 @@ if f50_watch_repair watch-repair 123 policy; then exit 5; fi
   } finally { f.close(); }
 });
 
+test('watch detects IPv6-only policy and DNS failures without treating absent NAT or WAN as a fault', () => {
+  const f = fixture();
+  try {
+    const result = runDnsShell(`
+CLASH_ROOT=${quote(f.dir)}
+opt="$CLASH_ROOT/Policy/options.conf"
+f50_core_pid() { echo 123; }
+f50_dns_sockets() { echo ready; }
+f50_boot_network() { printf '%s\\n' "$wan"; }
+wan='wan 4 rmnet0\nwan 6 rmnet0 fe80::1'
+iptables() {
+  case "$*" in
+    *mangle*) echo '-A PREROUTING -i br0 -j KANO_F50_PRE';;
+    *nat*) printf '%s\\n' '-A PREROUTING -p udp --dport 53 -j KANO_F50_DNS' '-A PREROUTING -p tcp --dport 53 -j KANO_F50_DNS' '-A KANO_F50_DNS -p udp --dport 53 -j REDIRECT --to-ports 1053' '-A KANO_F50_DNS -p tcp --dport 53 -j REDIRECT --to-ports 1053';;
+  esac
+}
+ip6tables() {
+  echo probe >> "$CLASH_ROOT/v6-probes"
+  case "$*" in
+    *mangle*) [ "$fault" != unreadable ] || return 1; [ "$fault" = jump ] || echo '-A PREROUTING -i br0 -j KANO_F50_PRE';;
+    *nat*) case "$nat" in missing|unreadable) echo 'Table does not exist' >&2; return 1;; partial) echo '-A PREROUTING -p udp --dport 53 -j KANO_F50_DNS';; absent) :;; *) iptables "$@";; esac;;
+  esac
+}
+ip() {
+  case "$*" in
+    '-6 rule show') [ "$fault" = mark ] || echo '1777: from all fwmark 0x10000000/0x10000000 lookup 17666';;
+    '-6 route show table all')
+      [ "$fault" != route_read ] || return 1
+      if [ "$fault" != route ]; then
+        if grep -qx 'traffic_mode=tun' "$opt"; then
+          echo 'default dev KanoTun table 17666 proto 242'; [ "$fault" = return ] || echo 'fdfe:dcba:9876::/126 dev KanoTun table 17667 proto 242'
+        else echo 'local default dev lo table 17666 proto 242 metric 1024'; fi
+      fi;;
+    '-6 -o addr show dev KanoTun scope global') echo '12: KanoTun inet6 fdfe:dcba:9876::1/126 scope global';;
+    *) return 1;;
+  esac
+}
+check() { observed=$(f50_watch_reason "$wan"); [ "$observed" = "$1" ] || { echo "expected $1, got $observed"; exit 1; }; }
+nat=missing; fault=none; check ''
+for fault in jump mark route; do check ipv6-policy; done
+for fault in unreadable route_read; do check ''; done
+fault=none; nat=unreadable; check ''
+nat=absent; check ipv6-dns
+nat=partial; check ipv6-dns
+nat=healthy; check ''
+# No IPv6 uplink and IPv6 disabled both avoid even probing ip6tables.
+rm -f "$CLASH_ROOT/v6-probes"; wan='wan 4 rmnet0'; fault=jump; check ''; [ ! -e "$CLASH_ROOT/v6-probes" ] || exit 2
+wan='wan 6 rmnet0 fe80::1'; sed -i 's/ipv6=on/ipv6=off/' "$opt"; check ''; [ ! -e "$CLASH_ROOT/v6-probes" ] || exit 3
+sed -i 's/ipv6=off/ipv6=on/;s/traffic_mode=tproxy/traffic_mode=tun/' "$opt"
+printf 'tun_stack=system\\n' >> "$opt"
+fault=none; check ''; fault=route; check ipv6-policy; fault=return; check ipv6-policy
+sed -i 's/tun_stack=system/tun_stack=mips/' "$opt"; check ''
+# Repair rechecks the owner and live fault; both IPv6 fault types apply policy, never restart.
+echo 123 > "$CLASH_ROOT/Policy/.ipv6-watch"
+f50_watch_reason() { echo "$reason"; }
+f50_dns_ready() { return 0; }
+sh() { [ "$2:$3" = policy:apply ] || exit 9; echo "$2:$3"; }
+reason=ipv6-policy; f50_watch_repair watch-repair 123 ipv6-policy || exit 4
+reason=ipv6-dns; f50_watch_repair watch-repair 123 ipv6-dns || exit 5
+if f50_watch_repair watch-repair 456 ipv6-dns || f50_watch_repair watch-repair 123 ipv6-policy; then exit 6; fi
+touch "$CLASH_ROOT/Policy/stopped"; if f50_watch_repair watch-repair 123 ipv6-dns; then exit 7; fi
+`);
+    assert.equal(result, 'policy:apply\npolicy:apply');
+  } finally { f.close(); }
+});
+
+test('IPv6 suffix reconciliation ignores reordered prefixes and rotated addresses in the same /64', () => {
+  const f = fixture();
+  try {
+    fs.writeFileSync(path.join(f.dir,'Policy/ipv6_bypass_suffixes.txt'), '::248\n::249\n');
+    const out = runDnsShell(`
+CLASH_ROOT=${quote(f.dir)}
+f50_ipv6_lan_addresses() { printf '%s\\n' "$prefixes"; }
+prefixes='2001:db8:2::1\n2001:db8:1::1\n2001:db8:2::2'
+f50_expand_ipv6_bypass_suffixes "$CLASH_ROOT" || exit 1
+cp "$CLASH_ROOT/Policy/device_bypass.txt" "$CLASH_ROOT/before"
+prefixes='2001:db8:1::999\n2001:db8:2::4'
+f50_expand_ipv6_bypass_suffixes "$CLASH_ROOT" check || exit 2
+cmp "$CLASH_ROOT/before" "$CLASH_ROOT/Policy/device_bypass.txt" || exit 3
+# A real new prefix persists through debounce despite IID changes.
+f50_watch_current() { return 0; }
+prefixes='2001:db8:3::1\n2001:db8:2::4'
+sleep() { prefixes='2001:db8:2::5\n2001:db8:3::999'; }
+sh() { [ "$2:$3" = policy:apply ] || return 1; echo apply; f50_expand_ipv6_bypass_suffixes "$CLASH_ROOT"; }
+f50_watch_check || exit 4
+f50_watch_check || exit 5
+`);
+    assert.equal(out, 'F50_IPV6_SUFFIX_SYNCED=1\napply\nF50_IPV6_SUFFIX_SYNCED=1');
+    assert.match(f.read('Policy/device_bypass.txt'), /^2001:db8:3::248 # kano-v6-suffix$/m);
+    assert.doesNotMatch(f.read('Policy/device_bypass.txt'), /2001:db8:1::248/);
+  } finally { f.close(); }
+});
+
 test('missing IPv6 NAT retains the saved flag and applies only owned IPv4 DNS rules', () => {
   const f = fixture();
   try {

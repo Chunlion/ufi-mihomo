@@ -145,6 +145,8 @@ for (const scenario of ['stopped upgrade', 'invalid wrapper', 'lock cleanup fail
       write(installedRoot, 'Proxy/config.yaml', config);
       write(installedRoot, 'Proxy/Clash.Core', 'old core');
       write(installedRoot, 'Policy/stopped', 'explicit stop');
+      const snatMappings = 'br0|aa:bb:cc:dd:ee:01|::248|R3G\n';
+      write(installedRoot, 'Policy/ipv6_snat_mappings.txt', snatMappings);
       write(installedRoot, 'Tools/config_source.conf', 'KANO_CONFIG_SOURCE=uploaded_config\n');
       const controller = '#!/bin/sh\n[ "$1" = version ] || echo started > "$CLASH_ROOT/started"\necho F50_CONTROLLER=8.0.0-compat.2.3\n';
       write(pkg, 'Scripts/clashctl_arm64', controller);
@@ -204,6 +206,7 @@ ${scenario === 'lock cleanup failure' ? 'rmdir() { case "$1" in */clash.install.
       assert.equal(result.status, scenario === 'stopped upgrade' ? 0 : 1, result.stdout + result.stderr);
       assert.equal(fs.existsSync(path.join(installedRoot, 'started')), false);
       assert.match(fs.readFileSync(path.join(installedRoot, 'Proxy/config.yaml'), 'utf8'), /custom-old: retained/);
+      assert.equal(fs.readFileSync(path.join(installedRoot, 'Policy/ipv6_snat_mappings.txt'), 'utf8'), snatMappings);
       assert.equal(fs.readFileSync(path.join(installedRoot, 'Tools/config_source.conf'), 'utf8'), 'KANO_CONFIG_SOURCE=uploaded_config\n');
       if (scenario === 'invalid wrapper') {
         assert.match(result.stdout, /^F50_INSTALL_CODE=service_patch_failed$/m);

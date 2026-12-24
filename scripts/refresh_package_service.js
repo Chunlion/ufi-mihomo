@@ -44,6 +44,10 @@ const start = next.indexOf('# KANO_ORIGINAL_CONFIG_PRESERVATION=');
 const end = next.indexOf('f50_check_mips_version() {', start);
 if (start < 0 || end <= start) throw new Error('preservation block not found');
 next = next.slice(0, start) + functions + next.slice(end);
+const save = 'f50_save_original_config "$action" || exit 1';
+const fallback = 'f50_prepare_cached_providers "$action" || exit 1';
+if (!next.includes('\n' + save + '\n')) throw new Error('original config save gate not found');
+if (!next.includes('\n' + fallback + '\n')) next = next.replace('\n' + save + '\n', '\n' + save + '\n' + fallback + '\n');
 fs.writeFileSync(output, next);
 console.log(JSON.stringify({
   bytes: next.length, previous: packaged.length,

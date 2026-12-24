@@ -817,8 +817,10 @@ NEW=''
 // 用户可能在设备上手改配置：dns/tun/sniffer/profile 的非法类型由控制器生成的值兜底；
 // sniffer/profile 的显式 null 是核心接受的值，恢复时保留。
 // 否则 yq 合并直接报错，会把整个启动拖成 F50_ERROR=original_config_merge_failed。
+// 上传配置遇下载故障时，只在临时配置中将有有效缓存的 HTTP provider 投影为 file；启动后原样恢复 HTTP 模式。
+// 核心 -t 不解析 provider 文件中的节点，先内联缓存节点校验（跨 provider 的 dialer-proxy 仅在临时校验中移除）。
 // 注释放在 JS 侧而非生成的脚本里：设备脚本每多一行都是安装包体积。
-function buildF50OriginalConfigFunctions() { return `# KANO_ORIGINAL_CONFIG_PRESERVATION=25
+function buildF50OriginalConfigFunctions() { return `# KANO_ORIGINAL_CONFIG_PRESERVATION=26
 ${buildF50RedactFunction()}
 f50_save_original_config() {
   case "$1" in start|restart|prepare|boot) ;; *) return 0 ;; esac
@@ -842,6 +844,59 @@ f50_save_original_config() {
   "$CLASH_ROOT/Tools/yq_linux_arm64" eval $F50_YQ_MERGE_FLAG -e -P -o=yaml -I=2 'select(tag == "!!map") | select([.. | select(tag == "!!map") | keys | select(length != (unique | length))] | length == 0) | explode(.)' "$F50_ORIGINAL_CONFIG" > "$F50_ORIGINAL_CANDIDATE" || { echo F50_ERROR=original_config_normalize_failed; return 1; }
   mv -f "$F50_ORIGINAL_CANDIDATE" "$CLASH_ROOT/Proxy/config.yaml" || { echo F50_ERROR=original_config_normalize_failed; return 1; }
 }
+f50_prepare_cached_providers() (
+  case "$1:$F50_CONFIG_SOURCE" in start:uploaded_config|restart:uploaded_config|boot:uploaded_config) ;; *) return 0;; esac
+  cfg="$CLASH_ROOT/Proxy/config.yaml"
+  yq="$CLASH_ROOT/Tools/yq_linux_arm64"
+  proxy_root=$(readlink -f "$CLASH_ROOT/Proxy") || return 1
+  while :; do
+    names=$("$yq" e -r '(."proxy-providers" // {}) | select(tag == "!!map") | to_entries | .[] | select(.value.type == "http") | .key' "$cfg") || return 1
+    [ -n "$names" ] || return 0
+    [ ! -e "$F50_OPERATION_LOCK/cancelled" ] || return 1
+    output=$("$binary" prepare 2>&1); rc=$?
+    if [ "$rc" = 0 ]; then [ ! -e "$F50_OPERATION_LOCK/cancelled" ]; return $?; fi
+    error=$(printf '%s\\n' "$output" | sed -n '/^F50_ERROR=provider /p' | head -n 1)
+    provider=
+    while IFS= read -r name; do
+      case "$error" in "F50_ERROR=provider $name: "*)
+        [ -z "$provider" ] || { printf '%s\\n' "$output"; return "$rc"; }
+        provider=$name;;
+      esac
+    done <<EOF_F50_HTTP_PROVIDERS
+$names
+EOF_F50_HTTP_PROVIDERS
+    reason=\${error#"F50_ERROR=provider $provider: "}
+    case "$reason" in
+      *'subscription server HTTP '[45][0-9][0-9]*|*'dial tcp'*|*'lookup '*|*timeout*|*'timed out'*|*'deadline exceeded'*|*'connection reset'*|*'connection refused'*|*'network is unreachable'*|*'no such host'*|*'unexpected EOF'*) ;;
+      *) printf '%s\\n' "$output"; return "$rc";;
+    esac
+    [ -n "$provider" ] || { printf '%s\\n' "$output"; return "$rc"; }
+    export F50_CACHED_PROVIDER="$provider"
+    cache=$("$yq" e -r '."proxy-providers"[strenv(F50_CACHED_PROVIDER)].path // ""' "$cfg") || return 1
+    if [ -z "$cache" ]; then
+      url=$("$yq" e -r '."proxy-providers"[strenv(F50_CACHED_PROVIDER)].url // ""' "$cfg") || return 1
+      digest=$(printf '%s' "$url" | md5sum) || { printf '%s\\n' "$output"; return "$rc"; }
+      cache="proxies/\${digest%% *}"
+    fi
+    case "$cache" in /*) file="$cache";; *) file="$proxy_root/$cache";; esac
+    file=$(readlink -f "$file" 2>/dev/null) || { printf '%s\\n' "$output"; return "$rc"; }
+    case "$file" in "$proxy_root"/*) ;; *) printf '%s\\n' "$output"; return "$rc";; esac
+    if [ ! -f "$file" ] || [ ! -s "$file" ] ||
+       ! "$yq" e -e 'tag == "!!map" and ((.proxies | tag) == "!!seq") and ((.proxies | length) > 0) and (.proxies | all_c((tag == "!!map") and ((.name | tag) == "!!str") and ((.type | tag) == "!!str")))' "$file" >/dev/null 2>&1; then
+      printf '%s\\n' "$output"; return "$rc"
+    fi
+    if ! "$yq" e -P -o=yaml 'explode(.) | pick(["proxies"]) | del(.proxies[].dialer-proxy)' "$file" > "$F50_ORIGINAL_CANDIDATE" ||
+       ! "$CLASH_ROOT/Proxy/Clash.Core" -t -d "$proxy_root" -f "$F50_ORIGINAL_CANDIDATE" >/dev/null 2>&1; then
+      printf '%s\\n' "$output"
+      echo F50_ERROR=provider_cache_invalid
+      return "$rc"
+    fi
+    [ ! -e "$F50_OPERATION_LOCK/cancelled" ] || return 1
+    F50_CACHED_PATH="$cache" "$yq" e -P -o=yaml -I=2 '."proxy-providers"[strenv(F50_CACHED_PROVIDER)] |= (.type = "file" | .path = strenv(F50_CACHED_PATH) | del(.url))' "$cfg" > "$F50_ORIGINAL_CANDIDATE" &&
+      chmod 600 "$F50_ORIGINAL_CANDIDATE" && mv -f "$F50_ORIGINAL_CANDIDATE" "$cfg" || return 1
+    printf 'F50_WARNING=provider_cache_fallback:%s\\n' "$provider"
+  done
+)
 f50_restore_original_config() {
   [ -n "$F50_ORIGINAL_CONFIG" ] || return 0
   "$CLASH_ROOT/Tools/yq_linux_arm64" eval $F50_YQ_MERGE_FLAG -P -o=yaml -I=2 '
@@ -970,7 +1025,7 @@ disable_unsupported_ipv6_dns_hijack() {
   return `(set -e
 F50_SERVICE_TARGET=${service}
 [ -f "$F50_SERVICE_TARGET" ] && [ ! -L "$F50_SERVICE_TARGET" ] || { echo F50_ERROR=service_patch_unsafe; exit 1; }
-if grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$F50_SERVICE_TARGET" && grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=25' "$F50_SERVICE_TARGET" &&
+if grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$F50_SERVICE_TARGET" && grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=26' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_CURL_ABSOLUTE=1' "$F50_SERVICE_TARGET" && grep -qx '# KANO_TUN_IPV6_RETURN=4' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_IPV6_DNS_SPLIT=15' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
@@ -1023,17 +1078,17 @@ if ! grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$SERVICE"; then
   ' "$SERVICE" > "$TMP" || exit 1
   patch_finish
 fi
-if ! grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=25' "$SERVICE"; then
+if ! grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=26' "$SERVICE"; then
 TMP="$SERVICE.original.$$"
 patch_setup
 printf '%s' ${shellQuote(functions)} > "$FUNCTIONS" || exit 1
 panel_guarded=$(grep -Ec '^  # KANO_PANEL_WRITE_GUARD=[12]$' "$SERVICE" || true)
 panel_skip=$(grep -c '^  # KANO_PANEL_WRITE_GUARD=2$' "$SERVICE" || true)
 awk -v functions="$FUNCTIONS" -v panel_guarded="$panel_guarded" -v panel_skip="$panel_skip" -v panel_check=${shellQuote(buildF50PanelConfigCheck())} '
-  /^# KANO_ORIGINAL_CONFIG_PRESERVATION=([123456789]|1[0-9]|2[0-4])$/ { skipping=1 }
+  /^# KANO_ORIGINAL_CONFIG_PRESERVATION=([123456789]|1[0-9]|2[0-5])$/ { skipping=1 }
   skipping && $0 != "action=$1" { next }
   $0 == "action=$1" { skipping=0 }
-  $0 == "f50_save_original_config \\"$action\\" || exit 1" || $0 == "f50_restore_original_config || exit 1" { next }
+  $0 == "f50_save_original_config \\"$action\\" || exit 1" || $0 == "f50_prepare_cached_providers \\"$action\\" || exit 1" || $0 == "f50_restore_original_config || exit 1" { next }
   $0 == "action=$1" { while ((getline line < functions) > 0) print line; close(functions); helpers++ }
   $0 == "repair_panel_config() {" { panel=1 }
   panel && index($0, "  if \\"$yq\\" eval -e ") == 1 {
@@ -1058,7 +1113,7 @@ awk -v functions="$FUNCTIONS" -v panel_guarded="$panel_guarded" -v panel_skip="$
   panel && !panel_skip && $0 == "  echo F50_PANEL_CONFIG_RELOADED=1" { print "  F50_CONFIG_RELOAD_REQUIRED=0" }
   panel && panel_open && $0 ~ /^  auth=/ { print "  fi"; panel_open=0 }
   panel && $0 == "}" { panel=0 }
-  $0 == "\\"$binary\\" \\"$@\\"" || $0 == "f50_run_controller \\"$@\\"" { print "f50_save_original_config \\"$action\\" || exit 1"; saved++ }
+  $0 == "\\"$binary\\" \\"$@\\"" || $0 == "f50_run_controller \\"$@\\"" { print "f50_save_original_config \\"$action\\" || exit 1"; print "f50_prepare_cached_providers \\"$action\\" || exit 1"; saved++ }
   $0 == "  \\"$yq\\" eval " sprintf("%c", 39) { sub(/eval /, "eval -P -o=yaml -I=2 ") }
   $0 == "  start|restart)" { $0 = "  start|restart|boot)" }
   panel && index($0, ".\\"unified-delay\\" = true") { print "    (select(strenv(F50_CONFIG_SOURCE) == \\"subscription_original\\"), (select(strenv(F50_CONFIG_SOURCE) != \\"subscription_original\\") | (select(has(\\"unified-delay\\")), (select(has(\\"unified-delay\\") | not) | .\\"unified-delay\\" = true)))) |"; next }
@@ -1122,7 +1177,7 @@ awk -v functions="$FUNCTIONS" -v retry_gate=${shellQuote(bootRetryGate)} -v stop
     print "    sleep 1"
     print "  done"; retrying=0; next
   }
-  /^# KANO_ORIGINAL_CONFIG_PRESERVATION=25$/ {
+  /^# KANO_ORIGINAL_CONFIG_PRESERVATION=26$/ {
     print retry_gate
     boot_gate++
   }
@@ -14205,7 +14260,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
       if (action === 'open') return open.click();
       if (action === 'refresh' || action === 'refresh_panel') return refresh.click();
     };
-    Array.from(document.querySelectorAll('#IFRAME_KANO [data-quick-action], #IFRAME_KANO [data-panel-tool], #IFRAME_KANO .kano-mm-web-empty-btn')).forEach((btn) => {
+    Array.from(document.querySelectorAll('#IFRAME_KANO [data-quick-action], #IFRAME_KANO [data-panel-tool], #IFRAME_KANO .kano-mm-quick-primary, #IFRAME_KANO .kano-mm-quick-secondary, #IFRAME_KANO .kano-mm-web-empty-btn')).forEach((btn) => {
       btn.addEventListener('click', () => {
         runQuickAction(btn.dataset.panelTool || btn.dataset.quickAction);
       });

@@ -56,6 +56,11 @@ def main():
     with zipfile.ZipFile(PACKAGE) as z:
         files={i.filename:z.read(i) for i in z.infolist() if not i.is_dir() and i.filename not in OWNED
                and i.filename!='Tools/mosdns_arm64' and not i.filename.startswith('Tools/imosdns/')}
+    with tempfile.TemporaryDirectory(dir=BUILD) as temporary_service:
+        service=Path(temporary_service)/'Clash.Service'
+        service.write_bytes(files['Scripts/Clash.Service'])
+        subprocess.run(['node','scripts/refresh_package_service.js',str(service)],cwd=ROOT,check=True)
+        files['Scripts/Clash.Service']=service.read_bytes()
     if 'Tools/kano-f50-helper' in files and files.get('Tools/kano-f50-helper-bundled')==files['Tools/kano-f50-helper']:
         del files['Tools/kano-f50-helper-bundled']
     metadata=json.loads(files['Tools/components.json'])

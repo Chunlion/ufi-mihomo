@@ -306,6 +306,125 @@ test('Service migrates a version 22 marker and a second application is unchanged
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+const cachedNodes = 'proxies:\n  - {name: Existing, type: socks5, server: 192.0.2.1, port: 1080}\n';
+const cacheProviderName = 'Airport: West';
+
+function cacheFixture(t, { cache = cachedNodes, pathValue = './proxy_providers/custom.yaml',
+  failure = 'subscription server HTTP 403', sourceType = 'uploaded_config', realBinary } = {}) {
+  const f = fixture(t);
+  const original = userConfig();
+  const provider = original['proxy-providers'].Custom;
+  if (pathValue === null) delete provider.path;
+  else provider.path = pathValue;
+  original['proxy-providers'] = { [cacheProviderName]: provider };
+  original['proxy-groups'][0].use = [cacheProviderName];
+  const configPath = write(f.dir, 'Proxy/config.yaml', JSON.stringify(original));
+  write(f.dir, 'Tools/config_source.conf', 'KANO_CONFIG_SOURCE=' + sourceType + '\n');
+  write(f.dir, 'Proxy/subscription_urls.txt', '# KANO_SUB_CONVERT_MODE=local\n');
+  const cachePath = path.join(f.dir, 'Proxy', pathValue || ('proxies/' + require('node:crypto').createHash('md5').update(provider.url).digest('hex')));
+  if (cache !== null) write(f.dir, path.relative(f.dir, cachePath), cache);
+  const binary = write(f.dir, 'controller', realBinary || '#!/bin/sh\n'
+    + 'test "$1" = prepare || exit 2\n'
+    + 'echo prepare >> "$CLASH_ROOT/controller.calls"\n'
+    + 'if [ "$("$CLASH_ROOT/Tools/yq_linux_arm64" e -r \'.["proxy-providers"]["Airport: West"].type\' "$CLASH_ROOT/Proxy/config.yaml")" = http ]; then\n'
+    + '  printf "F50_ERROR=provider Airport: West: %s\\n" "$FAILURE"; exit 1\n'
+    + 'fi\n');
+  fs.chmodSync(binary, 0o755);
+  return { ...f, original, configPath, cachePath, binary,
+    run(action, additional = '', env = {}) {
+      return shell(helpers + '\nbinary=' + quote(binary) + '\nF50_OPERATION_LOCK="$CLASH_ROOT/lease"\n'
+        + 'f50_save_original_config ' + quote(action) + ' || exit 1\n'
+        + 'f50_prepare_cached_providers ' + quote(action) + ' || exit 1\n'
+        + 'cp "$CLASH_ROOT/Proxy/config.yaml" "$CLASH_ROOT/prepared.yaml" || exit 1\n'
+        + additional + '\nf50_restore_original_config || exit 1\necho RELOAD=$F50_CONFIG_RELOAD_REQUIRED\n',
+      { CLASH_ROOT: f.dir, FAILURE: failure, ...env });
+    },
+  };
+}
+
+for (const [action, failure] of [
+  ['start', 'subscription server HTTP 403'],
+  ['boot', 'subscription server HTTP 503'],
+  ['restart', 'context deadline exceeded'],
+]) test('uploaded HTTP provider startup falls back to validated cache / ' + action, { skip: !yq }, t => {
+  const f = cacheFixture(t, { failure });
+  const result = f.run(action);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /^F50_WARNING=provider_cache_fallback:Airport: West$/m);
+  assert.match(result.stdout, /^RELOAD=1$/m);
+  const prepared = read(path.join(f.dir, 'prepared.yaml'))['proxy-providers'][cacheProviderName];
+  const { url, ...fields } = f.original['proxy-providers'][cacheProviderName];
+  assert.deepEqual(prepared, { ...fields, type: 'file' },
+    'only provider transport changes in the temporary configuration');
+  assert.deepEqual(read(f.configPath), f.original, 'HTTP provider and all custom fields are restored');
+  assert.equal(fs.readFileSync(f.cachePath, 'utf8'), cachedNodes);
+  assert.ok(!fs.readdirSync(path.join(f.dir, 'Proxy')).some(name => name.includes('.original.')));
+});
+
+test('HTTP provider without an explicit path uses the core URL MD5 cache', { skip: !yq }, t => {
+  const f = cacheFixture(t, { pathValue: null });
+  const result = f.run('boot');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const prepared = read(path.join(f.dir, 'prepared.yaml'))['proxy-providers'][cacheProviderName];
+  assert.equal(prepared.path, path.relative(path.join(f.dir, 'Proxy'), f.cachePath));
+  assert.deepEqual(read(f.configPath), f.original);
+});
+
+for (const [label, cache] of [
+  ['missing', null], ['empty', ''], ['invalid YAML', 'proxies: ['], ['no proxies', 'proxies: []\n'], ['invalid proxy', 'proxies: [{}]\n'],
+]) test('a ' + label + ' cache cannot hide the prefetch failure', { skip: !yq }, t => {
+  const f = cacheFixture(t, { cache });
+  const before = fs.readFileSync(f.configPath, 'utf8');
+  const result = f.run('boot');
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /F50_ERROR=provider Airport: West: subscription server HTTP 403/);
+  assert.doesNotMatch(result.stdout, /provider_cache_fallback/);
+  assert.equal(fs.readFileSync(f.configPath, 'utf8'), before, 'failed prefetch rolls back the configuration exactly');
+  assert.ok(!fs.existsSync(path.join(f.dir, 'prepared.yaml')));
+});
+
+test('a later failing provider without cache still blocks startup after another provider falls back', { skip: !yq }, t => {
+  const f = cacheFixture(t, { realBinary: '#!/bin/sh\n'
+    + 'if [ "$("$CLASH_ROOT/Tools/yq_linux_arm64" e -r \'.["proxy-providers"]["Airport: West"].type\' "$CLASH_ROOT/Proxy/config.yaml")" = http ]; then\n'
+    + '  echo "F50_ERROR=provider Airport: West: subscription server HTTP 403"; exit 1\n'
+    + 'fi\n'
+    + 'echo "F50_ERROR=provider Backup: subscription server HTTP 503"; exit 1\n' });
+  f.original['proxy-providers'].Backup = { type: 'http', url: 'https://example.test/backup', path: './missing.yaml' };
+  fs.writeFileSync(f.configPath, JSON.stringify(f.original));
+  const before = fs.readFileSync(f.configPath, 'utf8');
+  const result = f.run('boot');
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /^F50_WARNING=provider_cache_fallback:Airport: West$/m);
+  assert.match(result.stdout, /^F50_ERROR=provider Backup: subscription server HTTP 503$/m);
+  assert.equal(fs.readFileSync(f.configPath, 'utf8'), before);
+  assert.equal(fs.readFileSync(f.cachePath, 'utf8'), cachedNodes);
+  assert.ok(!fs.existsSync(path.join(f.dir, 'prepared.yaml')));
+});
+
+test('invalid subscription URLs remain errors even if a cache exists', { skip: !yq }, t => {
+  const f = cacheFixture(t, { failure: 'subscription host is not allowed' });
+  assert.equal(f.run('start').status, 1);
+  assert.deepEqual(read(f.configPath), f.original);
+});
+
+test('template-driven config and explicit prepare retain their existing download behavior', { skip: !yq }, t => {
+  const f = cacheFixture(t, { sourceType: 'template.yaml' });
+  assert.equal(f.run('boot').status, 0);
+  assert.ok(!fs.existsSync(path.join(f.dir, 'controller.calls')));
+  const uploaded = cacheFixture(t);
+  assert.equal(uploaded.run('prepare').status, 0);
+  assert.ok(!fs.existsSync(path.join(uploaded.dir, 'controller.calls')));
+});
+
+test('a healthy provider follows the usual Controller preparation without cache fallback', { skip: !yq }, t => {
+  const f = cacheFixture(t, { realBinary: '#!/bin/sh\necho prepare >> "$CLASH_ROOT/controller.calls"\nexit 0\n' });
+  const result = f.run('start');
+  assert.equal(result.status, 0);
+  assert.equal(fs.readFileSync(path.join(f.dir, 'controller.calls'), 'utf8'), 'prepare\n');
+  assert.doesNotMatch(result.stdout, /provider_cache_fallback/);
+  assert.deepEqual(read(f.configPath), f.original);
+});
+
 // real_templates.test.js creates these offline projections with F50_TEMPLATE_CORE_INPUTS.
 // Only the Controller's prepare command and the Service's configuration helpers run;
 // no core start, policy apply, routing operation, or external resource access is needed.
@@ -315,6 +434,61 @@ const mihomo = process.env.F50_TEST_MIHOMO;
 const noNetwork = process.env.F50_TEST_NO_NETWORK;
 const coreInputs = process.env.F50_TEMPLATE_CORE_INPUTS;
 const actualControllerReady = yq && controller && qemu && mihomo && noNetwork && coreInputs;
+test('actual ARM64 Controller prepares cached HTTP provider offline and restores HTTP mode', {
+  skip: !yq || !qemu || !mihomo || process.platform !== 'linux',
+}, t => {
+  const f = cacheFixture(t);
+  const controllerFile = path.join(f.dir, 'clashctl_arm64');
+  const controllerBytes = spawnSync('unzip', ['-p', path.join(root, 'tproxy-yq.zip'), 'Scripts/clashctl_arm64'], { maxBuffer: 16 * 1024 * 1024 });
+  assert.equal(controllerBytes.status, 0, String(controllerBytes.stderr));
+  fs.writeFileSync(controllerFile, controllerBytes.stdout, { mode: 0o755 });
+  const networkGuard = path.join(f.dir, 'no-network');
+  const compiled = spawnSync('cc', [path.join(root, 'tests/tproxy/no_network.c'), '-o', networkGuard], { encoding: 'utf8' });
+  assert.equal(compiled.status, 0, compiled.stderr);
+  const launch = quote(networkGuard) + ' ' + quote(qemu) + ' ' + quote(controllerFile);
+  fs.writeFileSync(f.binary, '#!/bin/sh\nexec ' + launch + ' "$@"\n', { mode: 0o755 });
+  const original = {
+    'external-controller': '127.0.0.1:7788', secret: 'fixture-secret',
+    'proxy-providers': { [cacheProviderName]: { type: 'http', url: 'https://8.8.8.8/offline-fixture',
+      path: './proxy_providers/custom.yaml', interval: 3600, 'health-check': { enable: false } } },
+    'proxy-groups': [{ name: 'Proxy', type: 'select', use: [cacheProviderName] }],
+    rules: ['MATCH,Proxy'],
+  };
+  write(f.dir, 'Proxy/config.yaml', JSON.stringify(original));
+  write(f.dir, 'Policy/options.conf', 'traffic_mode=off\ntransparent=off\nipv6=off\ndns_hijack=off\n');
+  fs.writeFileSync(path.join(f.dir, 'Proxy/Clash.Core'), '#!/bin/sh\nexec ' + quote(networkGuard) + ' ' + quote(mihomo) + ' "$@"\n', { mode: 0o755 });
+  const curl = write(f.dir, 'bin/curl', '#!/bin/sh\n'
+    + 'echo invoked >> "$CLASH_ROOT/curl.calls"\n'
+    + 'while [ "$#" -gt 0 ]; do if [ "$1" = -D ]; then shift; printf "HTTP/1.1 403 Forbidden\\r\\n\\r\\n" > "$1"; fi; shift; done\n'
+    + 'printf "Forbidden\\n403"\n');
+  fs.chmodSync(curl, 0o755);
+  const env = { CLASH_ROOT: f.dir, PATH: path.dirname(curl) + path.delimiter + process.env.PATH };
+  const failed = spawnSync(f.binary, ['prepare'], { env: { ...process.env, ...env }, encoding: 'utf8', timeout: 30000 });
+  assert.equal(failed.status, 1, failed.stdout + failed.stderr);
+  assert.match(failed.stdout + failed.stderr, /F50_ERROR=provider Airport: West:/);
+  assert.equal(fs.readFileSync(f.cachePath, 'utf8'), cachedNodes);
+  // Start uses the same Controller prepare path; run it with the projected file provider, then validate
+  // and restore the original HTTP provider using the real core. No core is launched or network modified.
+  const result = f.run('boot', '"$binary" prepare || exit 1\n', env);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /^F50_WARNING=provider_cache_fallback:Airport: West$/m);
+  assert.match(result.stdout, /CONFIG_PREPARED_FIXED_PROFILE/);
+  const restored = read(f.configPath);
+  assert.deepEqual(restored['proxy-providers'], original['proxy-providers']);
+  assert.deepEqual(restored['proxy-groups'], original['proxy-groups']);
+  assert.deepEqual(restored.rules, original.rules);
+  assert.equal(fs.readFileSync(f.cachePath, 'utf8'), cachedNodes);
+  const invalid = 'proxies:\n  - {name: Invalid, type: no-such-protocol}\n';
+  fs.writeFileSync(f.cachePath, invalid);
+  const before = fs.readFileSync(f.configPath, 'utf8');
+  const rejected = f.run('boot', '', env);
+  assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
+  assert.match(rejected.stdout, /F50_ERROR=provider_cache_invalid/);
+  assert.doesNotMatch(rejected.stdout, /provider_cache_fallback/);
+  assert.equal(fs.readFileSync(f.configPath, 'utf8'), before);
+  assert.equal(fs.readFileSync(f.cachePath, 'utf8'), invalid);
+});
+
 for (const input of ['merge keys', 'Kerronex flow mappings']) test(`committed ${input} remain readable by the actual Controller snapshot`, {
   skip: !yq || !controller || !qemu || input !== 'merge keys' && !process.env.F50_TEMPLATE_REPO,
 }, async t => {

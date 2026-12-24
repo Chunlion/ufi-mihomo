@@ -444,7 +444,7 @@ test('Service version 20 migrates before restoring the selected Gist TUN stack',
     assert.equal(patch.status, 0, patch.stdout + patch.stderr);
     const migrated = fs.readFileSync(file, 'utf8');
     assert.equal((migrated.match(/^# KANO_ORIGINAL_CONFIG_PRESERVATION=/gm) || []).length, 1);
-    assert.match(migrated, /^# KANO_ORIGINAL_CONFIG_PRESERVATION=25$/m);
+    assert.match(migrated, /^# KANO_ORIGINAL_CONFIG_PRESERVATION=26$/m);
     assert.notEqual(migrated, legacy);
     write(dir, 'Tools/config_source.conf', 'KANO_CONFIG_SOURCE=uploaded_config\n');
     fs.symlinkSync(process.env.F50_TEST_YQ, path.join(dir, 'Tools/yq_linux_arm64'));
@@ -452,7 +452,7 @@ test('Service version 20 migrates before restoring the selected Gist TUN stack',
     const runtime = write(dir, 'runtime.yaml', 'tun: {enable: true, stack: mixed}\n');
     const core = write(dir, 'Proxy/Clash.Core', '#!/bin/sh\nexit 0\n');
     fs.chmodSync(core, 0o755);
-    const helpers = slice('# KANO_ORIGINAL_CONFIG_PRESERVATION=25', '\nF50_OPERATION_LOCK=', migrated);
+    const helpers = slice('# KANO_ORIGINAL_CONFIG_PRESERVATION=26', '\nF50_OPERATION_LOCK=', migrated);
     const restored = shell(helpers + `\nf50_save_original_config start || exit 1
 cp ${quote(runtime)} "$CLASH_ROOT/Proxy/config.yaml" || exit 1
 f50_restore_original_config || exit 1

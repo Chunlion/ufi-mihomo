@@ -31,7 +31,7 @@ const copyBackupFile = () => {
 const runPacked = (calls) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f50-pack-'));
   const file = path.join(dir, 'probe.sh');
-  fs.writeFileSync(file, ['set -e', 'PKG_DIR=$(mktemp -d)', 'packed_count=0', copyBackupFile(), ...calls].join('\n'));
+  fs.writeFileSync(file, ['set -e', 'PKG_DIR=$(mktemp -d)', 'packed_count=0', 'omitted_count=0', copyBackupFile(), ...calls].join('\n'));
   return execFileSync('sh', [file], { encoding: 'utf8' });
 };
 
@@ -72,4 +72,43 @@ test('export defaults missing provenance files while retaining the saved subscri
     'echo COUNT=$packed_count',
   ]);
   assert.match(out, /COUNT=2/);
+});
+
+
+test('fixed IPv6 SNAT mappings are copied when present, omitted when absent, and optional on restore', { skip: !canRunSh && 'sh unavailable' }, () => {
+  const out = runPacked([
+    'copy_backup_file /nonexistent/mappings ipv6_snat_mappings.txt',
+    'test ! -e "$PKG_DIR/ipv6_snat_mappings.txt" && test "$omitted_count" = 1',
+    'printf "%s\\n" "br0|aa:bb:cc:dd:ee:01|::248|R3G" > "$PKG_DIR/source"',
+    'copy_backup_file "$PKG_DIR/source" ipv6_snat_mappings.txt',
+    'cmp "$PKG_DIR/source" "$PKG_DIR/ipv6_snat_mappings.txt" && test "$packed_count" = 1',
+  ]);
+  assert.match(out, /OMITTED_OPTIONAL: ipv6_snat_mappings\.txt/);
+  assert.match(out, /PACKED: ipv6_snat_mappings\.txt/);
+  const vm = require('node:vm');
+  const from = source.indexOf('  const configFile ='), to = source.indexOf('  const editableLocalFiles =', from);
+  const block = source.slice(from, to);
+  const context = Object.fromEntries([...new Set(block.match(/CLASH_[A-Z0-9_]+/g))].map(name => [name, '/fixture/' + name]));
+  context.CLASH_IPV6_SNAT_MAPPINGS_FILE = '/fixture/Policy/ipv6_snat_mappings.txt';
+  const files = vm.runInNewContext(block + '\nconfigPackageBackupFiles()', context);
+  assert.equal(files.find(x => x.label === 'ipv6_snat_mappings.txt').optional, true);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f50-mappings-restore-'));
+  try {
+    const start = source.indexOf('        stage_restore_file() {'), end = source.indexOf('        export F50_LIVE_CONFIG=', start);
+    const functions = source.slice(start, end).replaceAll('\\\\', '\\');
+    const out = execFileSync('sh', ['-s'], {encoding: 'utf8', env: {...process.env, ROOT: dir}, input: `set -e
+STAGE="$ROOT/stage"; ROLLBACK_DIR="$ROOT/rollback"; mkdir -p "$STAGE" "$ROLLBACK_DIR"; dst="$ROOT/ipv6_snat_mappings.txt"
+printf old > "$dst"
+${functions}
+stage_restore_file ipv6_snat_mappings.txt "$dst" 1
+commit_restore_file ipv6_snat_mappings.txt "$dst"
+[ "$(cat "$dst")" = old ]
+printf new > "$STAGE/ipv6_snat_mappings.txt"
+stage_restore_file ipv6_snat_mappings.txt "$dst" 1
+commit_restore_file ipv6_snat_mappings.txt "$dst"
+[ "$(cat "$dst")" = new ] && [ "$(cat "$ROLLBACK_DIR/ipv6_snat_mappings.txt")" = old ]
+`});
+    assert.match(out, /PRESERVED_OPTIONAL: ipv6_snat_mappings\.txt/);
+    assert.match(out, /RESTORED: ipv6_snat_mappings\.txt/);
+  } finally { fs.rmSync(dir, {recursive: true, force: true}); }
 });

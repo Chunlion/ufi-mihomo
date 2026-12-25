@@ -1030,9 +1030,9 @@ disable_unsupported_ipv6_dns_hijack() {
 F50_SERVICE_TARGET=${service}
 [ -f "$F50_SERVICE_TARGET" ] && [ ! -L "$F50_SERVICE_TARGET" ] || { echo F50_ERROR=service_patch_unsafe; exit 1; }
 if grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$F50_SERVICE_TARGET" && grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=27' "$F50_SERVICE_TARGET" &&
-  grep -qx '# KANO_CURL_ABSOLUTE=1' "$F50_SERVICE_TARGET" && grep -qx '# KANO_TUN_IPV6_RETURN=4' "$F50_SERVICE_TARGET" &&
+  grep -qx '# KANO_CURL_ABSOLUTE=1' "$F50_SERVICE_TARGET" && grep -qx '# KANO_TUN_IPV6_RETURN=5' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$F50_SERVICE_TARGET" &&
-  grep -qx '# KANO_IPV6_DNS_SPLIT=15' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
+  grep -qx '# KANO_IPV6_DNS_SPLIT=17' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
   echo F50_SERVICE_PATCH_COMMITTED=1
   exit 0
 fi
@@ -1137,7 +1137,7 @@ awk -v functions="$FUNCTIONS" -v panel_guarded="$panel_guarded" -v panel_skip="$
 patch_finish
 fi
 ${buildF50ServiceCurlPatchScript('"$SERVICE"')} || exit 1
-if ! grep -qx '# KANO_TUN_IPV6_RETURN=4' "$SERVICE"; then
+if ! grep -qx '# KANO_TUN_IPV6_RETURN=5' "$SERVICE"; then
 TMP="$SERVICE.tun6.$$"
 patch_setup
 printf '%s' ${shellQuote(buildF50Tun6CompatFunctions())} > "$FUNCTIONS" || exit 1
@@ -1145,7 +1145,7 @@ awk -v functions="$FUNCTIONS" '
   /^f50_prepare_tun6_stack\\(\\) \\{/ { skipping=1 }
   /^f50_check_mips_version\\(\\) \\{/ { skipping=1 }
   skipping { if($0=="# KANO_TUN6_STACK_COMPAT=1" || $0=="# KANO_TUN_STACK_COMPAT=1") skipping=0; next }
-  $0 == "# KANO_TUN_AUTO_MIPS=1" || $0 == "# KANO_TUN_IPV6_RETURN=1" || $0 == "# KANO_TUN_IPV6_RETURN=2" || $0 == "# KANO_TUN_IPV6_RETURN=3" || $0 == "# KANO_TUN_IPV6_RETURN=4" { next }
+  $0 == "# KANO_TUN_AUTO_MIPS=1" || $0 == "# KANO_TUN_IPV6_RETURN=1" || $0 == "# KANO_TUN_IPV6_RETURN=2" || $0 == "# KANO_TUN_IPV6_RETURN=3" || $0 == "# KANO_TUN_IPV6_RETURN=4" || $0 == "# KANO_TUN_IPV6_RETURN=5" { next }
   $0 == "f50_prepare_tun6_stack \\"$action\\" || exit 1" || $0 == "    f50_finish_tun6_stack || exit 1" { next }
   $0 == "f50_check_tun_stack \\"$action\\" || exit 1" || $0 == "f50_prepare_tun_stack \\"$action\\" || exit 1" || $0 == "f50_prepare_tun_stack \\"$@\\" || exit 1" || $0 == "    f50_finish_tun_stack || exit 1" { next }
   $0 == "action=$1" { while ((getline line < functions) > 0) print line; close(functions); helpers++ }
@@ -1158,7 +1158,7 @@ awk -v functions="$FUNCTIONS" '
 patch_finish
 fi
 if ! grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$SERVICE" ||
-   ! grep -qx '# KANO_IPV6_DNS_SPLIT=15' "$SERVICE"; then
+   ! grep -qx '# KANO_IPV6_DNS_SPLIT=17' "$SERVICE"; then
 TMP="$SERVICE.dns.$$"
 patch_setup
 printf '%s' ${shellQuote(dnsCompat)} > "$FUNCTIONS" || exit 1
@@ -2085,19 +2085,24 @@ f50_tun6_return_route() {
   # Android policy routing otherwise sends the system stack's SYN-ACK to the cellular interface.
   tun6_waited=0
   while :; do
-    tun6_addresses=$(ip -6 -o addr show scope global) || { echo F50_ERROR=tun6_address_query_failed; return 1; }
-    tun6_prefixes=$(printf '%s\\n' "$tun6_addresses" | awk '$2=="KanoTun" && $3=="inet6" && $4 ~ /^[0-9a-fA-F:]+\\/[0-9]+$/ && $4 !~ /^[fF][eE]80:/ && !seen[$4]++ {print $4}') || { echo F50_ERROR=tun6_address_parse_failed; return 1; }
+    tun6_prefixes=$(f50_tun6_prefixes); tun6_rc=$?
+    case "$tun6_rc" in
+      0) ;;
+      2) echo F50_ERROR=tun6_address_query_failed; return 1;;
+      *) echo F50_ERROR=tun6_address_parse_failed; return 1;;
+    esac
     if [ -n "$tun6_prefixes" ] || [ "$1" = verify ] || [ "$tun6_waited" -ge 2 ]; then break; fi
     sleep 1; tun6_waited=$((tun6_waited + 1))
   done
   [ -n "$tun6_prefixes" ] || { echo F50_ERROR=tun6_address_missing; return 1; }
   for tun6_prefix in $tun6_prefixes; do
     if [ "$1" = verify ]; then
-      tun6_return=$(ip -6 route show table 17667 exact "$tun6_prefix") || { echo F50_ERROR=tun6_route_query_failed; return 1; }
-      printf '%s\\n' "$tun6_return" | awk '
-        $1 ~ /:/ {dev="";proto="";for(i=2;i<NF;i++){if($i=="dev")dev=$(i+1);if($i=="proto")proto=$(i+1)}
-          if(dev=="KanoTun" && proto=="242")found=1}
-        END{exit !found}' || { echo F50_ERROR=tun6_return_route_missing; return 1; }
+      f50_tun6_verify_route "$tun6_prefix"; tun6_rc=$?
+      case "$tun6_rc" in
+        0) ;;
+        2) echo F50_ERROR=tun6_route_query_failed; return 1;;
+        *) echo F50_ERROR=tun6_return_route_missing; return 1;;
+      esac
     else
       ip -6 route replace "$tun6_prefix" dev KanoTun table 17667 proto 242 || {
         echo F50_ERROR=tun6_return_route_failed; return 1
@@ -2108,7 +2113,7 @@ f50_tun6_return_route() {
 }
 # KANO_TUN_STACK_COMPAT=1
 # KANO_TUN_AUTO_MIPS=1
-# KANO_TUN_IPV6_RETURN=4
+# KANO_TUN_IPV6_RETURN=5
 `; }
 function buildF50Ipv6DnsCompatFunctions() {
   // The DNS fallback temporarily disables the controller's single hijack flag under the lease.
@@ -2236,7 +2241,7 @@ f50_expand_ipv6_bypass_suffixes() {
   [ -f "$sf" ] && [ ! -L "$sf" ] || return 0
   [ ! -L "$bf" ] || { echo F50_ERROR=invalid_device_bypass_path; return 1; }
   sl=$(tr -d '\\r' < "$sf" 2>/dev/null | sed 's/#.*//;s/[[:space:]]//g;/^$/d')
-  pa=""
+  pa=""; se=""
   if [ -n "$sl" ]; then
     pa=$(f50_ipv6_lan_addresses) || { echo F50_WARNING=ipv6_bypass_probe_failed; return 0; }
   fi
@@ -2269,8 +2274,9 @@ f50_expand_ipv6_bypass_suffixes() {
     BEGIN{np=split(pa,plist,"\\n");pc=0;for(j=1;j<=np;j++){if(plist[j]=="")continue;if(!e6(plist[j],pt))exit 1;pc++;for(i=1;i<=4;i++)px[pc,i]=pt[i]}if(!pc)exit 1}
     /^::[0-9a-fA-F:]+$/{if(!e6($0,s)||s[1]||s[2]||s[3]||s[4]||(!s[5]&&!s[6]&&!s[7]&&s[8]<2))next;for(j=1;j<=pc;j++){for(i=1;i<=4;i++)s[i]=px[j,i];ip=f6(s);if(!u[ip]++)print ip " # kano-v6-suffix"}}
   ') || { echo F50_ERROR=ipv6_bypass_suffix_expand_failed; return 1; }
+  se=$(printf '%s\\n' "$se" | LC_ALL=C sort -u) || return 1
   if [ "$2" = check ]; then
-    [ "$se" = "$(grep 'kano-v6-suffix$' "$bf" 2>/dev/null)" ] || return 2
+    [ "$se" = "$(grep 'kano-v6-suffix$' "$bf" 2>/dev/null | LC_ALL=C sort -u)" ] || return 2
     return 0
   fi
   mkdir -p "$r/Policy" || return 1
@@ -2351,7 +2357,7 @@ f50_dns_ready() (
   done
 )
 f50_dns_rules_state() (
-  rules=$(iptables -w 1 -t nat -S 2>/dev/null) || { echo unknown; exit; }
+  rules=$("\${2:-iptables}" -w 1 -t nat -S 2>/dev/null) || { echo unknown; exit; }
   printf '%s\\n' "$rules" | awk -v port="$1" '
     $1=="-A" && ($2=="PREROUTING" || $2=="KANO_F50_DNS") {
       p=d=j=to=""
@@ -2384,6 +2390,67 @@ f50_watch_owner() {
   [ ! -e "$1/stopped" ] && [ -r "$1/.ipv6-watch" ] && read -r owner < "$1/.ipv6-watch" &&
     [ "$owner" = "$2" ] && grep -Eq '^traffic_mode=(tun|tproxy)$' "$1/options.conf"
 }
+# Read-only address/route checks shared by TUN verification and the watcher.
+f50_tun6_prefixes() (
+  tun6_addresses=$(ip -6 -o addr show scope global 2>/dev/null) || exit 2
+  printf '%s\\n' "$tun6_addresses" | awk '$2=="KanoTun" && $3=="inet6" && $4 ~ /^[0-9a-fA-F:]+\\/[0-9]+$/ && $4 !~ /^[fF][eE]80:/ && !seen[$4]++ {print $4}' || exit 3
+)
+f50_tun6_verify_route() (
+  tun6_return=$(ip -6 route show table 17667 exact "$1" 2>/dev/null) || exit 2
+  printf '%s\\n' "$tun6_return" | awk '
+        $1 ~ /:/ {dev="";proto="";for(i=2;i<NF;i++){if($i=="dev")dev=$(i+1);if($i=="proto")proto=$(i+1)}
+          if(dev=="KanoTun" && proto=="242")found=1}
+        END{exit !found}'
+)
+f50_watch_ipv6_reason() (
+  opt=$1; wan=$2; pid=$3
+  grep -qx 'ipv6=on' "$opt" && printf '%s\\n' "$wan" | grep -q '^wan 6 ' || exit 0
+  mode=$(sed -n 's/^traffic_mode=//p' "$opt" | head -1)
+  case "$mode" in tproxy|tun) ;; *) exit 0;; esac
+  # Only inspect successfully read snapshots when an IPv6 uplink is available.
+  pre6=$(ip6tables -w 1 -t mangle -S PREROUTING 2>/dev/null) || exit 0
+  rules6=$(ip -6 rule show 2>/dev/null) || exit 0
+  routes6=$(ip -6 route show table all 2>/dev/null) || exit 0
+  if ! printf '%s\\n' "$pre6" | grep -Eq ' -j KANO_F50_PRE( |$)' ||
+     ! printf '%s\\n' "$rules6" | awk '$1=="1777:" {
+       src=mark=tab="";for(i=2;i<NF;i++){if($i=="from")src=$(i+1);if($i=="fwmark")mark=$(i+1);if($i=="lookup")tab=$(i+1)}
+       if(src=="all" && tab=="17666" && (mark=="0x10000000/0x10000000" || mark=="268435456/268435456"))found=1}
+       END{exit !found}' ||
+     ! printf '%s\\n' "$routes6" | awk -v mode="$mode" '
+       {dev=tab=proto="";for(i=1;i<NF;i++){if($i=="dev")dev=$(i+1);if($i=="table")tab=$(i+1);if($i=="proto")proto=$(i+1)}
+        if(tab=="17666" && proto=="242" && ((mode=="tproxy" && $1=="local" && ($2=="default" || $2=="::/0") && dev=="lo") || (mode=="tun" && ($1=="default" || $1=="::/0") && dev=="KanoTun")))found=1}
+       END{exit !found}'; then
+    echo ipv6-policy; exit
+  fi
+  # Explicit system/mixed stacks need an owned return route for every current TUN prefix.
+  if [ "$mode" = tun ] && grep -Eq '^tun_stack=(system|mixed)$' "$opt"; then
+    tun6=$(f50_tun6_prefixes) || exit 0
+    if [ -n "$tun6" ]; then
+      # An empty owned table in the successful snapshot is a known loss even
+      # on ip implementations which fail an exact query for an absent table.
+      if ! printf '%s\\n' "$routes6" | awk '
+        {dev=tab=proto="";for(i=1;i<NF;i++){if($i=="dev")dev=$(i+1);if($i=="table")tab=$(i+1);if($i=="proto")proto=$(i+1)}
+         if(dev=="KanoTun" && tab=="17667" && proto=="242")found=1}
+        END{exit !found}'; then
+        echo ipv6-policy; exit
+      fi
+      for tun6_prefix in $tun6; do
+        f50_tun6_verify_route "$tun6_prefix"; tun6_rc=$?
+        case "$tun6_rc" in
+          1) echo ipv6-policy; exit;;
+          0) ;;
+          *) exit 0;;
+        esac
+      done
+    fi
+  fi
+  if grep -qx 'dns_hijack=on' "$opt" && f50_dns_port "$opt"; then
+    # An absent or unreadable IPv6 NAT table reports unknown, not a fault.
+    case "$(f50_dns_rules_state "$port" ip6tables)" in
+      absent|partial) [ "$(f50_dns_sockets "$pid" "$port")" != ready ] || echo ipv6-dns;;
+    esac
+  fi
+)
 f50_watch_reason() (
   opt="$CLASH_ROOT/Policy/options.conf"
   pid=$(f50_core_pid); rc=$?
@@ -2393,13 +2460,19 @@ f50_watch_reason() (
   if grep -qx 'traffic_mode=tproxy' "$opt" && ! printf '%s\\n' "$pre" | grep -Eq ' -j KANO_F50_PRE( |$)'; then
     echo policy; exit
   fi
-  grep -qx 'dns_hijack=on' "$opt" && f50_dns_port "$opt" || exit 0
-  rules=$(f50_dns_rules_state "$port")
-  case "$rules" in unknown|order) exit 0;; esac
-  case "$(f50_dns_sockets "$pid" "$port"):$rules" in
-    missing:ready|missing:partial) echo detach ;;
-    ready:absent|ready:partial) echo dns ;;
-  esac
+  if grep -qx 'dns_hijack=on' "$opt" && f50_dns_port "$opt"; then
+    rules=$(f50_dns_rules_state "$port")
+    case "$rules" in unknown|order) exit 0;;
+      *) case "$(f50_dns_sockets "$pid" "$port"):$rules" in
+        missing:ready|missing:partial) echo detach; exit ;;
+        ready:absent|ready:partial) echo dns; exit ;;
+      esac;;
+    esac
+  fi
+  if grep -qx 'ipv6=on' "$opt"; then
+    if [ "$#" = 0 ]; then wan=$(f50_boot_network | grep '^wan '); else wan=$1; fi
+    f50_watch_ipv6_reason "$opt" "$wan" "$pid"
+  fi
 )
 f50_watch_repair() {
   # This is called after acquiring the Service lease. Re-evaluate the fault under the lock.
@@ -2408,14 +2481,14 @@ f50_watch_repair() {
   export F50_AUTO_REPAIR=1
   case "$3" in
     core) sh "$0" restart ;;
-    dns) f50_dns_ready "$CLASH_ROOT/Policy/options.conf" && sh "$0" policy apply ;;
-    policy|detach) sh "$0" policy apply ;;
+    dns|ipv6-dns) f50_dns_ready "$CLASH_ROOT/Policy/options.conf" && sh "$0" policy apply ;;
+    policy|detach|ipv6-policy) sh "$0" policy apply ;;
     *) return 1 ;;
   esac
 }
 f50_watch_tick() {
   wan=$(f50_boot_network | grep '^wan ')
-  fault=$(f50_watch_reason)
+  fault=$(f50_watch_reason "$wan")
   if [ -z "$fault" ] || [ -z "$wan" ]; then last_fault=; return 0; fi
   if [ "$wan" != "$last_wan" ] || [ "$fault" != "$last_fault" ]; then
     last_fault=$fault; last_wan=$wan; return 0
@@ -2462,10 +2535,10 @@ f50_watch_check() {
   f50_watch_current "$CLASH_ROOT/Policy" "$F50_V6_WATCHER" || return 1
   f50_expand_ipv6_bypass_suffixes "$CLASH_ROOT" check
   [ "$?" = 2 ] || return 0
-  watch_before=$pa
+  watch_before=$se
   sleep 3
   f50_expand_ipv6_bypass_suffixes "$CLASH_ROOT" check
-  [ "$?" = 2 ] && [ "$watch_before" = "$pa" ] || return 0
+  [ "$?" = 2 ] && [ "$watch_before" = "$se" ] || return 0
   sh "$0" policy apply || return 0
 }
 f50_boot_network() (
@@ -2649,7 +2722,7 @@ f50_run_controller() {
   return "$boot_rc"
 }
 # KANO_IPV6_SUFFIX_LAN_ONLY=2
-# KANO_IPV6_DNS_SPLIT=15
+# KANO_IPV6_DNS_SPLIT=17
 `; }
 
 function buildF50TableProbe() { return `f50_table_absent() {
@@ -3024,7 +3097,7 @@ f50_inspect${stage}
 // same filesystem. Reject symlinks in staging before probing any component.
 function buildF50InstallScript(uploaded) {
   const replacedProxyEntries = 'Clash.Core|GeoIP.dat|GeoSite.dat|WebUI|Clash.log|.git';
-  const preservedSettings = 'Tools/gist-sync Tools/subscription-settings.json Tools/subscription-state.json Tools/template.yaml Tools/template.base.yaml Tools/override.js Tools/rule_override.json Tools/rule_override_applied.json Tools/sub_rule_mode.conf Tools/sub_user_agent.conf Tools/device_notes.json Tools/config_source.conf Policy/options.conf Policy/device_bypass.txt Policy/ipv6_bypass_suffixes.txt Policy/direct_domain.list Policy/direct_ip.list Policy/proxy_domain.list Policy/reject_domain.list';
+  const preservedSettings = 'Tools/gist-sync Tools/subscription-settings.json Tools/subscription-state.json Tools/template.yaml Tools/template.base.yaml Tools/override.js Tools/rule_override.json Tools/rule_override_applied.json Tools/sub_rule_mode.conf Tools/sub_user_agent.conf Tools/device_notes.json Tools/config_source.conf Policy/options.conf Policy/device_bypass.txt Policy/ipv6_bypass_suffixes.txt Policy/ipv6_snat_mappings.txt Policy/direct_domain.list Policy/direct_ip.list Policy/proxy_domain.list Policy/reject_domain.list';
   const staged = arguments.length > 1;
   const patch = staged && /^F50_PATCH=(\/data\/\.f50-check\.[a-zA-Z0-9]{6,12}):([a-f0-9]{64})\r?$/m.exec(arguments[1]);
   if (staged && !patch) throw new Error('F50_INSTALL_CODE=service_patch_failed');
@@ -5282,7 +5355,7 @@ exit "$kano_task_rc"`;
     ...[CLASH_CONFIG, CLASH_TEMPLATE, CLASH_TEMPLATE_BASE, CLASH_SUB_URLS, CLASH_OVERRIDE_JS,
       CLASH_RULE_OVERRIDE_JSON, CLASH_RULE_OVERRIDE_APPLIED_JSON, CLASH_SUB_RULE_MODE_FILE,
       CLASH_SUB_USER_AGENT_FILE, CLASH_CONFIG_SOURCE_FILE, CLASH_POLICY_OPTIONS_FILE, CLASH_MAC_BYPASS_FILE].map(configFile),
-    ...[CLASH_DEVICE_BYPASS_FILE, CLASH_IPV6_BYPASS_SUFFIXES_FILE, CLASH_DEVICE_NOTES_FILE,
+    ...[CLASH_DEVICE_BYPASS_FILE, CLASH_IPV6_BYPASS_SUFFIXES_FILE, CLASH_IPV6_SNAT_MAPPINGS_FILE, CLASH_DEVICE_NOTES_FILE,
       CLASH_DIRECT_DOMAIN_FILE, CLASH_DIRECT_IP_FILE, CLASH_PROXY_DOMAIN_FILE, CLASH_REJECT_DOMAIN_FILE]
       .map(path => ({ ...configFile(path), optional: true })),
   ];
@@ -9635,7 +9708,7 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
         fi
         (${buildF50NatProbe()}) | sed 's/^F50_//'
         service="\${CORE%/Proxy/*}/Scripts/Clash.Service"
-        if [ -n "$PID" ] && grep -qx '# KANO_IPV6_DNS_SPLIT=15' "$service" 2>/dev/null; then
+        if [ -n "$PID" ] && grep -Eq '^# KANO_IPV6_DNS_SPLIT=(15|16|17)$' "$service" 2>/dev/null; then
           sh "$service" dns-check 2>/dev/null || :
         fi
         CFG_FILE=${shellQuote(CLASH_CONFIG)}
@@ -11427,6 +11500,7 @@ EOF_F50_RESTORE_MEMBERS
         rm -rf "$UPLOAD_DIR"/mm_config_package_* 2>/dev/null || true
         mkdir -p "$PKG_DIR"
         packed_count=0
+        omitted_count=0
         copy_backup_file() {
           src="$1"
           name="$2"
@@ -11467,6 +11541,12 @@ EOF_F50_RESTORE_MEMBERS
             rule_override.json|rule_override_applied.json)
               printf '%s' ${shellQuote(defaultRuleOverrideJsonForBackup)} > "$PKG_DIR/$name" || return 1
               ;;
+            ipv6_snat_mappings.txt)
+              # An absent mapping is not an instruction to erase existing mappings on restore.
+              omitted_count=$((omitted_count + 1))
+              echo "OMITTED_OPTIONAL: $name"
+              return 0
+              ;;
             device_notes.json)
               printf '%s\n' '{}' > "$PKG_DIR/$name" || return 1
               ;;
@@ -11480,8 +11560,8 @@ EOF_F50_RESTORE_MEMBERS
           echo "DEFAULTED: $name"
         }
         ${copyBackupFilesCmd}
-        [ "$packed_count" -eq ${backupFiles.length} ] || {
-          echo "PACK_FAILED: incomplete package ($packed_count/${backupFiles.length})"
+        [ "$((packed_count + omitted_count))" -eq ${backupFiles.length} ] || {
+          echo "PACK_FAILED: incomplete package ($packed_count copied, $omitted_count optional omissions/${backupFiles.length})"
           exit 1
         }
         if command -v tar >/dev/null 2>&1; then

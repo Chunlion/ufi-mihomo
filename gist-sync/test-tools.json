@@ -1,8 +1,8 @@
 {
   "mihomo": {
-    "version": "v1.19.31",
-    "source": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.31/mihomo-linux-amd64-v1.19.31.gz",
-    "archive_sha256": "d5e74bbddbdfff49a1aef7775bf5911da59f0d7196ed509a0ac914b3653dd5f1"
+    "version": "v1.19.35",
+    "source": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-linux-amd64-v1.19.35.gz",
+    "archive_sha256": "1230ba33f77f9da3a79583a4ebaacf12c4fb61884a4e9f178e96ced3f685f72a"
   },
   "yq": {
     "version": "v4.53.3",

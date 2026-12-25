@@ -24,6 +24,13 @@ function unpack(name) {
 }
 const service = unpack('Scripts/Clash.Service');
 
+test('regression core version matches the packaged core', () => {
+  const spec = JSON.parse(fs.readFileSync(path.join(root, 'gist-sync/test-tools.json'), 'utf8'));
+  const metadata = JSON.parse(unpack('Tools/components.json'));
+  assert.equal(spec.mihomo.version, metadata.core.version);
+  assert.equal(spec.mihomo.version, unpack('Tools/mihomo.version').trim());
+});
+
 for (const scenario of ['version', 'metadata']) {
   test('core package update / ' + scenario, () => {
     const result = spawnSync('python3', ['-c', `

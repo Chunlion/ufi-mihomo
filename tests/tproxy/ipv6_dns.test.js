@@ -176,22 +176,53 @@ ip6tables() {
 }
 ip() {
   case "$*" in
-    '-6 rule show') [ "$fault" = mark ] || echo '1777: from all fwmark 0x10000000/0x10000000 lookup 17666';;
+    '-6 rule show')
+      case "$fault" in
+        mark) :;;
+        rule_read) return 1;;
+        space) echo '1777: from all fwmark 0x10000000/0x10000000 lookup 17666';;
+        decimal) printf '1777:\\tfrom all fwmark 268435456/268435456 lookup 17666 proto static\\n';;
+        wrong_mark) printf '1777:\\tfrom all fwmark 0x10000000/0x20000000 lookup 17666\\n';;
+        *) printf '1777:\\tfrom all fwmark 0x10000000/0x10000000 lookup 17666\\n';;
+      esac;;
     '-6 route show table all')
       [ "$fault" != route_read ] || return 1
       if [ "$fault" != route ]; then
         if grep -qx 'traffic_mode=tun' "$opt"; then
-          echo 'default dev KanoTun table 17666 proto 242'; [ "$fault" = return ] || echo 'fdfe:dcba:9876::/126 dev KanoTun table 17667 proto 242'
+          echo 'default dev KanoTun table 17666 proto 242'
+          case "$fault" in
+            return|no_prefix) :;;
+            stale) echo 'fdfe:dcba:9999::/126 dev KanoTun table 17667 proto 242';;
+            *) echo 'fdfe:dcba:9876::/126 dev KanoTun table 17667 proto 242';;
+          esac
+          [ "$fault" != multi_ready ] || echo 'fd00:2::/126 dev KanoTun table 17667 proto 242'
         else echo 'local default dev lo table 17666 proto 242 metric 1024'; fi
       fi;;
-    '-6 -o addr show dev KanoTun scope global') echo '12: KanoTun inet6 fdfe:dcba:9876::1/126 scope global';;
+    '-6 -o addr show scope global')
+      case "$fault" in
+        addr_read) return 1;;
+        no_prefix) :;;
+        *) echo '12: KanoTun inet6 fdfe:dcba:9876::1/126 scope global';;
+      esac
+      case "$fault" in multi_*) echo '12: KanoTun inet6 fd00:2::1/126 scope global';; esac;;
+    '-6 route show table 17667 exact fdfe:dcba:9876::1/126')
+      case "$fault" in
+        exact_read) return 1;;
+        stale) :;;
+        *) echo 'fdfe:dcba:9876::/126 dev KanoTun proto 242';;
+      esac;;
+    '-6 route show table 17667 exact fd00:2::1/126')
+      case "$fault" in
+        multi_read) return 1;;
+        multi_ready) echo 'fd00:2::/126 dev KanoTun proto 242';;
+      esac;;
     *) return 1;;
   esac
 }
 check() { observed=$(f50_watch_reason "$wan"); [ "$observed" = "$1" ] || { echo "expected $1, got $observed"; exit 1; }; }
 nat=missing; fault=none; check ''
-for fault in jump mark route; do check ipv6-policy; done
-for fault in unreadable route_read; do check ''; done
+for fault in jump mark wrong_mark route; do check ipv6-policy; done
+for fault in unreadable route_read rule_read space decimal; do check ''; done
 fault=none; nat=unreadable; check ''
 nat=absent; check ipv6-dns
 nat=partial; check ipv6-dns
@@ -201,8 +232,13 @@ rm -f "$CLASH_ROOT/v6-probes"; wan='wan 4 rmnet0'; fault=jump; check ''; [ ! -e 
 wan='wan 6 rmnet0 fe80::1'; sed -i 's/ipv6=on/ipv6=off/' "$opt"; check ''; [ ! -e "$CLASH_ROOT/v6-probes" ] || exit 3
 sed -i 's/ipv6=off/ipv6=on/;s/traffic_mode=tproxy/traffic_mode=tun/' "$opt"
 printf 'tun_stack=system\\n' >> "$opt"
-fault=none; check ''; fault=route; check ipv6-policy; fault=return; check ipv6-policy
-sed -i 's/tun_stack=system/tun_stack=mips/' "$opt"; check ''
+for stack in system mixed; do
+  sed -i "s/^tun_stack=.*/tun_stack=$stack/" "$opt"
+  for fault in none multi_ready addr_read exact_read multi_read no_prefix; do check ''; done
+  for fault in route return stale multi_missing; do check ipv6-policy; done
+done
+fault=return
+sed -i 's/tun_stack=mixed/tun_stack=mips/' "$opt"; check ''
 # Repair rechecks the owner and live fault; both IPv6 fault types apply policy, never restart.
 echo 123 > "$CLASH_ROOT/Policy/.ipv6-watch"
 f50_watch_reason() { echo "$reason"; }
@@ -333,7 +369,7 @@ function tunFixture(coreRc = 0, version = 'Mihomo Meta v1.19.32 android arm64', 
   fs.writeFileSync(path.join(f.dir, 'Tools/yq_linux_arm64'), `#!/bin/sh\ncase "$*" in\n  *'.tun.enable == true'*) exit 0;;\n  *'.tun.stack == strenv(F50_TUN_STACK)'*) exit 1;;\n  *) printf 'stack: %s\\n' "$F50_TUN_STACK";;\nesac\n`);
   fs.writeFileSync(path.join(f.dir, 'Proxy/Clash.Core'), `#!/bin/sh\nif [ "$1" = -v ]; then echo '${version}'; exit 0; fi\nexit ${coreRc}\n`);
   for (const file of ['Tools/yq_linux_arm64', 'Proxy/Clash.Core']) fs.chmodSync(path.join(f.dir, file), 0o755);
-  f.tunInvoke = tail => spawnSync('sh', ['-s'], { encoding: 'utf8', input: `${tunHelpers}\nexport CLASH_ROOT=${quote(f.dir)}\n${tail}\n` });
+  f.tunInvoke = tail => spawnSync('sh', ['-s'], { encoding: 'utf8', input: `${helpers}\n${tunHelpers}\nexport CLASH_ROOT=${quote(f.dir)}\n${tail}\n` });
   return f;
 }
 test('TUN6 validates the candidate and requests reload before rebuilding routing', () => {
@@ -848,7 +884,7 @@ test('IPv6 TUN return-route repair waits for KanoTun to appear and ignores other
     const result = spawnSync('sh', ['-s'], {
       encoding: 'utf8',
       env: { ...process.env, CLASH_ROOT: f.dir, PATH: `${path.join(f.dir, 'bin')}:${process.env.PATH}` },
-      input: `${tunHelpers}\n${delayedIp}\nf50_prepare_tun_stack policy apply\n`,
+      input: `${helpers}\n${tunHelpers}\n${delayedIp}\nf50_prepare_tun_stack policy apply\n`,
       timeout: 10000,
     });
     assert.equal(result.status, 0, result.stdout + result.stderr);

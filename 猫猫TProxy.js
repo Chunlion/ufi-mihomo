@@ -1030,9 +1030,9 @@ disable_unsupported_ipv6_dns_hijack() {
 F50_SERVICE_TARGET=${service}
 [ -f "$F50_SERVICE_TARGET" ] && [ ! -L "$F50_SERVICE_TARGET" ] || { echo F50_ERROR=service_patch_unsafe; exit 1; }
 if grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$F50_SERVICE_TARGET" && grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=27' "$F50_SERVICE_TARGET" &&
-  grep -qx '# KANO_CURL_ABSOLUTE=1' "$F50_SERVICE_TARGET" && grep -qx '# KANO_TUN_IPV6_RETURN=4' "$F50_SERVICE_TARGET" &&
+  grep -qx '# KANO_CURL_ABSOLUTE=1' "$F50_SERVICE_TARGET" && grep -qx '# KANO_TUN_IPV6_RETURN=5' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$F50_SERVICE_TARGET" &&
-  grep -qx '# KANO_IPV6_DNS_SPLIT=16' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
+  grep -qx '# KANO_IPV6_DNS_SPLIT=17' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
   echo F50_SERVICE_PATCH_COMMITTED=1
   exit 0
 fi
@@ -1137,7 +1137,7 @@ awk -v functions="$FUNCTIONS" -v panel_guarded="$panel_guarded" -v panel_skip="$
 patch_finish
 fi
 ${buildF50ServiceCurlPatchScript('"$SERVICE"')} || exit 1
-if ! grep -qx '# KANO_TUN_IPV6_RETURN=4' "$SERVICE"; then
+if ! grep -qx '# KANO_TUN_IPV6_RETURN=5' "$SERVICE"; then
 TMP="$SERVICE.tun6.$$"
 patch_setup
 printf '%s' ${shellQuote(buildF50Tun6CompatFunctions())} > "$FUNCTIONS" || exit 1
@@ -1145,7 +1145,7 @@ awk -v functions="$FUNCTIONS" '
   /^f50_prepare_tun6_stack\\(\\) \\{/ { skipping=1 }
   /^f50_check_mips_version\\(\\) \\{/ { skipping=1 }
   skipping { if($0=="# KANO_TUN6_STACK_COMPAT=1" || $0=="# KANO_TUN_STACK_COMPAT=1") skipping=0; next }
-  $0 == "# KANO_TUN_AUTO_MIPS=1" || $0 == "# KANO_TUN_IPV6_RETURN=1" || $0 == "# KANO_TUN_IPV6_RETURN=2" || $0 == "# KANO_TUN_IPV6_RETURN=3" || $0 == "# KANO_TUN_IPV6_RETURN=4" { next }
+  $0 == "# KANO_TUN_AUTO_MIPS=1" || $0 == "# KANO_TUN_IPV6_RETURN=1" || $0 == "# KANO_TUN_IPV6_RETURN=2" || $0 == "# KANO_TUN_IPV6_RETURN=3" || $0 == "# KANO_TUN_IPV6_RETURN=4" || $0 == "# KANO_TUN_IPV6_RETURN=5" { next }
   $0 == "f50_prepare_tun6_stack \\"$action\\" || exit 1" || $0 == "    f50_finish_tun6_stack || exit 1" { next }
   $0 == "f50_check_tun_stack \\"$action\\" || exit 1" || $0 == "f50_prepare_tun_stack \\"$action\\" || exit 1" || $0 == "f50_prepare_tun_stack \\"$@\\" || exit 1" || $0 == "    f50_finish_tun_stack || exit 1" { next }
   $0 == "action=$1" { while ((getline line < functions) > 0) print line; close(functions); helpers++ }
@@ -1158,7 +1158,7 @@ awk -v functions="$FUNCTIONS" '
 patch_finish
 fi
 if ! grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$SERVICE" ||
-   ! grep -qx '# KANO_IPV6_DNS_SPLIT=16' "$SERVICE"; then
+   ! grep -qx '# KANO_IPV6_DNS_SPLIT=17' "$SERVICE"; then
 TMP="$SERVICE.dns.$$"
 patch_setup
 printf '%s' ${shellQuote(dnsCompat)} > "$FUNCTIONS" || exit 1
@@ -2085,19 +2085,24 @@ f50_tun6_return_route() {
   # Android policy routing otherwise sends the system stack's SYN-ACK to the cellular interface.
   tun6_waited=0
   while :; do
-    tun6_addresses=$(ip -6 -o addr show scope global) || { echo F50_ERROR=tun6_address_query_failed; return 1; }
-    tun6_prefixes=$(printf '%s\\n' "$tun6_addresses" | awk '$2=="KanoTun" && $3=="inet6" && $4 ~ /^[0-9a-fA-F:]+\\/[0-9]+$/ && $4 !~ /^[fF][eE]80:/ && !seen[$4]++ {print $4}') || { echo F50_ERROR=tun6_address_parse_failed; return 1; }
+    tun6_prefixes=$(f50_tun6_prefixes); tun6_rc=$?
+    case "$tun6_rc" in
+      0) ;;
+      2) echo F50_ERROR=tun6_address_query_failed; return 1;;
+      *) echo F50_ERROR=tun6_address_parse_failed; return 1;;
+    esac
     if [ -n "$tun6_prefixes" ] || [ "$1" = verify ] || [ "$tun6_waited" -ge 2 ]; then break; fi
     sleep 1; tun6_waited=$((tun6_waited + 1))
   done
   [ -n "$tun6_prefixes" ] || { echo F50_ERROR=tun6_address_missing; return 1; }
   for tun6_prefix in $tun6_prefixes; do
     if [ "$1" = verify ]; then
-      tun6_return=$(ip -6 route show table 17667 exact "$tun6_prefix") || { echo F50_ERROR=tun6_route_query_failed; return 1; }
-      printf '%s\\n' "$tun6_return" | awk '
-        $1 ~ /:/ {dev="";proto="";for(i=2;i<NF;i++){if($i=="dev")dev=$(i+1);if($i=="proto")proto=$(i+1)}
-          if(dev=="KanoTun" && proto=="242")found=1}
-        END{exit !found}' || { echo F50_ERROR=tun6_return_route_missing; return 1; }
+      f50_tun6_verify_route "$tun6_prefix"; tun6_rc=$?
+      case "$tun6_rc" in
+        0) ;;
+        2) echo F50_ERROR=tun6_route_query_failed; return 1;;
+        *) echo F50_ERROR=tun6_return_route_missing; return 1;;
+      esac
     else
       ip -6 route replace "$tun6_prefix" dev KanoTun table 17667 proto 242 || {
         echo F50_ERROR=tun6_return_route_failed; return 1
@@ -2108,7 +2113,7 @@ f50_tun6_return_route() {
 }
 # KANO_TUN_STACK_COMPAT=1
 # KANO_TUN_AUTO_MIPS=1
-# KANO_TUN_IPV6_RETURN=4
+# KANO_TUN_IPV6_RETURN=5
 `; }
 function buildF50Ipv6DnsCompatFunctions() {
   // The DNS fallback temporarily disables the controller's single hijack flag under the lease.
@@ -2385,6 +2390,18 @@ f50_watch_owner() {
   [ ! -e "$1/stopped" ] && [ -r "$1/.ipv6-watch" ] && read -r owner < "$1/.ipv6-watch" &&
     [ "$owner" = "$2" ] && grep -Eq '^traffic_mode=(tun|tproxy)$' "$1/options.conf"
 }
+# Read-only address/route checks shared by TUN verification and the watcher.
+f50_tun6_prefixes() (
+  tun6_addresses=$(ip -6 -o addr show scope global 2>/dev/null) || exit 2
+  printf '%s\\n' "$tun6_addresses" | awk '$2=="KanoTun" && $3=="inet6" && $4 ~ /^[0-9a-fA-F:]+\\/[0-9]+$/ && $4 !~ /^[fF][eE]80:/ && !seen[$4]++ {print $4}' || exit 3
+)
+f50_tun6_verify_route() (
+  tun6_return=$(ip -6 route show table 17667 exact "$1" 2>/dev/null) || exit 2
+  printf '%s\\n' "$tun6_return" | awk '
+        $1 ~ /:/ {dev="";proto="";for(i=2;i<NF;i++){if($i=="dev")dev=$(i+1);if($i=="proto")proto=$(i+1)}
+          if(dev=="KanoTun" && proto=="242")found=1}
+        END{exit !found}'
+)
 f50_watch_ipv6_reason() (
   opt=$1; wan=$2; pid=$3
   grep -qx 'ipv6=on' "$opt" && printf '%s\\n' "$wan" | grep -q '^wan 6 ' || exit 0
@@ -2395,22 +2412,36 @@ f50_watch_ipv6_reason() (
   rules6=$(ip -6 rule show 2>/dev/null) || exit 0
   routes6=$(ip -6 route show table all 2>/dev/null) || exit 0
   if ! printf '%s\\n' "$pre6" | grep -Eq ' -j KANO_F50_PRE( |$)' ||
-     ! printf '%s\\n' "$rules6" | awk '$1=="1777:" && / from all / && / fwmark (0x10000000\\/0x10000000|268435456\\/268435456) / && / lookup 17666( |$)/ {found=1} END{exit !found}' ||
+     ! printf '%s\\n' "$rules6" | awk '$1=="1777:" {
+       src=mark=tab="";for(i=2;i<NF;i++){if($i=="from")src=$(i+1);if($i=="fwmark")mark=$(i+1);if($i=="lookup")tab=$(i+1)}
+       if(src=="all" && tab=="17666" && (mark=="0x10000000/0x10000000" || mark=="268435456/268435456"))found=1}
+       END{exit !found}' ||
      ! printf '%s\\n' "$routes6" | awk -v mode="$mode" '
        {dev=tab=proto="";for(i=1;i<NF;i++){if($i=="dev")dev=$(i+1);if($i=="table")tab=$(i+1);if($i=="proto")proto=$(i+1)}
         if(tab=="17666" && proto=="242" && ((mode=="tproxy" && $1=="local" && ($2=="default" || $2=="::/0") && dev=="lo") || (mode=="tun" && ($1=="default" || $1=="::/0") && dev=="KanoTun")))found=1}
        END{exit !found}'; then
     echo ipv6-policy; exit
   fi
-  # Explicit system/mixed stacks also need the TUN-owned return route. Watch
-  # before the TUN helpers are loaded; use the already collected route snapshot.
+  # Explicit system/mixed stacks need an owned return route for every current TUN prefix.
   if [ "$mode" = tun ] && grep -Eq '^tun_stack=(system|mixed)$' "$opt"; then
-    tun6=$(ip -6 -o addr show dev KanoTun scope global 2>/dev/null) || exit 0
-    if [ -n "$tun6" ] && ! printf '%s\\n' "$routes6" | awk '
-      {dev=tab=proto="";for(i=1;i<NF;i++){if($i=="dev")dev=$(i+1);if($i=="table")tab=$(i+1);if($i=="proto")proto=$(i+1)}
-       if(dev=="KanoTun" && tab=="17667" && proto=="242")found=1}
-      END{exit !found}'; then
-      echo ipv6-policy; exit
+    tun6=$(f50_tun6_prefixes) || exit 0
+    if [ -n "$tun6" ]; then
+      # An empty owned table in the successful snapshot is a known loss even
+      # on ip implementations which fail an exact query for an absent table.
+      if ! printf '%s\\n' "$routes6" | awk '
+        {dev=tab=proto="";for(i=1;i<NF;i++){if($i=="dev")dev=$(i+1);if($i=="table")tab=$(i+1);if($i=="proto")proto=$(i+1)}
+         if(dev=="KanoTun" && tab=="17667" && proto=="242")found=1}
+        END{exit !found}'; then
+        echo ipv6-policy; exit
+      fi
+      for tun6_prefix in $tun6; do
+        f50_tun6_verify_route "$tun6_prefix"; tun6_rc=$?
+        case "$tun6_rc" in
+          1) echo ipv6-policy; exit;;
+          0) ;;
+          *) exit 0;;
+        esac
+      done
     fi
   fi
   if grep -qx 'dns_hijack=on' "$opt" && f50_dns_port "$opt"; then
@@ -2691,7 +2722,7 @@ f50_run_controller() {
   return "$boot_rc"
 }
 # KANO_IPV6_SUFFIX_LAN_ONLY=2
-# KANO_IPV6_DNS_SPLIT=16
+# KANO_IPV6_DNS_SPLIT=17
 `; }
 
 function buildF50TableProbe() { return `f50_table_absent() {
@@ -9677,7 +9708,7 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
         fi
         (${buildF50NatProbe()}) | sed 's/^F50_//'
         service="\${CORE%/Proxy/*}/Scripts/Clash.Service"
-        if [ -n "$PID" ] && grep -Eq '^# KANO_IPV6_DNS_SPLIT=(15|16)$' "$service" 2>/dev/null; then
+        if [ -n "$PID" ] && grep -Eq '^# KANO_IPV6_DNS_SPLIT=(15|16|17)$' "$service" 2>/dev/null; then
           sh "$service" dns-check 2>/dev/null || :
         fi
         CFG_FILE=${shellQuote(CLASH_CONFIG)}

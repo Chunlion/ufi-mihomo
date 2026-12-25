@@ -109,6 +109,8 @@ GistSync 的构建、复测、安全边界和实机待验证项目见 [维护说
 
 ## 源码
 
+开发和 AI 维护请先查看 [功能索引](docs/FUNCTION_INDEX.md)，按源码符号定位功能、状态与测试，并从可读源码构建压缩发行版。
+
 辅助程序 Go 源码在 `binary-helper/`，构建脚本为 `scripts/build_helper.py`，默认同时构建 GistSync 并刷新完整组件 ZIP。`clashctl` 的完整原始 Go 源码尚未取得；ARM64 HTTP 兼容修复的生成代码保存在 `scripts/patch_controller_http.js`，可从仓库组件包重建修复后的控制器：
 
 ```sh

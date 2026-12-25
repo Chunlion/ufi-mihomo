@@ -1,0 +1,33 @@
+# 功能索引
+
+开发与 AI 审查先在可读源码 [猫猫TProxy.js](../猫猫TProxy.js) 中按符号定位，不必通读压缩后的发行文件。组件关系、运行目录和事务边界见 [架构](ARCHITECTURE.md)、[网络模型](NETWORK_MODEL.md)、[恢复与事务](RECOVERY_AND_TRANSACTION.md)。
+
+## 主插件入口
+
+下表的 JS 与生成的 Shell 函数均位于主源码；测试文件位于 [tests/tproxy](../tests/tproxy)。
+
+| 功能 | 搜索符号 | 输入、状态或输出 | 定向测试 |
+| --- | --- | --- | --- |
+| 页面、状态和诊断 | `readStatusSnapshot`、`readBinarySnapshot`、`showStatusDiagnostic`、`f50Diagnostic` | 核心进程、API、配置与接管快照；未知不等于故障 | `diagnostic_degrade.test.js`、`ui_interaction.test.js` |
+| 下载、安装、升级 | `installF50PackageFromNetwork`、`installF50PackageAtDevicePath`、`buildF50InstallScript`、`f50InstallReport` | 组件 ZIP、空间预检、Service 候选及旧环境回滚 | `download_archive.test.js`、`optimization_install.test.js`、`release_consistency.test.js` |
+| 启停、开机、卸载与恢复 | `buildF50StartScript`、`buildF50ServiceLeaseGate`、`buildF50EmergencyScript`、`performF50Uninstall` | 操作租约、任务回执、`Policy/stopped`、受管资源最终复查 | `reliability.test.js`、`optimization_network.test.js` |
+| 配置、模板、覆写及备份 | `prepareTemplateFromBase`、`commitStagedYaml`、`applyUiRuleOverridesToConfig`、`restoreConfigPackageFromFile` | 基础模板、来源标记、运行 YAML、覆写文件及配置包 | `config_semantics.test.js`、`config_package.test.js`、`reliability.test.js` |
+| 订阅来源、更新、回退 | `readSubscriptionFile`、`saveSubSources`、`updateSubProviders`、`switchHttpProviderToLocal`、`f50_prepare_cached_providers` | 订阅设置、HTTP/file Provider 与节点缓存；有可用缓存才回退，保留原 HTTP 定义 | `optimization_subscription.test.js`、`config_recovery.test.js`、`http_subscription.test.js` |
+| TProxy、TUN 与私网策略 | `kprSaveNetworkState`、`buildF50NetworkHelpers`、`buildF50Tun6CompatFunctions`、`applyPolicyToolsRules` | `Policy/options.conf`、运行 YAML、受管规则、策略路由和设备绕过 | `optimization_network.test.js`、`tun_stack.test.js`、`ipv6_dns.test.js` |
+| DNS、IPv6 监测与绕过 | `buildF50Ipv6DnsCompatFunctions`、`f50_watch_ipv6_reason`、`f50_tun6_verify_route`、`f50_expand_ipv6_bypass_suffixes` | DNS 监听与接管、IPv6 默认路由与回程、动态后缀和固定 SNAT 映射 | `ipv6_dns.test.js`、`config_package.test.js` |
+| Zashboard 面板 | `ensureZashboardPanelReady`、`buildPanelUrl`、`refreshPanel` | 本地控制 API、面板资源与地址缓存 | `panel_open.test.js` |
+| Gist 与加密同步 | `f50GistDispatch`、`f50GistManaged`、`f50GistUpdateSources` | 加密请求、Gist 设置、订阅状态；[原生实现](../gist-sync/native/) | `gist_sources.test.js`、原生 Go 测试 |
+
+Service 的兼容脚本由 `buildF50OriginalServicePatchScript` 等生成，[refresh_package_service.js](../scripts/refresh_package_service.js) 同步到包内 `Scripts/Clash.Service`；浏览器发起的操作和设备开机直接运行 Service 是两条入口。Controller（clashctl）完整源码不在仓库，[patch_controller_http.js](../scripts/patch_controller_http.js) 仅负责既有 HTTP 兼容补丁。[binary-helper](../binary-helper/) 是单独的辅助程序，Mihomo 是实际代理核心。
+
+[开机自启修复.js](../开机自启修复.js)、[USB网络模式切换插件.js](../USB网络模式切换插件.js) 是独立插件，不属于主插件卸载范围。
+
+## 源码与压缩发行
+
+- 始终修改可读的 `猫猫TProxy.js`，不得把压缩产物复制回源码。功能入口、状态职责或覆盖测试变化时同步更新本索引。
+- 在仓库根目录运行 `npm install --no-save --no-package-lock esbuild` 后执行 `node scripts/compact_plugin.js --release`，生成 `dist/猫猫TProxy.js`，正式 Release 资产名为 `TProxy.js`。`dist/` 不提交。
+- 修改后按 [回归测试](REGRESSION_TESTS.md) 运行定向用例；涉及发行时通过完整 Regression CI、`compact.test.js` 与组件一致性检查。[Release assets](../.github/workflows/release-assets.yml) 从对应提交构建压缩插件和 `tproxy-yq.zip`，验证附件与 SHA-256 后发布。不改变控制器协议或密钥约定。
+
+## 验证边界
+
+2026-12-25 [正式回归](https://github.com/Chunlion/ufi-mihomo/actions/runs/51759456892) 以实际发布的 Mihomo v1.19.35 为基线，993 通过、0 失败、12 跳过。HTTP Provider 缓存回退和快捷导入已通过 F50 实机验收；IPv6 运行恢复、映射保留和旧 Service 迁移通过隔离回归。公网下游 IPv6、蜂窝前缀切换及长期运行仍需要独立实机验证。

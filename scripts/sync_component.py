@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import zipfile
 
 import requests
@@ -16,14 +17,25 @@ GITEE_UPLOAD_SECONDS = 7200
 
 def request(step, method, url, **kwargs):
     # Never log authenticated API URLs, signed upload URLs or response bodies.
-    try:
-        print(step, flush=True)
-        response = requests.request(method, url, timeout=900 if method in ('PUT', 'POST') else 180, **kwargs)
-    except requests.RequestException as error:
-        raise RuntimeError(f'{step}: {type(error).__name__}') from None
-    if not response.ok:
-        raise RuntimeError(f'{step}: HTTP {response.status_code}')
-    return response
+    attempts = 3 if method == 'GET' and url.startswith('https://gitee.com/') else 1
+    timeout = 900 if method in ('PUT', 'POST') else 180
+    print(step, flush=True)
+    for attempt in range(1, attempts + 1):
+        try:
+            response = requests.request(method, url, timeout=timeout, **kwargs)
+        except requests.RequestException as error:
+            reason = type(error).__name__
+            transient = isinstance(error, (requests.Timeout, requests.ConnectionError))
+        else:
+            if response.ok:
+                return response
+            reason = f'HTTP {response.status_code}'
+            transient = response.status_code in (502, 503, 504)
+        if not transient or attempt == attempts:
+            raise RuntimeError(f'{step}: {reason}')
+        delay = 5 * attempt
+        print(f'{step}: {reason}, retrying in {delay}s (attempt {attempt + 1}/{attempts})', flush=True)
+        time.sleep(delay)
 
 
 def digest(data):

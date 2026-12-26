@@ -151,6 +151,40 @@ if f50_watch_repair watch-repair 123 policy; then exit 5; fi
   } finally { f.close(); }
 });
 
+test('IPv6 rule deletion triggers a three-second recheck with shared cooldown', () => {
+  const f = fixture();
+  try {
+    const watch = helpers.slice(helpers.indexOf('if [ "$1" = watch-ipv6 ]'), helpers.indexOf('f50_retry_boot_service() ('));
+    for (const scenario of ['persistent', 'transient', 'wan_change']) {
+      const output = runDnsShell(`
+CLASH_ROOT=${quote(f.dir)}
+set -- watch-ipv6
+scenario=${scenario}
+f50_watch_owner() { [ -z "$started" ] || return 1; started=1; }
+f50_watch_check() { phase=deleted; }
+f50_boot_network() { echo "wan 6 rmnet$network"; }
+f50_watch_reason() { if [ "$phase" = deleted ]; then echo ipv6-policy; fi; }
+date() { echo 100; }
+sleep() {
+  if [ "$1" = 3 ] && [ "$phase" = deleted ]; then
+    echo recheck
+    if [ "$scenario" = transient ]; then phase=restored; fi
+    if [ "$scenario" = wan_change ]; then network=1; fi
+  fi
+}
+sh() { echo "$2 $4"; }
+timeout() {
+  [ "$*" = '45 ip -6 monitor address rule' ] || exit 1
+  echo 'Deleted 1776: from all iif lo lookup 17667'
+  if [ "$scenario" = persistent ]; then echo 'Deleted 1777: from all fwmark 0x10000000/0x10000000 lookup 17666'; fi
+}
+${watch}
+`);
+      assert.equal(output, scenario === 'persistent' ? 'recheck\nwatch-repair ipv6-policy' : 'recheck');
+    }
+  } finally { f.close(); }
+});
+
 test('watch detects IPv6-only policy and DNS failures without treating absent NAT or WAN as a fault', () => {
   const f = fixture();
   try {

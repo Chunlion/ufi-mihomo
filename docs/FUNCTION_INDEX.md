@@ -14,7 +14,7 @@
 | 配置、模板、覆写及备份 | `prepareTemplateFromBase`、`commitStagedYaml`、`applyUiRuleOverridesToConfig`、`restoreConfigPackageFromFile` | 基础模板、来源标记、运行 YAML、覆写文件及配置包 | `config_semantics.test.js`、`config_package.test.js`、`reliability.test.js` |
 | 订阅来源、更新、回退 | `readSubscriptionFile`、`saveSubSources`、`updateSubProviders`、`switchHttpProviderToLocal`、`f50_prepare_cached_providers` | 订阅设置、HTTP/file Provider 与节点缓存；有可用缓存才回退，保留原 HTTP 定义 | `optimization_subscription.test.js`、`config_recovery.test.js`、`http_subscription.test.js` |
 | TProxy、TUN 与私网策略 | `kprSaveNetworkState`、`buildF50NetworkHelpers`、`buildF50Tun6CompatFunctions`、`applyPolicyToolsRules` | `Policy/options.conf`、运行 YAML、受管规则、策略路由和设备绕过 | `optimization_network.test.js`、`tun_stack.test.js`、`ipv6_dns.test.js` |
-| DNS、IPv6 监测与绕过 | `buildF50Ipv6DnsCompatFunctions`、`f50_watch_ipv6_reason`、`f50_tun6_verify_route`、`f50_expand_ipv6_bypass_suffixes` | DNS 监听与接管、IPv6 默认路由、1776 回程与 1777 接管规则、动态后缀和固定 SNAT 映射 | `ipv6_dns.test.js`、`config_package.test.js` |
+| DNS、IPv6 监测与绕过 | `buildF50Ipv6DnsCompatFunctions`、`f50_watch_tick`、`f50_watch_ipv6_reason`、`f50_tun6_verify_route`、`f50_expand_ipv6_bypass_suffixes` | DNS 监听与接管、IPv6 默认路由、1776/1777 删除事件与 3 秒复查、动态后缀和固定 SNAT 映射 | `ipv6_dns.test.js`、`config_package.test.js` |
 | Zashboard 面板 | `ensureZashboardPanelReady`、`buildPanelUrl`、`refreshPanel` | 本地控制 API、面板资源与地址缓存 | `panel_open.test.js` |
 | Gist 与加密同步 | `f50GistDispatch`、`f50GistManaged`、`f50GistUpdateSources` | 加密请求、Gist 设置、订阅状态；[原生实现](../gist-sync/native/) | `gist_sources.test.js`、原生 Go 测试 |
 
@@ -29,5 +29,7 @@ Service 的兼容脚本由 `buildF50OriginalServicePatchScript` 等生成，[ref
 - 修改后按 [回归测试](REGRESSION_TESTS.md) 运行定向用例；涉及发行时通过完整 Regression CI、`compact.test.js` 与组件一致性检查。[Release assets](../.github/workflows/release-assets.yml) 从对应提交构建压缩插件和 `tproxy-yq.zip`，验证附件与 SHA-256 后发布。不改变控制器协议或密钥约定。
 
 ## 验证边界
+
+2026-12-26 F50 双栈 TProxy 实测，Service 兼容段 v19 在删除 IPv6 1776 规则后约 6.1 秒恢复该规则，约 7.4 秒释放操作锁。核心 PID 未变，未触发兜底。此次未测 TUN。
 
 2026-12-25 [正式回归](https://github.com/Chunlion/ufi-mihomo/actions/runs/51759456892) 以实际发布的 Mihomo v1.19.35 为基线，993 通过、0 失败、12 跳过。HTTP Provider 缓存回退和快捷导入已通过 F50 实机验收；IPv6 运行恢复、映射保留和旧 Service 迁移通过隔离回归。公网下游 IPv6、蜂窝前缀切换及长期运行仍需要独立实机验证。

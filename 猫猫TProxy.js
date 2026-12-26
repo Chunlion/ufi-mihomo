@@ -1032,7 +1032,7 @@ F50_SERVICE_TARGET=${service}
 if grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$F50_SERVICE_TARGET" && grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=27' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_CURL_ABSOLUTE=1' "$F50_SERVICE_TARGET" && grep -qx '# KANO_TUN_IPV6_RETURN=5' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$F50_SERVICE_TARGET" &&
-  grep -qx '# KANO_IPV6_DNS_SPLIT=18' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
+  grep -qx '# KANO_IPV6_DNS_SPLIT=19' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
   echo F50_SERVICE_PATCH_COMMITTED=1
   exit 0
 fi
@@ -1158,7 +1158,7 @@ awk -v functions="$FUNCTIONS" '
 patch_finish
 fi
 if ! grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$SERVICE" ||
-   ! grep -qx '# KANO_IPV6_DNS_SPLIT=18' "$SERVICE"; then
+   ! grep -qx '# KANO_IPV6_DNS_SPLIT=19' "$SERVICE"; then
 TMP="$SERVICE.dns.$$"
 patch_setup
 printf '%s' ${shellQuote(dnsCompat)} > "$FUNCTIONS" || exit 1
@@ -2492,6 +2492,7 @@ f50_watch_repair() {
 f50_watch_tick() {
   wan=$(f50_boot_network | grep '^wan ')
   fault=$(f50_watch_reason "$wan")
+  if [ "$1" = rule ] && [ "$fault" != ipv6-policy ]; then return 0; fi
   if [ -z "$fault" ] || [ -z "$wan" ]; then last_fault=; return 0; fi
   if [ "$wan" != "$last_wan" ] || [ "$fault" != "$last_fault" ]; then
     last_fault=$fault; last_wan=$wan; return 0
@@ -2564,15 +2565,25 @@ if [ "$1" = watch-ipv6 ]; then
   retry_after=0; reset_at=0; restarts=0; last_fault=
   sleep 3
   while f50_watch_owner "$CLASH_ROOT/Policy" "$$"; do
-    f50_watch_tick || :
-    if f50_v6_enabled "$CLASH_ROOT/Policy" && f50_watch_check && command -v timeout >/dev/null 2>&1; then
+    echo tick
+    if grep -qx 'ipv6=on' "$CLASH_ROOT/Policy/options.conf" && command -v timeout >/dev/null 2>&1; then
       start=$(date +%s)
-      timeout 45 ip -6 monitor address | while read -r event; do
-        case "$event" in *inet6*) f50_watch_check || break ;; esac
-      done
+      timeout 45 ip -6 monitor address rule
       [ "$(date +%s)" -ge $((start+5)) ] && continue
     fi
     sleep 30
+  done | while read -r event; do
+    # Keep debounce and cooldown state in one consumer across monitor restarts.
+    case "$event" in
+      tick) f50_watch_tick </dev/null || :; f50_watch_check </dev/null || : ;;
+      *Deleted*1776:*|*Deleted*1777:*) f50_watch_tick rule </dev/null || : ;;
+      *inet6*) f50_watch_check </dev/null || :; continue ;;
+      *) continue ;;
+    esac
+    if [ "$last_fault" = ipv6-policy ] && [ "$(date +%s)" -ge "$retry_after" ]; then
+      sleep 3
+      f50_watch_tick </dev/null || :
+    fi
   done
   exit 0
 fi
@@ -2725,7 +2736,7 @@ f50_run_controller() {
   return "$boot_rc"
 }
 # KANO_IPV6_SUFFIX_LAN_ONLY=2
-# KANO_IPV6_DNS_SPLIT=18
+# KANO_IPV6_DNS_SPLIT=19
 `; }
 
 function buildF50TableProbe() { return `f50_table_absent() {
@@ -9711,7 +9722,7 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
         fi
         (${buildF50NatProbe()}) | sed 's/^F50_//'
         service="\${CORE%/Proxy/*}/Scripts/Clash.Service"
-        if [ -n "$PID" ] && grep -Eq '^# KANO_IPV6_DNS_SPLIT=(15|16|17|18)$' "$service" 2>/dev/null; then
+        if [ -n "$PID" ] && grep -Eq '^# KANO_IPV6_DNS_SPLIT=(15|16|17|18|19)$' "$service" 2>/dev/null; then
           sh "$service" dns-check 2>/dev/null || :
         fi
         CFG_FILE=${shellQuote(CLASH_CONFIG)}

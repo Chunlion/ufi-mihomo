@@ -17,7 +17,9 @@ GITEE_UPLOAD_SECONDS = 7200
 
 def request(step, method, url, **kwargs):
     # Never log authenticated API URLs, signed upload URLs or response bodies.
-    attempts = 3 if method == 'GET' and url.startswith('https://gitee.com/') else 1
+    attempts = 3 if method == 'GET' and url.startswith((
+        'https://gitee.com/', 'https://api.gitcode.com/', 'https://gitcode.com/',
+    )) else 1
     timeout = 900 if method in ('PUT', 'POST') else 180
     print(step, flush=True)
     for attempt in range(1, attempts + 1):

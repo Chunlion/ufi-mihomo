@@ -15,12 +15,11 @@ NAME = 'tproxy-yq.zip'
 GITEE_UPLOAD_SECONDS = 7200
 
 
-def request(step, method, url, **kwargs):
+def request(step, method, url, *, timeout=(10, 30), **kwargs):
     # Never log authenticated API URLs, signed upload URLs or response bodies.
     attempts = 3 if method == 'GET' and url.startswith((
         'https://gitee.com/', 'https://api.gitcode.com/', 'https://gitcode.com/',
     )) else 1
-    timeout = 900 if method in ('PUT', 'POST') else 180
     print(step, flush=True)
     for attempt in range(1, attempts + 1):
         try:
@@ -74,22 +73,39 @@ def list_gitee_attachments(files, auth):
         page += 1
 
 
-def sync_gitee(files, auth, public, assets, data, expected):
+def sync_gitee(files, auth, assets, data, expected):
     previous = {str(a['id']) for a in assets if a['name'] == NAME}
-    upload_gitee(files, auth, data)
+    try:
+        upload_gitee(files, auth, data)
+    except RuntimeError as error:
+        print(f'{error}; checking Gitee attachments before deciding')
     after = list_gitee_attachments(files, auth)
     new = [a for a in after if a['name'] == NAME and str(a['id']) not in previous]
     if len(new) != 1:
         raise RuntimeError('cannot identify newly uploaded attachment; no old attachment removed')
     asset = files + '/' + str(new[0]['id'])
-    if digest(request('verify new attachment', 'GET', asset + '/download', params=auth).content) != expected:
+    if digest(request('verify new attachment', 'GET', asset + '/download', params=auth, timeout=180).content) != expected:
         request('remove corrupt upload', 'DELETE', asset, params=auth)
         raise RuntimeError('new attachment SHA-256 mismatch; removed corrupt upload, old attachment kept')
     for attachment_id in previous:
         request('remove verified superseded ZIP', 'DELETE', files + '/' + attachment_id, params=auth)
-    if digest(request('verify public download', 'GET', public).content) != expected:
-        raise RuntimeError('public download SHA-256 mismatch; old attachments removed, verified new attachment kept')
-    print('Gitee updated and verified', expected)
+
+
+def sync_gitcode(api, files, auth, current, data, expected):
+    ticket = request('get upload URL', 'GET', api + '/v1/upload_url',
+                     params={**auth, 'file_name': NAME}).json()
+    try:
+        request('upload ZIP', 'PUT', ticket['url'], headers=ticket['headers'], data=data, timeout=900)
+    except RuntimeError as error:
+        print(f'{error}; checking GitCode attachments before deciding')
+
+    # The public URL is keyed by name, so verify the individual asset before cleanup.
+    release = request('verify GitCode attachment', 'GET', api + '/tags/v1', params=auth).json()
+    assets = {a['id']: a.get('digest') for a in release['assets'] if a['name'] == NAME}
+    if list(assets.values()).count(expected) != 1:
+        raise RuntimeError('cannot confirm GitCode attachment SHA-256; no attachment removed')
+    if current and current['id'] in assets and assets[current['id']] == current.get('digest'):
+        request('remove verified superseded ZIP', 'DELETE', files + '/' + str(current['id']), params=auth)
 
 
 def sync(site, source):
@@ -111,35 +127,22 @@ def sync(site, source):
         print(site, 'unchanged', expected)
         return
     if current:
-        old = request('read existing ZIP', 'GET', public).content
+        old = request('read existing ZIP', 'GET', public, timeout=180).content
         if digest(old) == expected:
             print(site, 'unchanged', expected)
             return
         if len(old) != current['size'] or not zipfile.is_zipfile(io.BytesIO(old)):
             raise RuntimeError('existing download does not match attachment')
 
-    data = request('download GitHub ZIP', 'GET', source['browser_download_url']).content
+    data = request('download GitHub ZIP', 'GET', source['browser_download_url'], timeout=180).content
     if digest(data) != expected or not zipfile.is_zipfile(io.BytesIO(data)):
         raise RuntimeError('GitHub ZIP verification failed')
 
-    if not gitcode:
-        return sync_gitee(files, auth, public, assets, data, expected)
-
-    def upload(content):
-        ticket = request('get upload URL', 'GET', api + '/v1/upload_url',
-                         params={**auth, 'file_name': NAME}).json()
-        request('upload ZIP', 'PUT', ticket['url'], headers=ticket['headers'], data=content)
-
-    if current:
-        request('remove previous ZIP', 'DELETE', files + '/' + str(current['id']), params=auth)
-    try:
-        upload(data)
-    except Exception:
-        if current:
-            print(site, 'upload failed, restoring previous ZIP')
-            upload(old)
-        raise
-    if digest(request('verify public download', 'GET', public).content) != expected:
+    if gitcode:
+        sync_gitcode(api, files, auth, current, data, expected)
+    else:
+        sync_gitee(files, auth, assets, data, expected)
+    if digest(request('verify public download', 'GET', public, timeout=180).content) != expected:
         raise RuntimeError('public download SHA-256 mismatch')
     print(site, 'updated and verified', expected)
 

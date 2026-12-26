@@ -177,6 +177,15 @@ ip6tables() {
 ip() {
   case "$*" in
     '-6 rule show')
+      iif=lo
+      if grep -qx 'traffic_mode=tun' "$opt"; then iif=KanoTun; fi
+      case "$fault" in
+        missing_return_rule) :;;
+        wrong_table) echo "1776: from all iif $iif lookup 17666";;
+        wrong_interface) echo '1776: from all iif br0 lookup 17667';;
+        detached) echo "1776: from all iif $iif [detached] lookup 17667";;
+        *) printf '1776:\\tfrom all iif %s lookup 17667 proto static\\n' "$iif";;
+      esac
       case "$fault" in
         mark) :;;
         rule_read) return 1;;
@@ -221,7 +230,7 @@ ip() {
 }
 check() { observed=$(f50_watch_reason "$wan"); [ "$observed" = "$1" ] || { echo "expected $1, got $observed"; exit 1; }; }
 nat=missing; fault=none; check ''
-for fault in jump mark wrong_mark route; do check ipv6-policy; done
+for fault in jump mark wrong_mark route missing_return_rule wrong_table wrong_interface; do check ipv6-policy; done
 for fault in unreadable route_read rule_read space decimal; do check ''; done
 fault=none; nat=unreadable; check ''
 nat=absent; check ipv6-dns
@@ -235,7 +244,7 @@ printf 'tun_stack=system\\n' >> "$opt"
 for stack in system mixed; do
   sed -i "s/^tun_stack=.*/tun_stack=$stack/" "$opt"
   for fault in none multi_ready addr_read exact_read multi_read no_prefix; do check ''; done
-  for fault in route return stale multi_missing; do check ipv6-policy; done
+  for fault in route return stale multi_missing missing_return_rule wrong_table wrong_interface detached; do check ipv6-policy; done
 done
 fault=return
 sed -i 's/tun_stack=mixed/tun_stack=mips/' "$opt"; check ''

@@ -1032,7 +1032,7 @@ F50_SERVICE_TARGET=${service}
 if grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$F50_SERVICE_TARGET" && grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=27' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_CURL_ABSOLUTE=1' "$F50_SERVICE_TARGET" && grep -qx '# KANO_TUN_IPV6_RETURN=5' "$F50_SERVICE_TARGET" &&
   grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$F50_SERVICE_TARGET" &&
-  grep -qx '# KANO_IPV6_DNS_SPLIT=17' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
+  grep -qx '# KANO_IPV6_DNS_SPLIT=18' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
   echo F50_SERVICE_PATCH_COMMITTED=1
   exit 0
 fi
@@ -1158,7 +1158,7 @@ awk -v functions="$FUNCTIONS" '
 patch_finish
 fi
 if ! grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$SERVICE" ||
-   ! grep -qx '# KANO_IPV6_DNS_SPLIT=17' "$SERVICE"; then
+   ! grep -qx '# KANO_IPV6_DNS_SPLIT=18' "$SERVICE"; then
 TMP="$SERVICE.dns.$$"
 patch_setup
 printf '%s' ${shellQuote(dnsCompat)} > "$FUNCTIONS" || exit 1
@@ -2412,10 +2412,13 @@ f50_watch_ipv6_reason() (
   rules6=$(ip -6 rule show 2>/dev/null) || exit 0
   routes6=$(ip -6 route show table all 2>/dev/null) || exit 0
   if ! printf '%s\\n' "$pre6" | grep -Eq ' -j KANO_F50_PRE( |$)' ||
-     ! printf '%s\\n' "$rules6" | awk '$1=="1777:" {
+     ! printf '%s\\n' "$rules6" | awk -v mode="$mode" '
+       $1=="1776:" && $2=="from" && $3=="all" && $4=="iif" && $6=="lookup" && $7=="17667" {
+         if($5=="lo" || (mode=="tun" && $5=="KanoTun"))back=1}
+       $1=="1777:" {
        src=mark=tab="";for(i=2;i<NF;i++){if($i=="from")src=$(i+1);if($i=="fwmark")mark=$(i+1);if($i=="lookup")tab=$(i+1)}
        if(src=="all" && tab=="17666" && (mark=="0x10000000/0x10000000" || mark=="268435456/268435456"))found=1}
-       END{exit !found}' ||
+       END{exit !(back && found)}' ||
      ! printf '%s\\n' "$routes6" | awk -v mode="$mode" '
        {dev=tab=proto="";for(i=1;i<NF;i++){if($i=="dev")dev=$(i+1);if($i=="table")tab=$(i+1);if($i=="proto")proto=$(i+1)}
         if(tab=="17666" && proto=="242" && ((mode=="tproxy" && $1=="local" && ($2=="default" || $2=="::/0") && dev=="lo") || (mode=="tun" && ($1=="default" || $1=="::/0") && dev=="KanoTun")))found=1}
@@ -2722,7 +2725,7 @@ f50_run_controller() {
   return "$boot_rc"
 }
 # KANO_IPV6_SUFFIX_LAN_ONLY=2
-# KANO_IPV6_DNS_SPLIT=17
+# KANO_IPV6_DNS_SPLIT=18
 `; }
 
 function buildF50TableProbe() { return `f50_table_absent() {
@@ -9708,7 +9711,7 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
         fi
         (${buildF50NatProbe()}) | sed 's/^F50_//'
         service="\${CORE%/Proxy/*}/Scripts/Clash.Service"
-        if [ -n "$PID" ] && grep -Eq '^# KANO_IPV6_DNS_SPLIT=(15|16|17)$' "$service" 2>/dev/null; then
+        if [ -n "$PID" ] && grep -Eq '^# KANO_IPV6_DNS_SPLIT=(15|16|17|18)$' "$service" 2>/dev/null; then
           sh "$service" dns-check 2>/dev/null || :
         fi
         CFG_FILE=${shellQuote(CLASH_CONFIG)}

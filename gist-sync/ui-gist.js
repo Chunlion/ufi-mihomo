@@ -7,23 +7,23 @@
         <div style="pointer-events:all;width:auto;max-width:760px;max-height:85vh;overflow:auto;font-size:.8rem;line-height:1.5;">
           <div class="title" style="margin:0 0 12px">Gist 同步</div>
           <label for="mm_gist_url">Gist Raw 链接</label>
-          <input id="mm_gist_url" type="url" maxlength="2048" spellcheck="false" autocomplete="off" placeholder="https://gist.githubusercontent.com/.../raw/config.yaml.age" style="box-sizing:border-box;width:100%;padding:10px;font:inherit;background:#111827;color:#fff;border:1px solid #64748b;border-radius:8px;">
+          <input id="mm_gist_url" type="url" maxlength="2048" spellcheck="false" autocomplete="off" placeholder="https://gist.githubusercontent.com/.../raw/config.yaml.age" style="box-sizing:border-box;width:100%;padding:10px;font:inherit;background:var(--kano-bg);color:var(--kano-text);border:1px solid var(--kano-border-strong);border-radius:8px;">
           <label for="mm_gist_key" style="display:block;margin-top:10px">age 私钥</label>
-          <input id="mm_gist_key" type="password" maxlength="100" spellcheck="false" autocomplete="new-password" placeholder="AGE-SECRET-KEY-1..." style="box-sizing:border-box;width:100%;padding:10px;font:inherit;background:#111827;color:#fff;border:1px solid #64748b;border-radius:8px;">
-          <small id="mm_gist_key_hint" style="display:block;margin:4px 0 8px;color:#94a3b8"></small>
+          <input id="mm_gist_key" type="password" maxlength="100" spellcheck="false" autocomplete="new-password" placeholder="AGE-SECRET-KEY-1..." style="box-sizing:border-box;width:100%;padding:10px;font:inherit;background:var(--kano-bg);color:var(--kano-text);border:1px solid var(--kano-border-strong);border-radius:8px;">
+          <small id="mm_gist_key_hint" style="display:block;margin:4px 0 8px;color:var(--kano-muted)"></small>
           <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:10px 0;">
             <label><input id="mm_gist_auto" type="checkbox"> 自动同步</label>
-            <label>每 <select id="mm_gist_interval" aria-label="同步间隔" style="color-scheme:dark!important;background:#111827!important;color:#fff!important;font:12px Arial;box-sizing:border-box;height:30px;min-height:0;padding:4px 8px;border:1px solid #64748b;border-radius:8px;">
-              <option style="background:#111827!important;color:#fff!important;font:inherit;line-height:1.5;" value="1">1 小时</option><option style="background:#111827!important;color:#fff!important;font:inherit;line-height:1.5;" value="6" selected>6 小时</option><option style="background:#111827!important;color:#fff!important;font:inherit;line-height:1.5;" value="12">12 小时</option><option style="background:#111827!important;color:#fff!important;font:inherit;line-height:1.5;" value="24">24 小时</option>
+            <label>每 <select id="mm_gist_interval" aria-label="同步间隔" style="color-scheme:dark!important;background:var(--kano-bg)!important;color:var(--kano-text)!important;font:12px Arial;box-sizing:border-box;height:30px;min-height:0;padding:4px 8px;border:1px solid var(--kano-border-strong);border-radius:8px;">
+              <option style="background:var(--kano-bg)!important;color:var(--kano-text)!important;font:inherit;line-height:1.5;" value="1">1 小时</option><option style="background:var(--kano-bg)!important;color:var(--kano-text)!important;font:inherit;line-height:1.5;" value="6" selected>6 小时</option><option style="background:var(--kano-bg)!important;color:var(--kano-text)!important;font:inherit;line-height:1.5;" value="12">12 小时</option><option style="background:var(--kano-bg)!important;color:var(--kano-text)!important;font:inherit;line-height:1.5;" value="24">24 小时</option>
             </select></label>
           </div>
           <div class="kano-dialog-actions kano-actions-3" style="--kano-action-count:3">
             <button id="mm_gist_test" type="button">测试</button>
-            <button id="mm_gist_save" type="button">保存设置</button>
+            <button id="mm_gist_save" type="button" class="kano-primary">保存设置</button>
             <button id="mm_gist_sync" type="button">同步</button>
           </div>
           <div id="mm_gist_result" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0"></div>
-          <div id="mm_gist_status" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere;color:#94a3b8"></div>
+          <div id="mm_gist_status" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere;color:var(--kano-muted)"></div>
           <details style="margin-top:8px"><summary>更多</summary>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">
               <button id="mm_gist_refresh">重读设置</button>

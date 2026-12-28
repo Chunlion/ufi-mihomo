@@ -3034,6 +3034,11 @@ f50_start_service() {
   F50_START_RC=$?
   F50_START_DETAIL=$(printf '%s\\n' "$start_raw" | f50_redact)
   start_cause=$(printf '%s\\n' "$F50_START_DETAIL" | awk '/^F50_ERROR=/{sub(/^F50_ERROR=/,"");print;exit}')
+  if [ "$F50_START_RC" = 0 ] && printf '%s\\n' "$F50_START_DETAIL" | grep -q '^START_STATE=started_verified_process$'; then
+    case "$start_cause" in
+      provider\\ *:\\ node\\ validation\\ failed:*) start_cause=;;
+    esac
+  fi
   F50_START_CODE=service_failed; F50_START_OK=0
   case "$start_cause" in
     *'subscription URL must be HTTPS without userinfo'*|*'subscription URL must use HTTP(S), no userinfo'*|*'empty provider URL'*) F50_START_CODE=invalid_subscription ;;
@@ -4329,29 +4334,29 @@ echo NETWORK_SETTINGS_RESTORED`, 20000);
         const style = document.createElement('style');
         style.id = 'mm_operation_progress_style';
         style.textContent = `
-#mm_operation_progress{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(310px,calc(100vw - 32px));z-index:2147483646;box-sizing:border-box;background:#101a2bfa;color:#eef4ff;border:1px solid #31435f;border-radius:16px;padding:16px 18px;box-shadow:0 18px 56px rgba(2,8,23,.5);font:13px/1.5 "Microsoft YaHei","PingFang SC",system-ui,sans-serif;backdrop-filter:blur(12px)}
+#mm_operation_progress{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(310px,calc(100vw - 32px));z-index:2147483646;box-sizing:border-box;background:var(--dark-bg-color,#1f2937);color:var(--dark-text-color,#fff);border:1px solid rgba(255,255,255,.18);border-radius:10px;padding:14px 16px;box-shadow:0 10px 28px rgba(0,0,0,.34);font:12px/1.5 "Noto Sans SC","Microsoft YaHei",system-ui,sans-serif}
 #mm_operation_progress[data-collapsed=true]{left:auto;top:auto;right:16px;bottom:16px;transform:none}
 #mm_operation_progress .mm-op-head{display:flex;align-items:center;justify-content:space-between;gap:10px;font-weight:600}
-#mm_operation_progress button{border:1px solid transparent;background:#1d2d45;color:#c7d4e8;padding:6px 9px;border-radius:8px;cursor:pointer;font:18px/1.2 system-ui;transition:background .18s ease,border-color .18s ease}
+#mm_operation_progress button{border:1px solid transparent;background:var(--dark-btn-color,rgba(0,101,156,.25));color:var(--dark-text-color,#fff);padding:6px 9px;border-radius:8px;cursor:pointer;font:18px/1.2 system-ui;transition:background .16s ease,border-color .16s ease}
 #mm_operation_progress .mm-op-title,#mm_operation_progress .mm-op-phase{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#mm_operation_progress .mm-op-phase{margin:8px 0 10px;color:#c2cee0;font-size:12px}
+#mm_operation_progress .mm-op-phase{margin:8px 0 10px;color:rgba(255,255,255,.78);font-size:12px}
 #mm_operation_progress[data-result=failed] .mm-op-phase{white-space:normal;overflow-wrap:anywhere;max-height:30vh;overflow:auto}
-#mm_operation_progress .mm-op-track{height:6px;border-radius:99px;background:#ffffff16;overflow:hidden}
-#mm_operation_progress .mm-op-fill{height:100%;width:0;border-radius:99px;background:#66a6ff;transition:width .2s ease}
+#mm_operation_progress .mm-op-track{height:5px;border-radius:99px;background:rgba(255,255,255,.12);overflow:hidden}
+#mm_operation_progress .mm-op-fill{height:100%;width:0;border-radius:99px;background:var(--dark-btn-color-active,#018ad8a8);transition:width .2s ease}
 #mm_operation_progress[data-pending=true] .mm-op-fill{width:30%!important;animation:mm_op_wait 1.6s ease-in-out infinite}
-#mm_operation_progress[data-result=failed] .mm-op-fill{background:#ec8189;animation:none}
-#mm_operation_progress[data-result=done] .mm-op-fill{background:#81d7a4;animation:none}
-#mm_operation_progress .mm-op-foot{display:flex;justify-content:space-between;gap:8px;color:#9caec6;font-size:11px;margin-top:6px}
-#mm_operation_progress[data-report]{width:min(404px,calc(100vw - 24px));max-height:calc(100dvh - 32px);overflow:auto;background:#101a2b;padding:14px 20px 18px;box-shadow:0 0 0 100vmax rgba(8,15,27,.86)}
-#mm_operation_progress[data-report] .mm-op-title{color:#ffa7ad;font-size:17px}
+#mm_operation_progress[data-result=failed] .mm-op-fill{background:#e87886;animation:none}
+#mm_operation_progress[data-result=done] .mm-op-fill{background:#52d39a;animation:none}
+#mm_operation_progress .mm-op-foot{display:flex;justify-content:space-between;gap:8px;color:rgba(255,255,255,.62);font-size:11px;margin-top:6px}
+#mm_operation_progress[data-report]{width:min(404px,calc(100vw - 24px));max-height:calc(100dvh - 32px);overflow:auto;background:var(--dark-bg-color,#1f2937);padding:14px 16px 16px;box-shadow:0 0 0 100vmax rgba(31,41,55,.82)}
+#mm_operation_progress[data-report] .mm-op-title{color:#e87886;font-size:16px}
 #mm_operation_progress[data-report] button{width:44px;height:44px;margin-right:-12px;font-size:24px}
 #mm_operation_progress[data-report] button:focus-visible{outline:2px solid #81d7bf}
 #mm_operation_progress[data-report] .mm-op-phase{font-size:16px;line-height:1.55;max-height:none;margin:4px 0 14px;color:inherit}
 #mm_operation_progress[data-report] .mm-op-track{display:none}
-#mm_operation_progress[data-report] .mm-op-foot{border-top:1px solid #3b4b63;padding-top:12px;font-size:12px;color:#c2cee0;flex-wrap:wrap}
+#mm_operation_progress[data-report] .mm-op-foot{border-top:1px solid rgba(255,255,255,.14);padding-top:10px;font-size:12px;color:rgba(255,255,255,.78);flex-wrap:wrap}
 #mm_operation_progress[data-report] .mm-op-count{font:13px/1.5 monospace;overflow-wrap:anywhere}
-#mm_operation_progress[data-report] .mm-op-phase small{display:block;color:#aebed5;font-size:13px;margin:12px 0 2px}
-#mm_operation_progress[data-report] .mm-op-phase strong{display:block;font-size:18px}
+#mm_operation_progress[data-report] .mm-op-phase small{display:block;color:rgba(255,255,255,.68);font-size:13px;margin:12px 0 2px}
+#mm_operation_progress[data-report] .mm-op-phase strong{display:block;font-size:17px}
 @keyframes mm_op_wait{0%{transform:translateX(-100%)}100%{transform:translateX(440%)}}
 @media(prefers-reduced-motion:reduce){#mm_operation_progress .mm-op-fill{animation:none!important;transition:none}}
 `;
@@ -8981,7 +8986,7 @@ KANO_WRITE_CHECK_EOF
       `<div style="pointer-events:all;width:auto;max-width:520px;min-width:0;">
         <div class="title" style="margin:0">${escapeHtml(title)}</div>
         <div style="margin-top:10px;font-size:clamp(12px,.7rem,15px);line-height:1.7;overflow-wrap:anywhere;">${body}</div>
-        <input class="k-text-input" type="text" maxlength="40" spellcheck="false" autocomplete="off" value="${escapeHtml(defaultValue)}" style="width:100%;margin-top:10px;padding:9px;font-size:clamp(12px,.7rem,15px);background:rgba(15,23,42,.9);">
+        <input class="k-text-input" type="text" maxlength="40" spellcheck="false" autocomplete="off" value="${escapeHtml(defaultValue)}" style="width:100%;margin-top:10px;padding:9px;font-size:clamp(12px,.7rem,15px);background:var(--kano-bg);color:var(--kano-text);">
         <div class="kano-dialog-actions kano-actions-2" style="--kano-action-count:2;margin-top:12px;">
           <button type="button" class="ok">保存</button>
           <button type="button" class="cancel">取消</button>
@@ -9527,15 +9532,15 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
       `<div style="pointer-events:all;width:auto;max-width:760px;">
         <div class="title" style="margin:0">面板连接</div>
         <div style="margin-top:10px;font-size:.66rem;line-height:1.65;">
-          <div id="${statusId}" style="margin-bottom:10px;padding:8px;border:1px solid rgba(148,163,184,.25);border-radius:10px;background:rgba(15,23,42,.45);">${sourceRows}</div>
+          <div id="${statusId}" style="margin-bottom:10px;padding:8px;border:1px solid var(--kano-border);border-radius:10px;background:var(--kano-surface);">${sourceRows}</div>
           <label style="display:block;margin-bottom:8px;">
             <span style="display:block;margin-bottom:4px;">控制地址（固定）</span>
-            <input id="${controllerId}" type="text" readonly style="width:100%;background:#0f172a;padding:8px;font-size:.66rem;" />
+            <input id="${controllerId}" type="text" readonly style="width:100%;background:var(--kano-bg);color:var(--kano-text);padding:8px;font-size:.66rem;" />
           </label>
           <div style="display:block;margin-bottom:8px;">
             <span style="display:block;margin-bottom:4px;">访问密钥</span>
             <div style="display:flex;gap:8px;align-items:center;">
-              <input id="${secretId}" type="password" autocomplete="off" style="flex:1;min-width:0;background:#0f172a;padding:8px;font-size:.66rem;" />
+              <input id="${secretId}" type="password" autocomplete="off" style="flex:1;min-width:0;background:var(--kano-bg);color:var(--kano-text);padding:8px;font-size:.66rem;" />
               <button id="${secretToggleId}" type="button" aria-controls="${secretId}" aria-pressed="false" title="显示密码" style="flex:0 0 auto;font-size:.64rem;white-space:nowrap;">显示</button>
             </div>
           </div>
@@ -9625,7 +9630,7 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
       <details class="kano-diag-more" style="margin-top:10px;"><summary>详细信息</summary><div class="kano-diag-detail">正在读取…</div></details>
       <div class="kano-diag-install"></div>
       <div style="margin-top:12px;font-weight:700;">启动输出 + 运行日志</div>
-      <pre class="kano-diag-log" style="white-space:pre-wrap;overflow-wrap:anywhere;background:rgba(0,0,0,.78);color:#0f0;padding:10px;max-height:320px;overflow:auto;">正在读取日志…</pre>`,
+      <pre class="kano-diag-log" style="white-space:pre-wrap;overflow-wrap:anywhere;background:var(--kano-bg);color:var(--kano-text);border:1px solid var(--kano-border);padding:10px;max-height:320px;overflow:auto;">正在读取日志…</pre>`,
       opener,
     );
     const refreshBtn = el.querySelector('.kano-diag-refresh-btn');
@@ -10595,7 +10600,7 @@ btn_disabled.onclick = async () => {
       return;
     }
     const res = await runShellWithRoot(`${shellQuote(CLASH_POLICY_SCRIPT)} status`);
-    showInfoDialog('mm_policy_status', '网络与规则状态', `<pre style="white-space:pre-wrap;overflow-wrap:anywhere;background:rgba(0,0,0,.78);color:#0f0;padding:10px;max-height:420px;overflow:auto;">${escapeHtml(res.content || '暂无状态')}</pre>`, opener);
+    showInfoDialog('mm_policy_status', '网络与规则状态', `<pre style="white-space:pre-wrap;overflow-wrap:anywhere;background:var(--kano-bg);color:var(--kano-text);border:1px solid var(--kano-border);padding:10px;max-height:420px;overflow:auto;">${escapeHtml(res.content || '暂无状态')}</pre>`, opener);
   };
 
   const showPolicyToolsDialog = async ({ initialTab = 'network', opener = document.activeElement } = {}) => {
@@ -10616,28 +10621,28 @@ btn_disabled.onclick = async () => {
           #kano_policy_shell .kp-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px;}
           #kano_policy_shell .kp-title{font-size:clamp(15px,.84rem,18px);font-weight:800;line-height:1.2;}
           #kano_policy_shell .kp-body{display:grid;grid-template-columns:170px minmax(0,1fr);gap:12px;height:min(62vh,560px);min-height:0;}
-          #kano_policy_shell .kp-nav{border:1px solid rgba(255,255,255,.12);border-radius:14px;padding:8px;background:rgba(255,255,255,.045);height:max-content;}
+          #kano_policy_shell .kp-nav{border:1px solid var(--kano-border);border-radius:14px;padding:8px;background:var(--kano-surface);height:max-content;}
           #kano_policy_shell .kp-tab{width:100%;text-align:left;border:1px solid transparent;border-radius:10px;padding:10px 11px;margin-bottom:6px;background:transparent;color:inherit;font-size:clamp(12px,.68rem,14px);line-height:1.25;}
           #kano_policy_shell .kp-tab:last-child{margin-bottom:0;}
-          #kano_policy_shell .kp-tab.kp-active{background:var(--dark-btn-color-active);border-color:rgba(255,255,255,.18);color:#fff;}
+          #kano_policy_shell .kp-tab.kp-active{background:var(--kano-active);border-color:var(--kano-accent);color:var(--kano-text);}
           #kano_policy_shell .kp-main{max-width:100%;min-width:0;min-height:0;overflow:auto;padding-right:4px;}
           #kano_policy_shell .kp-panel{display:none;}
           #kano_policy_shell .kp-panel.kp-show{display:block;}
-          #kano_policy_shell .kp-card{min-width:0;overflow-wrap:anywhere;border:1px solid rgba(255,255,255,.12);border-radius:14px;padding:13px;background:rgba(255,255,255,.045);margin-bottom:10px;}
+          #kano_policy_shell .kp-card{min-width:0;overflow-wrap:anywhere;border:1px solid var(--kano-border);border-radius:14px;padding:13px;background:var(--kano-surface);margin-bottom:10px;}
           #kano_policy_shell .kp-card-title{font-size:clamp(13px,.74rem,16px);font-weight:800;margin-bottom:8px;}
           #kano_policy_shell .kp-desc{font-size:clamp(12px,.64rem,14px);line-height:1.6;opacity:.78;margin:6px 0 10px;}
           #kano_policy_shell .kp-row{display:grid;grid-template-columns:140px minmax(0,1fr);gap:10px;align-items:center;padding:8px 0;border-top:1px solid rgba(255,255,255,.08);font-size:clamp(12px,.66rem,14px);transition:opacity .15s ease;}
           #kano_policy_shell .kp-row.kp-row-disabled{opacity:.48;}
           #kano_policy_shell .kp-row:first-of-type{border-top:none;}
           #kano_policy_shell .kp-label{opacity:.88;font-weight:700;}
-          #kano_policy_shell input,#kano_policy_shell select,#kano_policy_shell textarea{min-width:0;max-width:100%;box-sizing:border-box;border:1px solid rgba(255,255,255,.16);border-radius:10px;background:rgba(0,0,0,.45);color:inherit;outline:none;}
+          #kano_policy_shell input,#kano_policy_shell select,#kano_policy_shell textarea{min-width:0;max-width:100%;box-sizing:border-box;border:1px solid var(--kano-border-strong);border-radius:10px;background:var(--kano-bg);color:var(--kano-text);outline:none;}
           #kano_policy_shell select,#kano_policy_shell input{padding:8px;}
           #kano_policy_shell textarea{width:100%;min-height:130px;padding:10px;font-family:monospace;line-height:1.45;resize:vertical;}
           #kano_policy_shell .kp-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;}
           #kano_policy_shell .kp-actions button,#kano_policy_shell .kp-footer button{font-size:clamp(12px,.66rem,14px);border-radius:9px;padding:8px 10px;}
           #kano_policy_shell .kp-grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
           #kano_policy_shell .kp-mini{font-size:clamp(11px,.6rem,13px);line-height:1.45;opacity:.72;margin-top:6px;}
-          #kano_policy_shell .kp-scope-note{margin:8px 0 10px;padding:8px 10px;border:1px solid rgba(96,165,250,.25);border-radius:9px;background:rgba(30,64,175,.12);font-size:clamp(11.5px,.62rem,13.5px);line-height:1.55;}
+          #kano_policy_shell .kp-scope-note{margin:8px 0 10px;padding:8px 10px;border:1px solid var(--kano-border-strong);border-radius:9px;background:var(--kano-surface);font-size:clamp(11.5px,.62rem,13.5px);line-height:1.55;}
           #kano_policy_shell .kp-scope-note.kp-warning{border-color:rgba(251,191,36,.35);background:rgba(120,53,15,.18);color:#fde68a;}
           #kano_policy_shell .kp-maintain-item{display:grid;grid-template-columns:170px 1fr;gap:10px;align-items:center;padding:10px 0;border-top:1px solid rgba(255,255,255,.08);}
           #kano_policy_shell .kp-maintain-item:first-of-type{border-top:none;}
@@ -10646,7 +10651,7 @@ btn_disabled.onclick = async () => {
           #kano_policy_shell .kp-footer{margin-top:12px;display:flex;justify-content:flex-end;align-items:center;}
           #kano_policy_shell .kp-footer-right{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;}
           #kano_policy_shell .kp-footer-right button{width:auto;min-width:72px;min-height:32px;padding:5px 12px;}
-          #kano_policy_shell .kp-client{min-width:0;border:1px solid rgba(255,255,255,.10);border-radius:10px;padding:8px;margin-top:6px;background:rgba(0,0,0,.18);font-size:clamp(11.5px,.62rem,13.5px);}
+          #kano_policy_shell .kp-client{min-width:0;border:1px solid var(--kano-border);border-radius:10px;padding:8px;margin-top:6px;background:var(--kano-bg);font-size:clamp(11.5px,.62rem,13.5px);}
           #kano_policy_shell .kp-client-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;min-width:0;}
           #kano_policy_shell .kp-client-mac{flex:1 1 auto;min-width:0;font-family:monospace;font-weight:700;overflow-wrap:anywhere;}
           #kano_policy_shell .kp-client-tag{flex:0 0 auto;font-size:clamp(11px,.58rem,12.5px);opacity:.68;white-space:nowrap;}
@@ -10655,12 +10660,12 @@ btn_disabled.onclick = async () => {
           #kano_policy_shell .kp-ip-list{display:grid;gap:3px;margin-top:7px;padding-top:7px;border-top:1px dashed rgba(255,255,255,.10);}
           #kano_policy_shell .kp-ip{display:flex;align-items:center;gap:8px;min-width:0;}
           #kano_policy_shell .kp-ip-addr{flex:1 1 auto;min-width:0;font-family:monospace;overflow-wrap:anywhere;word-break:break-all;}
-          #kano_policy_shell .kp-ip-note,#kano_policy_shell .kp-client-note{flex:0 1 auto;min-width:0;max-width:44%;color:#93c5fd;opacity:.85;overflow-wrap:anywhere;}
+          #kano_policy_shell .kp-ip-note,#kano_policy_shell .kp-client-note{flex:0 1 auto;min-width:0;max-width:44%;color:var(--kano-accent);opacity:.85;overflow-wrap:anywhere;}
           #kano_policy_shell .kp-ip>button{flex:0 0 auto;width:auto;min-height:0;font-size:clamp(11px,.58rem,12.5px);line-height:1.2;padding:3px 7px;white-space:nowrap;}
           #kano_policy_shell .kp-ip.kp-link-local>span{opacity:.55;}
           #kano_policy_shell .kp-link-local-toggle{width:100%;margin-top:6px;min-height:0;font-size:clamp(11px,.58rem,12.5px);line-height:1.2;padding:3px 7px;text-align:center;opacity:.82;}
           #kano_policy_shell code{font-size:clamp(11px,.6rem,13px);opacity:.9;}
-          #kano_policy_shell button:focus-visible,#kano_policy_shell input:focus-visible,#kano_policy_shell select:focus-visible,#kano_policy_shell textarea:focus-visible{outline:2px solid #60a5fa;outline-offset:2px;}
+          #kano_policy_shell button:focus-visible,#kano_policy_shell input:focus-visible,#kano_policy_shell select:focus-visible,#kano_policy_shell textarea:focus-visible{outline:2px solid var(--kano-accent);outline-offset:2px;}
           @container (max-width:720px){#kano_policy_shell .kp-body{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr);height:min(65vh,640px);}#kano_policy_shell .kp-nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;}#kano_policy_shell .kp-tab{margin-bottom:0;text-align:center;}#kano_policy_shell .kp-row,#kano_policy_shell .kp-maintain-item{grid-template-columns:1fr;}#kano_policy_shell .kp-grid2{grid-template-columns:1fr;}}
         </style>
         <div id="kano_policy_shell">
@@ -10703,7 +10708,7 @@ btn_disabled.onclick = async () => {
                     <div class="kp-label">DNS 劫持</div>
                     <div>
                       <label><input id="mm_policy_dns" type="checkbox"> 劫持 53 到 Mihomo DNS 端口 <input id="mm_policy_dns_port" readonly title="固定 DNS 端口" style="width:82px;margin-left:6px;" value="${F50_PORTS.dns}"></label>
-                      <div class="kp-mini kp-ipv6-dns-hint" hidden style="color:#fde68a;"></div>
+                      <div class="kp-mini kp-ipv6-dns-hint" hidden style="color:var(--kano-warning);"></div>
                     </div>
                   </div>
                 </div>
@@ -11637,81 +11642,102 @@ EOF_F50_RESTORE_MEMBERS
     const style = document.createElement('style');
     style.id = 'kano_mm_style';
     style.textContent = `
-      :root{--kano-bg:#0b1220;--kano-surface:#111b2d;--kano-surface-2:#16243a;--kano-surface-3:#1d2d45;--kano-border:rgba(148,163,184,.22);--kano-border-strong:rgba(148,163,184,.36);--kano-text:#eef4ff;--kano-muted:#aab8cd;--kano-accent:#66a6ff;--kano-accent-strong:#2f78ee;--kano-warning:#f2bd66;--kano-danger:#f07c87;--kano-radius-sm:9px;--kano-radius-md:14px;--kano-radius-lg:18px;--kano-shadow:0 16px 42px rgba(2,8,23,.28);}
-      #IFRAME_KANO{width:100%;margin-top:14px;color:var(--kano-text);color-scheme:dark;font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;}
+      #IFRAME_KANO,.kano-dialog,#mm_operation_progress{
+        --kano-bg:var(--dark-bg-color,#1f2937);
+        --kano-surface:var(--dark-btn-color,rgba(0,101,156,.25));
+        --kano-active:var(--dark-btn-color-active,#018ad8a8);
+        --kano-accent:var(--dark-title-color,skyblue);
+        --kano-text:var(--dark-text-color,#eee);
+        --kano-muted:color-mix(in srgb,var(--kano-text) 78%,transparent);
+        --kano-border:color-mix(in srgb,var(--kano-accent) 22%,transparent);
+        --kano-border-strong:color-mix(in srgb,var(--kano-accent) 42%,transparent);
+        --kano-warning:#f2bd66;--kano-danger:#f58d98;--kano-success:#52d39a;
+        --kano-radius-sm:8px;--kano-radius-md:10px;
+        color:var(--kano-text);color-scheme:dark;
+      }
+      #IFRAME_KANO{width:100%;margin-top:10px;container-type:inline-size;}
       #IFRAME_KANO *,#IFRAME_KANO *::before,#IFRAME_KANO *::after{box-sizing:border-box;}
-      #IFRAME_KANO .kano-mm-root{display:grid;gap:12px;}
-      #IFRAME_KANO .kano-mm-title{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:56px;margin:0;padding:10px 14px;border:1px solid var(--kano-border);border-radius:var(--kano-radius-lg);background:linear-gradient(135deg,rgba(17,27,45,.96),rgba(22,36,58,.84));box-shadow:var(--kano-shadow);}
-      #IFRAME_KANO .kano-mm-title-left{display:flex;align-items:center;gap:10px;min-width:0;}
-      #IFRAME_KANO #running_mm{display:inline-flex;align-items:center;gap:8px;min-width:0;font-size:clamp(15px,1rem,18px);font-weight:750;letter-spacing:-.01em;color:var(--kano-text);}
-      #IFRAME_KANO .mm-status-dot{width:9px!important;height:9px!important;flex-basis:9px!important;box-shadow:0 0 0 3px rgba(82,211,154,.14)!important;}
-      #IFRAME_KANO #running_mm[data-state="stopped"] .mm-status-dot,#IFRAME_KANO #running_mm[data-state="error"] .mm-status-dot{box-shadow:0 0 0 3px rgba(240,124,135,.14)!important;}
-      #IFRAME_KANO #running_mm[data-state="checking"] .mm-status-dot{box-shadow:0 0 0 3px rgba(242,189,102,.14)!important;}
+      #IFRAME_KANO .kano-mm-title{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:40px;margin:0 0 8px;padding:0 0 0 10px;border-left:5px solid var(--kano-accent);}
+      #IFRAME_KANO .kano-mm-title-left{display:flex;align-items:center;gap:8px;min-width:0;}
+      #IFRAME_KANO #running_mm{display:inline-flex;align-items:center;gap:8px;min-width:0;font-size:clamp(15px,1rem,17px);font-weight:700;letter-spacing:0;color:var(--kano-text);}
       #IFRAME_KANO .mm-status-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-      #IFRAME_KANO .kano-mm-badge{padding:4px 9px;border:1px solid rgba(102,166,255,.32);border-radius:999px;background:rgba(47,120,238,.16);color:#cfe2ff;font-size:11px;font-weight:700;letter-spacing:.04em;white-space:nowrap;}
+      #IFRAME_KANO .kano-mm-badge{padding:3px 8px;border:1px solid var(--kano-border);border-radius:999px;background:var(--kano-surface);color:var(--kano-text);font-size:11px;font-weight:600;letter-spacing:.02em;white-space:nowrap;}
       #IFRAME_KANO #collapse_mm_btn{display:flex;align-items:center;}
-      #IFRAME_KANO #collapse_mm_btn button{min-width:78px;min-height:34px;padding:7px 11px;background:transparent;color:var(--kano-muted);border-color:var(--kano-border);}
-      #IFRAME_KANO #collapse_mm_btn button:hover{color:var(--kano-text);background:var(--kano-surface-3);}
-      #IFRAME_KANO .kano-mm-box{display:grid;gap:12px;padding:14px;border:1px solid var(--kano-border);border-radius:var(--kano-radius-lg);background:rgba(11,18,32,.84);box-shadow:0 12px 30px rgba(2,8,23,.18);}
-      #IFRAME_KANO .kano-mm-overview{display:grid;grid-template-columns:minmax(0,1fr) minmax(150px,auto);gap:10px;align-items:stretch;}
-      #IFRAME_KANO .kano-mm-status,#IFRAME_KANO .kano-mm-task-status{display:flex;align-items:center;min-height:44px;margin:0;padding:9px 12px;border:1px solid var(--kano-border);border-radius:var(--kano-radius-md);background:var(--kano-surface);color:var(--kano-muted);font-size:clamp(12px,.68rem,14px);line-height:1.5;}
-      #IFRAME_KANO .kano-mm-status{color:#cfe2ff;border-color:rgba(102,166,255,.28);}
-      #IFRAME_KANO .kano-mm-task-status{justify-content:center;white-space:nowrap;}
+      #IFRAME_KANO #collapse_mm_btn button{min-width:70px;min-height:34px;padding:8px;color:var(--kano-muted);border-color:transparent;background:transparent;}
+      #IFRAME_KANO #collapse_mm_btn button:hover{color:var(--kano-text);background:var(--kano-surface);}
+      #IFRAME_KANO .kano-mm-box{display:grid;gap:10px;padding:0;border:0;background:transparent;}
+      #IFRAME_KANO .kano-mm-overview{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px 12px;}
+      #IFRAME_KANO .kano-mm-status,#IFRAME_KANO .kano-mm-task-status{margin:0;padding:4px 0;color:var(--kano-muted);font-size:clamp(12px,.68rem,14px);line-height:1.45;overflow-wrap:anywhere;}
+      #IFRAME_KANO .kano-mm-task-status{max-width:100%;padding:4px 8px;border:1px solid transparent;border-radius:var(--kano-radius-sm);}
       #IFRAME_KANO .kano-mm-task-status[data-state="running"]{border-color:rgba(242,189,102,.4);background:rgba(107,73,28,.26);color:#ffe0a2;}
       #IFRAME_KANO .kano-mm-task-status[data-state="failed"]{border-color:rgba(240,124,135,.4);background:rgba(110,36,50,.24);color:#ffd2d7;}
-      #IFRAME_KANO .kano-mm-quick-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0;padding:10px 12px;border:1px solid rgba(242,189,102,.28);border-left:3px solid var(--kano-warning);border-radius:var(--kano-radius-md);background:rgba(107,73,28,.16);color:#ffe0a2;font-size:clamp(12px,.68rem,14px);line-height:1.5;}
+      #IFRAME_KANO .kano-mm-quick-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:0;padding:8px 10px;border:1px solid rgba(242,189,102,.38);border-radius:var(--kano-radius-sm);background:transparent;color:#ffe0a2;font-size:clamp(12px,.68rem,14px);line-height:1.5;}
       #IFRAME_KANO .kano-mm-quick-bar[hidden]{display:none;}
       #IFRAME_KANO .kano-mm-quick-text{flex:1 1 260px;min-width:0;}
       #IFRAME_KANO .kano-mm-quick-actions,#IFRAME_KANO .kano-mm-web-tools{display:flex;align-items:center;gap:7px;flex-wrap:wrap;}
       #IFRAME_KANO .kano-mm-quick-actions button{min-height:34px;padding:7px 11px;font-size:clamp(12px,.64rem,13.5px);}
-      #mm_action_box{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start;}
-      #IFRAME_KANO .kano-action-group{min-width:0;overflow:hidden;border:1px solid var(--kano-border);border-radius:var(--kano-radius-md);background:var(--kano-surface);box-shadow:0 8px 22px rgba(2,8,23,.13);}
-      #IFRAME_KANO .kano-action-group>summary{position:relative;display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:48px;padding:11px 14px;cursor:pointer;list-style:none;color:var(--kano-text);background:var(--kano-surface-2);font-size:clamp(13px,.72rem,15px);font-weight:750;letter-spacing:.01em;}
+      #mm_action_box{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;align-items:start;}
+      #IFRAME_KANO .kano-action-group{min-width:0;overflow:hidden;border:1px solid var(--kano-border);border-radius:var(--kano-radius-sm);}
+      #IFRAME_KANO .kano-action-group>summary{position:relative;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:40px;padding:8px 10px;cursor:pointer;list-style:none;color:var(--kano-text);background:var(--kano-surface);font-size:clamp(13px,.7rem,14px);font-weight:600;}
       #IFRAME_KANO .kano-action-group>summary::before{content:"";width:8px;height:8px;border-right:1.5px solid var(--kano-muted);border-bottom:1.5px solid var(--kano-muted);transform:rotate(-45deg);transition:transform .18s ease;flex:0 0 auto;order:2;}
-      #IFRAME_KANO .kano-action-group>summary::after{content:attr(data-count) " 项";margin-left:auto;color:var(--kano-muted);font-size:11px;font-weight:600;letter-spacing:0;order:1;}
+      #IFRAME_KANO .kano-action-group>summary::after{content:attr(data-count) " 项";margin-left:auto;font-size:12px;font-weight:400;order:1;}
       #IFRAME_KANO .kano-action-group>summary::-webkit-details-marker{display:none;}
-      #IFRAME_KANO .kano-action-group[open]>summary{background:rgba(47,120,238,.16);border-bottom:1px solid rgba(102,166,255,.2);}
+      #IFRAME_KANO .kano-action-group[open]>summary{color:var(--kano-accent);background:transparent;}
       #IFRAME_KANO .kano-action-group[open]>summary::before{transform:rotate(45deg);}
-      #IFRAME_KANO .kano-action-inner{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding:10px;}
+      #IFRAME_KANO .kano-action-inner{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding:0 8px 8px;}
       #IFRAME_KANO .kano-action-inner.kano-action-inner-odd>button:last-child{grid-column:1/-1;}
-      #IFRAME_KANO .kano-action-inner button{display:flex;align-items:center;justify-content:center;width:100%;min-width:0;min-height:38px;line-height:1.25;text-align:center;}
-      #IFRAME_KANO button,.kano-dialog button{appearance:none;border:1px solid var(--kano-border-strong);border-radius:var(--kano-radius-sm);padding:8px 12px;background:var(--kano-surface-3);color:var(--kano-text);font:inherit;font-size:13px;font-weight:650;line-height:1.25;cursor:pointer;transition:background-color .18s ease,border-color .18s ease,color .18s ease,transform .18s ease,opacity .18s ease;}
-      #IFRAME_KANO button:hover,.kano-dialog button:hover{border-color:rgba(102,166,255,.54);background:#263b5b;transform:translateY(-1px);}
-      #IFRAME_KANO button:active,.kano-dialog button:active{transform:translateY(0);}
-      #IFRAME_KANO button:disabled,.kano-dialog button:disabled{opacity:.52;filter:none;cursor:not-allowed;transform:none;}
+      #IFRAME_KANO .kano-action-inner button{display:flex;align-items:center;justify-content:center;width:100%;min-width:0;min-height:34px;line-height:1.25;text-align:center;}
+      #IFRAME_KANO button,.kano-dialog button{appearance:none;border:1px solid transparent;border-radius:var(--kano-radius-sm);padding:8px;background:var(--kano-surface);color:var(--kano-text);font-size:12px;line-height:1.3;cursor:pointer;transition:background-color .16s ease,border-color .16s ease;}
+      #IFRAME_KANO .kano-primary,.kano-dialog .kano-primary,.kano-dialog .ok{background:var(--kano-active);font-weight:600;}
+      #IFRAME_KANO button:enabled:is(:hover,:active),.kano-dialog button:enabled:is(:hover,:active){border-color:var(--kano-accent);background:var(--kano-active);}
+      #IFRAME_KANO button:disabled,.kano-dialog button:disabled{opacity:.52;cursor:not-allowed;}
       #IFRAME_KANO button:focus-visible,#IFRAME_KANO summary:focus-visible,.kano-dialog button:focus-visible,.kano-dialog summary:focus-visible{outline:2px solid var(--kano-accent);outline-offset:2px;}
-      #IFRAME_KANO .kano-primary,.kano-dialog .kano-primary{border-color:rgba(154,200,255,.56);background:var(--kano-accent-strong);color:#f5f9ff;box-shadow:0 6px 16px rgba(47,120,238,.2);}
-      #IFRAME_KANO .kano-primary:hover,.kano-dialog .kano-primary:hover{background:#4389f4;border-color:#b8d7ff;}
-      #IFRAME_KANO .kano-danger,.kano-dialog .kano-danger{border-color:rgba(255,172,181,.46);background:#7d2c3b;color:#ffe9eb;}
-      #IFRAME_KANO .kano-danger:hover,.kano-dialog .kano-danger:hover{background:#96394a;border-color:#ffc3ca;}
-      #IFRAME_KANO .kano-mm-web-panel{overflow:hidden;border:1px solid var(--kano-border);border-radius:var(--kano-radius-lg);background:var(--kano-surface);box-shadow:var(--kano-shadow);}
-      #IFRAME_KANO .kano-mm-web-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:11px 14px;border-bottom:1px solid var(--kano-border);color:var(--kano-text);font-size:13px;font-weight:700;}
-      #IFRAME_KANO .kano-mm-web-tools button{min-height:32px;padding:6px 10px;color:var(--kano-muted);font-size:12px;}
+      #IFRAME_KANO .kano-action-group>summary:focus-visible{outline-offset:-3px;}
+      #IFRAME_KANO .kano-danger,.kano-dialog .kano-danger{border-color:rgba(232,120,134,.42);background:rgba(150,45,61,.38);color:#ffe9eb;}
+      #IFRAME_KANO .kano-danger:enabled:is(:hover,:active),.kano-dialog .kano-danger:enabled:is(:hover,:active){background:rgba(176,53,71,.72);border-color:var(--kano-danger);}
+      #IFRAME_KANO .kano-mm-web-panel{overflow:hidden;border:1px solid var(--kano-border);border-radius:var(--kano-radius-md);background:transparent;box-shadow:none;}
+      #IFRAME_KANO .kano-mm-web-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border-bottom:1px solid var(--kano-border);color:var(--kano-text);font-size:12px;font-weight:600;}
+      #IFRAME_KANO .kano-mm-web-tools button{min-height:32px;padding:7px 9px;}
       #IFRAME_KANO .kano-mm-web-body{position:relative;background:var(--kano-bg);}
-      #IFRAME_KANO .kano-mm-web-empty{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:24px;text-align:center;background:rgba(11,18,32,.94);color:var(--kano-muted);}
+      #IFRAME_KANO .kano-mm-web-empty{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:20px;text-align:center;background:var(--kano-bg);color:var(--kano-muted);}
       #IFRAME_KANO .kano-mm-web-empty[hidden]{display:none;}
       #IFRAME_KANO .kano-mm-web-empty-title{font-size:15px;font-weight:750;color:var(--kano-text);}
       #IFRAME_KANO .kano-mm-web-empty-desc{max-width:440px;font-size:13px;line-height:1.6;}
-      #IFRAME_KANO #mm_iframe{display:block;width:100%;height:70vh;min-height:420px;max-height:720px;margin:0;padding:0;border:0;background:#0b1220;}
-      .kano-dialog{container-type:inline-size;min-width:0;max-height:calc(100vh - 96px);max-height:calc(100dvh - 96px);overflow:auto;padding:18px!important;border:1px solid var(--kano-border-strong)!important;border-radius:var(--kano-radius-lg)!important;background:#101a2b!important;color:var(--kano-text);box-shadow:0 22px 70px rgba(2,8,23,.5)!important;}
-      .kano-dialog .title{color:var(--kano-text);font-size:17px;font-weight:750;letter-spacing:-.01em;}
-      .kano-dialog input[type=text],.kano-dialog input[type=url],.kano-dialog input[type=password],.kano-dialog select,.kano-dialog textarea{box-sizing:border-box;border:1px solid var(--kano-border-strong);border-radius:var(--kano-radius-sm);background:#0b1424;color:var(--kano-text);font:inherit;}
+      #IFRAME_KANO #mm_iframe{display:block;width:100%;height:70vh;min-height:420px;max-height:720px;margin:0;padding:0;border:0;background:var(--kano-bg);}
+      .kano-dialog{container-type:inline-size;min-width:0;max-height:calc(100vh - 96px);max-height:calc(100dvh - 96px);overflow:auto;padding:14px!important;border:1px solid var(--kano-border-strong)!important;border-radius:var(--kano-radius-md)!important;background:var(--kano-bg)!important;color:var(--kano-text);box-shadow:0 10px 28px rgba(0,0,0,.34)!important;}
+      .kano-dialog .title{color:var(--kano-text);font-size:16px;font-weight:700;letter-spacing:0;}
+      .kano-dialog input[type=text],.kano-dialog input[type=url],.kano-dialog input[type=password],.kano-dialog select,.kano-dialog textarea{box-sizing:border-box;border:1px solid var(--kano-border-strong);border-radius:var(--kano-radius-sm);background:var(--kano-bg);color:var(--kano-text);font:inherit;}
+      .kano-dialog :is(input,textarea)::placeholder{color:var(--kano-muted);opacity:1;}
       .kano-dialog input:focus-visible,.kano-dialog select:focus-visible,.kano-dialog textarea:focus-visible{outline:2px solid var(--kano-accent);outline-offset:2px;border-color:var(--kano-accent);}
       .kano-dialog-actions{display:flex;justify-content:flex-end;align-items:center;gap:8px;flex-wrap:wrap;width:auto;margin-left:auto;}
       .kano-dialog-actions>button{flex:0 0 auto;width:auto;min-width:76px;min-height:36px;padding:8px 13px;font-size:13px;}
       .kano-log-actions{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;max-width:460px;margin-left:auto;}
       .kano-log-actions>button{width:100%;min-width:0;min-height:34px;padding:7px 9px;}
       .kano-dialog-menu{display:grid;gap:10px;margin-top:14px;}
-      .kano-dialog-menu-section{padding:12px;border:1px solid var(--kano-border);border-radius:var(--kano-radius-md);background:rgba(22,36,58,.62);}
-      .kano-dialog-menu-title{margin-bottom:8px;color:#cfe2ff;font-size:13px;font-weight:750;}
+      .kano-dialog-menu-section+.kano-dialog-menu-section{border-top:1px solid var(--kano-border);padding-top:10px;}
+      .kano-dialog-menu-title{margin-bottom:8px;color:var(--kano-accent);font-size:13px;font-weight:750;}
       .kano-dialog-menu-grid{display:grid;grid-template-columns:repeat(var(--kano-menu-cols,2),minmax(0,1fr));gap:8px;}
       .kano-dialog-menu-grid>button{width:100%;min-width:0;min-height:36px;padding:7px 9px;font-size:13px;}
-      .kano-yaml-editor:focus{border-color:rgba(102,166,255,.78)!important;box-shadow:0 0 0 3px rgba(47,120,238,.22);}
+      .kano-yaml-editor:focus{border-color:var(--kano-accent)!important;box-shadow:0 0 0 3px var(--kano-active);}
       @container (max-width:600px){.kano-dialog-actions.kano-actions-4{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));}.kano-dialog-actions.kano-actions-4>button{width:100%;}}
-      @media (max-width:900px){#mm_action_box{grid-template-columns:1fr;}}
-      @media (max-width:640px){#IFRAME_KANO{margin-top:10px;}#IFRAME_KANO .kano-mm-title{min-height:52px;padding:9px 11px;}#IFRAME_KANO .kano-mm-overview{grid-template-columns:1fr;}#IFRAME_KANO .kano-mm-task-status{justify-content:flex-start;}#IFRAME_KANO #mm_iframe{height:65vh;min-height:360px;}#IFRAME_KANO .kano-mm-web-head{align-items:flex-start;flex-direction:column;}#IFRAME_KANO .kano-mm-web-tools{width:100%;}#IFRAME_KANO .kano-mm-web-tools button{flex:1 1 0;} .kano-log-actions{grid-template-columns:repeat(2,minmax(0,1fr));max-width:280px;}}
-      @media (max-width:480px){#IFRAME_KANO .kano-action-inner{grid-template-columns:1fr;}#IFRAME_KANO .kano-action-inner.kano-action-inner-odd>button:last-child{grid-column:auto;}#IFRAME_KANO .kano-mm-quick-actions{width:100%;}#IFRAME_KANO .kano-mm-quick-actions button{flex:1 1 0;} .kano-dialog{padding:14px!important;}.kano-dialog-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%;}.kano-dialog-actions>button{width:100%;}.kano-dialog-actions.kano-actions-1{grid-template-columns:1fr;}}
-      @media (prefers-reduced-motion:reduce){#IFRAME_KANO button,.kano-dialog button,#IFRAME_KANO .kano-action-group>summary::before{transition:none!important;}#IFRAME_KANO button:hover,.kano-dialog button:hover{transform:none;}}    `;
+      @container (max-width:1032px){#mm_action_box{grid-template-columns:repeat(2,minmax(0,1fr));}}
+      @container (max-width:512px){
+        #mm_action_box{grid-template-columns:1fr;}
+        #IFRAME_KANO .kano-action-group>summary,#IFRAME_KANO .kano-action-inner button,#IFRAME_KANO .kano-mm-quick-actions button,#IFRAME_KANO .kano-mm-web-tools button{min-height:44px;font-size:13px;}
+        #IFRAME_KANO #mm_iframe{height:65vh;min-height:360px;}
+        #IFRAME_KANO .kano-mm-web-tools,#IFRAME_KANO .kano-mm-quick-actions{width:100%;}
+        #IFRAME_KANO .kano-mm-web-tools button,#IFRAME_KANO .kano-mm-quick-actions button{flex:1 1 0;}
+      }
+      @container (max-width:480px){
+        .kano-log-actions{grid-template-columns:repeat(2,minmax(0,1fr));max-width:280px;}
+        .kano-dialog-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%;}
+        .kano-dialog-actions>button,.kano-dialog-menu-grid>button{width:100%;min-width:0;min-height:44px;padding:8px 4px;}
+        .kano-dialog-actions.kano-actions-1{grid-template-columns:1fr;}
+        .kano-dialog-actions.kano-actions-3{grid-template-columns:repeat(3,minmax(0,1fr));}
+      }
+      @media (max-width:480px){.kano-dialog{padding:12px!important;}}
+      @media (prefers-reduced-motion:reduce){#IFRAME_KANO button,.kano-dialog button,#IFRAME_KANO .kano-action-group>summary::before{transition:none!important;}}
+    `;
     document.head.appendChild(style);
 
     mmContainer.insertAdjacentHTML(
@@ -12394,7 +12420,7 @@ EOF_F50_RESTORE_MEMBERS
           const technical = item.rawMessage
             ? `<details style="margin-top:6px;"><summary>展开技术详情</summary><pre style="margin:6px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;">${escapeHtml(sanitizeSubscriptionSecrets(item.rawMessage).slice(0, 1200))}</pre></details>`
             : '';
-          return `<div style="padding:9px 10px;border:1px solid rgba(148,163,184,.25);border-radius:9px;overflow-wrap:anywhere;word-break:break-word;">
+          return `<div style="padding:9px 10px;border:1px solid var(--kano-border);border-radius:9px;overflow-wrap:anywhere;word-break:break-word;">
             <b>${escapeHtml(item.name)}</b><br>
             状态：${item.ok ? '成功' : String(item.errorType || '').startsWith('not_run_') ? '未执行' : '失败'}<br>
             尝试次数：${item.attempts}<br>
@@ -12415,7 +12441,7 @@ EOF_F50_RESTORE_MEMBERS
         `<div style="pointer-events:all;width:auto;max-width:760px;overflow-wrap:anywhere;word-break:break-word;">
           <div class="title" style="margin:0">${escapeHtml(title)}</div>
           <div style="margin-top:10px;max-height:68vh;overflow-y:auto;overflow-x:hidden;padding-right:3px;font-size:.64rem;line-height:1.62;">
-            <div style="padding:9px 10px;border:1px solid rgba(148,163,184,.25);border-radius:9px;margin-bottom:9px;">
+            <div style="padding:9px 10px;border:1px solid var(--kano-border);border-radius:9px;margin-bottom:9px;">
               <b>配置检查：${configValidationResult.ok ? '通过' : '未通过'}</b><br>
               ${textToHtml(configSummary)}<br>${escapeHtml(controllerText)}
               ${issueText ? `<details style="margin-top:6px;"><summary>问题详情</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;">${escapeHtml(sanitizeSubscriptionSecrets(issueText || diagnosticSummary))}</pre></details>` : ''}
@@ -13201,7 +13227,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
               <select id="mm_local_file_select" style="min-width:0;flex:1 1 220px;padding:8px;">${options}</select>
               <button type="button" id="mm_local_file_reload_btn" style="font-size:clamp(12px,.66rem,14px)">读取</button>
             </div>
-            <textarea id="mm_local_file_text" spellcheck="false" style="width:100%;height:min(52vh,480px);min-height:180px;padding:10px;background:#050b16;font-family:monospace;font-size:clamp(12px,.66rem,14px);line-height:1.5;resize:vertical;"></textarea>
+          <textarea id="mm_local_file_text" spellcheck="false" style="width:100%;height:min(52vh,480px);min-height:180px;padding:10px;background:var(--kano-bg);color:var(--kano-text);caret-color:var(--kano-accent);font-family:monospace;font-size:clamp(12px,.66rem,14px);line-height:1.5;resize:vertical;"></textarea>
             <div id="mm_local_file_status" style="min-height:1.4em;margin-top:6px;font-size:clamp(11.5px,.62rem,13px);opacity:.78;overflow-wrap:anywhere;"></div>
             <div class="kano-dialog-actions kano-actions-2" style="--kano-action-count:2;margin-top:10px;">
               <button type="button" id="mm_local_file_save_btn" style="font-size:clamp(12px,.66rem,14px)">保存</button>
@@ -13331,15 +13357,15 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
                     </div>
                     <label style="display:${gist ? 'none' : 'flex'};align-items:center;gap:8px;font-size:.64rem;">
                       <span>配置来源</span>
-                      <select id="mm_sub_rule_mode" style="flex:1;min-width:0;padding:8px;border-radius:8px;background:#111827;color:#dbeafe;">
+                      <select id="mm_sub_rule_mode" style="flex:1;min-width:0;padding:8px;border-radius:8px;background:var(--kano-bg);color:var(--kano-text);">
                         <option value="${SUB_RULE_MODE_TEMPLATE}">使用本地模板</option>
                       </select>
                     </label>
                     ${!gist && configSource == 'uploaded_config' ? '<label style="font-size:.64rem;"><input type="checkbox" id="mm_sub_replace_custom"> 使用本地模板重建当前自定义配置（不勾选则只保存订阅设置）</label>' : ''}
-                    <div id="mm_sub_mode_hint" role="status" style="font-size:.64rem;line-height:1.6;color:#a6c8ee"></div>
+                    <div id="mm_sub_mode_hint" role="status" style="font-size:.64rem;line-height:1.6;color:var(--kano-muted)"></div>
                     <label id="mm_sub_convert_label" style="display:${gist ? 'none' : 'flex'};align-items:center;gap:8px;font-size:.64rem;">
                       <span>节点处理</span>
-                      <select id="mm_sub_convert_mode" style="flex:1;min-width:0;padding:8px;border-radius:8px;background:#111827;color:#dbeafe;">
+                      <select id="mm_sub_convert_mode" style="flex:1;min-width:0;padding:8px;border-radius:8px;background:var(--kano-bg);color:var(--kano-text);">
                         <option value="${SUB_CONVERT_MODE_PROVIDER}">HTTP Provider（默认，失败时自动本地转换）</option>
                         <option value="${SUB_CONVERT_MODE_LOCAL}">设备本地转换（支持分享链接）</option>
                       </select>
@@ -13349,7 +13375,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
                         <summary>自动更新</summary>
                         <div style="display:flex;align-items:center;gap:12px;margin:10px 0;flex-wrap:wrap;">
                           <label><input id="mm_subscription_auto" type="checkbox"> 自动更新订阅</label>
-                          <label>每 <select id="mm_subscription_interval" style="color-scheme:dark;background:#111827;color:#fff;padding:6px;border-radius:6px;">
+                          <label>每 <select id="mm_subscription_interval" style="color-scheme:dark;background:var(--kano-bg);color:var(--kano-text);padding:6px;border-radius:6px;">
                             ${[1,6,12,24].map(hours => `<option value="${hours}">${hours} 小时</option>`).join('')}
                           </select>更新</label>
                         </div>
@@ -13360,17 +13386,17 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
                         <summary>备用节点</summary>
                         <div id="mm_subscription_rescue_status" style="margin:10px 0 6px;"></div>
                         <button id="mm_subscription_nodes_load" type="button" style="font-size:.64rem;margin-bottom:8px;">读取现有订阅节点</button>
-                        <select id="mm_subscription_node" aria-label="从现有订阅选择备用节点" style="box-sizing:border-box;width:100%;min-width:0;max-width:100%;padding:8px;margin-bottom:6px;border-radius:8px;background:#111827;color:#dbeafe;">
+                        <select id="mm_subscription_node" aria-label="从现有订阅选择备用节点" style="box-sizing:border-box;width:100%;min-width:0;max-width:100%;padding:8px;margin-bottom:6px;border-radius:8px;background:var(--kano-bg);color:var(--kano-text);">
                           <option value="">手动填写或保留已保存节点</option>
                         </select>
                         <div id="mm_subscription_nodes_status" role="status" style="margin-bottom:8px;opacity:.78;line-height:1.55;">可从已缓存的订阅节点中选择一个，保存为独立备用副本。</div>
-                        <textarea id="mm_subscription_rescue" rows="4" spellcheck="false" autocomplete="off" aria-label="备用节点 YAML 或分享链接" placeholder="单个节点 YAML 或分享链接；留空保留已保存节点" style="box-sizing:border-box;width:100%;padding:8px;background:#111827;color:#dbeafe;border:1px solid #64748b;border-radius:8px;"></textarea>
+                        <textarea id="mm_subscription_rescue" rows="4" spellcheck="false" autocomplete="off" aria-label="备用节点 YAML 或分享链接" placeholder="单个节点 YAML 或分享链接；留空保留已保存节点" style="box-sizing:border-box;width:100%;padding:8px;background:var(--kano-bg);color:var(--kano-text);border:1px solid var(--kano-border-strong);border-radius:8px;"></textarea>
                         <label style="display:block;margin:8px 0;"><input id="mm_subscription_rescue_clear" type="checkbox"> 删除已保存的备用节点</label>
                         <div style="opacity:.78;line-height:1.55;">启用后使用设备本地转换，直连失败时通过备用节点下载。</div>
                       </details>
                     </fieldset>
                     <div id="mm_sub_options_hint" style="font-size:.62rem;opacity:.78;"></div>`}
-                    <div style="font-size:clamp(12px,.64rem,14px);opacity:.82;line-height:1.55;padding:8px 10px;border:1px solid rgba(148,163,184,.22);border-radius:10px;background:rgba(15,23,42,.35);">${gist ? '手动链接会随每次 Gist 同步自动合并；相同链接不重复添加。' : '每框一条订阅链接（支持一次性粘贴多行自动分拆）。可用 ↑/↓ 调整顺序，禁用后保留链接，但不参与生成或更新。'}</div>
+                    <div style="font-size:clamp(12px,.64rem,14px);opacity:.82;line-height:1.55;padding:8px 10px;border:1px solid var(--kano-border);border-radius:10px;background:var(--kano-surface);">${gist ? '手动链接会随每次 Gist 同步自动合并；相同链接不重复添加。' : '每框一条订阅链接（支持一次性粘贴多行自动分拆）。可用 ↑/↓ 调整顺序，禁用后保留链接，但不参与生成或更新。'}</div>
                     <div style="display:${gist ? 'none' : 'block'};font-size:clamp(11.5px,.62rem,13px);opacity:.76;line-height:1.5;">本地转换仍需联网下载订阅，数据不经过第三方转换站。</div>
                 </div>
                 <div class="kano-dialog-actions kano-actions-2" style="--kano-action-count:2;">
@@ -13720,17 +13746,17 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
               <input id="mm_rule_override_enabled" type="checkbox" /> 启用图形规则
             </label>
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:8px;align-items:center;">
-              <select id="mm_rule_override_type" style="min-width:0;background:#0f172a;padding:8px;font-size:.62rem;">${typeOptionsHtml}</select>
-              <input id="mm_rule_override_content" type="text" autocomplete="off" placeholder="规则内容，如 apple.com / CN / 443" style="min-width:0;background:#0f172a;padding:8px;font-size:.62rem;" />
-              <select id="mm_rule_override_policy" aria-label="规则策略" style="min-width:0;background:#0f172a;padding:8px;font-size:.62rem;">${policyOptionsHtml}</select>
-              <select id="mm_rule_override_position" style="min-width:0;background:#0f172a;padding:8px;font-size:.62rem;">
+              <select id="mm_rule_override_type" style="min-width:0;background:var(--kano-bg);color:var(--kano-text);padding:8px;font-size:.62rem;">${typeOptionsHtml}</select>
+              <input id="mm_rule_override_content" type="text" autocomplete="off" placeholder="规则内容，如 apple.com / CN / 443" style="min-width:0;background:var(--kano-bg);color:var(--kano-text);padding:8px;font-size:.62rem;" />
+              <select id="mm_rule_override_policy" aria-label="规则策略" style="min-width:0;background:var(--kano-bg);color:var(--kano-text);padding:8px;font-size:.62rem;">${policyOptionsHtml}</select>
+              <select id="mm_rule_override_position" style="min-width:0;background:var(--kano-bg);color:var(--kano-text);padding:8px;font-size:.62rem;">
                 <option value="prepend">前置</option>
                 <option value="append">后置</option>
               </select>
               <label style="display:flex;gap:5px;align-items:center;font-size:.62rem;white-space:nowrap;"><input id="mm_rule_override_no_resolve" type="checkbox" /> no-resolve</label>
               <button style="font-size:.62rem" id="mm_rule_override_add_btn">添加规则</button>
             </div>
-            <div id="mm_rule_override_list" style="margin-top:12px;max-height:42vh;overflow:auto;border:1px solid rgba(148,163,184,.18);border-radius:12px;padding:8px;background:rgba(15,23,42,.32);"></div>
+            <div id="mm_rule_override_list" style="margin-top:12px;max-height:42vh;overflow:auto;border:1px solid var(--kano-border);border-radius:12px;padding:8px;background:var(--kano-surface);"></div>
             <div class="kano-dialog-actions kano-actions-4" style="--kano-action-count:4;margin-top:10px;">
               <button style="font-size:.64rem" id="mm_rule_override_save_btn">保存</button>
               <button style="font-size:.64rem" id="mm_rule_override_apply_btn">保存并应用</button>
@@ -13880,7 +13906,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
               定义 <code>main(config)</code> 处理复杂规则；清空并保存可停用。仅运行信任的代码，Worker 隔离不等于安全沙箱。
             </div>
             ${buildConfigSourceOverrideBanner(configSource)}
-            <textarea id="mm_js_override_text" spellcheck="false" autocapitalize="off" style="width:100%;height:430px;max-height:60vh;border:1px solid rgba(96,165,250,.35);border-radius:12px;background:#111827;color:#E5E7EB;caret-color:#60A5FA;box-sizing:border-box;font-family:Consolas,Monaco,monospace,'Microsoft YaHei';font-size:clamp(12px,.66rem,14px);line-height:1.5;padding:12px;outline:none;"></textarea>
+            <textarea id="mm_js_override_text" spellcheck="false" autocapitalize="off" style="width:100%;height:430px;max-height:60vh;border:1px solid var(--kano-border-strong);border-radius:12px;background:var(--kano-bg);color:var(--kano-text);caret-color:var(--kano-accent);box-sizing:border-box;font-family:Consolas,Monaco,monospace,'Microsoft YaHei';font-size:clamp(12px,.66rem,14px);line-height:1.5;padding:12px;outline:none;"></textarea>
             <div class="kano-dialog-actions kano-actions-4" style="--kano-action-count:4;margin-top:10px;">
               <button type="button" style="font-size:clamp(12px,.66rem,14px)" id="mm_js_override_save_btn">保存</button>
               <button type="button" style="font-size:clamp(12px,.66rem,14px)" id="mm_js_override_apply_btn">保存并应用</button>
@@ -13938,7 +13964,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
           <div class="title" style="margin:0">节点 DNS 策略</div>
           <div style="margin:10px 0;font-size:clamp(12px,.64rem,14px);line-height:1.7;opacity:.85;">用于解析代理节点域名。填写服务商提供的 DNS；节点地址是 IP 时无需配置。可点击“保存并应用”立即重建生效，订阅更新会保留。</div>
           ${sourceBannerHtml}
-          <div class="mm-dns-edit-banner" hidden style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;padding:7px 10px;border:1px solid rgba(96,165,250,.35);border-radius:9px;background:rgba(37,99,235,.14);color:#dbeafe;font-size:clamp(12px,.64rem,13.5px);">
+          <div class="mm-dns-edit-banner" hidden style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;padding:7px 10px;border:1px solid var(--kano-border-strong);border-radius:9px;background:var(--kano-surface);color:var(--kano-text);font-size:clamp(12px,.64rem,13.5px);">
             <span class="mm-dns-edit-label"></span>
             <button type="button" class="mm-dns-cancel-edit" style="padding:3px 8px;min-height:24px;font-size:clamp(11px,.6rem,12.5px);">取消编辑</button>
           </div>
@@ -13991,7 +14017,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
           const addresses = Array.isArray(value) ? value : [value];
           const row = document.createElement('div');
           const isEditing = editingDomain === domain;
-          row.style.cssText = 'display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px;align-items:center;padding:8px;border-bottom:1px solid rgba(255,255,255,.1);' + (isEditing ? 'background:rgba(37,99,235,.16);border-radius:8px;' : '');
+          row.style.cssText = 'display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px;align-items:center;padding:8px;border-bottom:1px solid var(--kano-border);' + (isEditing ? 'background:var(--kano-active);border-radius:8px;' : '');
           const text = document.createElement('div');
           text.style.cssText = 'font-size:clamp(12px,.64rem,14px);overflow-wrap:anywhere;';
           text.textContent = `${domain} → ${addresses.join('，')}`;
@@ -14111,7 +14137,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
         `
           <div style="pointer-events:all;width:90vw;max-width:760px;">
             <div class="title" style="margin:0">配置与规则</div>
-            <div style="margin:10px 0;padding:9px 10px;border:1px solid rgba(148,163,184,.24);border-radius:8px;font-size:.61rem;line-height:1.6;">
+            <div style="margin:10px 0;padding:9px 10px;border:1px solid var(--kano-border);border-radius:8px;font-size:.61rem;line-height:1.6;">
               图形规则 ${activeRuleCount} 条 · JS 覆写 ${jsOverrideSaved ? '已启用' : '未启用'}
             </div>
             <div class="kano-dialog-menu">
@@ -14209,23 +14235,23 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
         <div style="pointer-events:all;width:auto;max-width:760px;max-height:85vh;overflow:auto;font-size:.8rem;line-height:1.5;">
           <div class="title" style="margin:0 0 12px">Gist 同步</div>
           <label for="mm_gist_url">Gist Raw 链接</label>
-          <input id="mm_gist_url" type="url" maxlength="2048" spellcheck="false" autocomplete="off" placeholder="https://gist.githubusercontent.com/.../raw/config.yaml.age" style="box-sizing:border-box;width:100%;padding:10px;font:inherit;background:#111827;color:#fff;border:1px solid #64748b;border-radius:8px;">
+          <input id="mm_gist_url" type="url" maxlength="2048" spellcheck="false" autocomplete="off" placeholder="https://gist.githubusercontent.com/.../raw/config.yaml.age" style="box-sizing:border-box;width:100%;padding:10px;font:inherit;background:var(--kano-bg);color:var(--kano-text);border:1px solid var(--kano-border-strong);border-radius:8px;">
           <label for="mm_gist_key" style="display:block;margin-top:10px">age 私钥</label>
-          <input id="mm_gist_key" type="password" maxlength="100" spellcheck="false" autocomplete="new-password" placeholder="AGE-SECRET-KEY-1..." style="box-sizing:border-box;width:100%;padding:10px;font:inherit;background:#111827;color:#fff;border:1px solid #64748b;border-radius:8px;">
-          <small id="mm_gist_key_hint" style="display:block;margin:4px 0 8px;color:#94a3b8"></small>
+          <input id="mm_gist_key" type="password" maxlength="100" spellcheck="false" autocomplete="new-password" placeholder="AGE-SECRET-KEY-1..." style="box-sizing:border-box;width:100%;padding:10px;font:inherit;background:var(--kano-bg);color:var(--kano-text);border:1px solid var(--kano-border-strong);border-radius:8px;">
+          <small id="mm_gist_key_hint" style="display:block;margin:4px 0 8px;color:var(--kano-muted)"></small>
           <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:10px 0;">
             <label><input id="mm_gist_auto" type="checkbox"> 自动同步</label>
-            <label>每 <select id="mm_gist_interval" aria-label="同步间隔" style="color-scheme:dark!important;background:#111827!important;color:#fff!important;font:12px Arial;box-sizing:border-box;height:30px;min-height:0;padding:4px 8px;border:1px solid #64748b;border-radius:8px;">
-              <option style="background:#111827!important;color:#fff!important;font:inherit;line-height:1.5;" value="1">1 小时</option><option style="background:#111827!important;color:#fff!important;font:inherit;line-height:1.5;" value="6" selected>6 小时</option><option style="background:#111827!important;color:#fff!important;font:inherit;line-height:1.5;" value="12">12 小时</option><option style="background:#111827!important;color:#fff!important;font:inherit;line-height:1.5;" value="24">24 小时</option>
+            <label>每 <select id="mm_gist_interval" aria-label="同步间隔" style="color-scheme:dark!important;background:var(--kano-bg)!important;color:var(--kano-text)!important;font:12px Arial;box-sizing:border-box;height:30px;min-height:0;padding:4px 8px;border:1px solid var(--kano-border-strong);border-radius:8px;">
+              <option style="background:var(--kano-bg)!important;color:var(--kano-text)!important;font:inherit;line-height:1.5;" value="1">1 小时</option><option style="background:var(--kano-bg)!important;color:var(--kano-text)!important;font:inherit;line-height:1.5;" value="6" selected>6 小时</option><option style="background:var(--kano-bg)!important;color:var(--kano-text)!important;font:inherit;line-height:1.5;" value="12">12 小时</option><option style="background:var(--kano-bg)!important;color:var(--kano-text)!important;font:inherit;line-height:1.5;" value="24">24 小时</option>
             </select></label>
           </div>
           <div class="kano-dialog-actions kano-actions-3" style="--kano-action-count:3">
             <button id="mm_gist_test" type="button">测试</button>
-            <button id="mm_gist_save" type="button">保存设置</button>
+            <button id="mm_gist_save" type="button" class="kano-primary">保存设置</button>
             <button id="mm_gist_sync" type="button">同步</button>
           </div>
           <div id="mm_gist_result" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0"></div>
-          <div id="mm_gist_status" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere;color:#94a3b8"></div>
+          <div id="mm_gist_status" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere;color:var(--kano-muted)"></div>
           <details style="margin-top:8px"><summary>更多</summary>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">
               <button id="mm_gist_refresh">重读设置</button>

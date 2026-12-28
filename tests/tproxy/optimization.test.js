@@ -29,6 +29,7 @@ for (const profile of ['tproxy4', 'tproxy6', 'tun4', 'tun6', 'off4', 'off6']) {
 for (const [name, output, rc, panel, expected] of [
   ['timeout', '', 124, true, 'start_timeout'],
   ['invalid configuration', 'F50_ERROR=original_config_invalid', 1, true, 'invalid_config'],
+  ['provider node validation warning', 'F50_ERROR=provider VoWiFi-Provider: node validation failed: time="2026-12-28T20:50:38.896328119+08:00" level=info msg="Start initial configuration in progress"\ntime="2026-12-28T20:50:38.896753811+08:00" level=error msg="proxy 3: unsupport proxy type: naive"\nconfiguration file /data/clash/Proxy/.f50-nodecheck-3315819457/check.json test failed\nSTART_STATE=started_verified_process', 0, true, 'started'],
   ['panel verification warning', 'START_STATE=started_verified_process', 0, false, 'started'],
   ['network application', 'F50_ERROR=policy_apply_failed', 8, true, 'network_apply_failed'],
   ['success', 'START_STATE=started_verified_process', 0, true, 'started'],

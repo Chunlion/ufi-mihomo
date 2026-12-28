@@ -232,6 +232,12 @@ after=$(stat -c '%i:%Y' "$F50_ROOT/Proxy/config.yaml")
     assert.equal(filled.status, 0, filled.stderr);
     assert.match(fs.readFileSync(config, 'utf8'), /unified-delay: true/, 'a missing unified-delay still gets the default');
     fs.writeFileSync(config, 'broken: [\n');
+    const invalidSecret = shell(api.maintenance() + '\nf50_ensure_live_secret\n', { F50_ROOT: dir.replace(/\\/g, '/') });
+    assert.notEqual(invalidSecret.status, 0, invalidSecret.stdout + invalidSecret.stderr);
+    assert.equal(fs.readFileSync(config, 'utf8'), 'broken: [\n');
+    fs.rmSync(path.join(dir, 'Tools/yq_linux_arm64'));
+    const missingYq = shell(api.maintenance() + '\nf50_ensure_live_secret\n', { F50_ROOT: dir.replace(/\\/g, '/') });
+    assert.equal(missingYq.status, 0, missingYq.stdout + missingYq.stderr);
     const invalid = shell(api.maintenance() + '\nf50_ensure_live_panel_config\n', { F50_ROOT: dir.replace(/\\/g, '/') });
     assert.equal(invalid.status, 1);
     assert.equal(fs.readFileSync(config, 'utf8'), 'broken: [\n');

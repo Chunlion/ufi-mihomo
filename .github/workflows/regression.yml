@@ -17,6 +17,7 @@ jobs:
       F50_TEST_QEMU: ${{ github.workspace }}/.cache/gist-sync/tools/qemu-aarch64
       F50_TEST_MIHOMO: ${{ github.workspace }}/.cache/gist-sync/tools/mihomo-linux-amd64
       F50_TEST_SUB_HELPER: ${{ github.workspace }}/build/gist-sync/bin/kano-f50-helper-amd64
+      F50_TEMPLATE_REPO: ${{ github.workspace }}/.cache/MIHOMO_YAMLS
     steps:
       - uses: actions/checkout@v7
         with:
@@ -28,6 +29,13 @@ jobs:
         with:
           go-version: '1.27.0'
           cache-dependency-path: gist-sync/native/go.sum
+      - name: Fetch pinned real template corpus
+        uses: actions/checkout@v7
+        with:
+          repository: HenryChiao/MIHOMO_YAMLS
+          ref: 982bf8104b123c4b9cb9f36431bd4acdb33191da
+          path: .cache/MIHOMO_YAMLS
+          fetch-depth: 1
       - name: Install test dependencies
         run: |
           sudo apt-get update
@@ -43,6 +51,11 @@ jobs:
         run: |
           python3 scripts/build_gist_sync.py
           go -C binary-helper build -o ../build/gist-sync/bin/kano-f50-helper-amd64 .
+          go -C binary-helper test ./...
+      - name: Test mirror sync logic
+        run: |
+          python3 -m pip install --disable-pip-version-check --requirement scripts/requirements.txt
+          python3 -m unittest discover -s tests -p 'test_sync_component.py'
       - name: Test native subscriptions and Gist sync
         run: |
           sudo env PATH="$PATH" F50_TEST_YQ="$F50_TEST_YQ" F50_TEST_MIHOMO="$F50_TEST_MIHOMO" F50_TEST_SUB_HELPER="$F50_TEST_SUB_HELPER" \

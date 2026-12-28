@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,14 @@ import (
 	"testing"
 	"time"
 )
+
+func useFixtureSubscriptionResolver(t *testing.T) {
+	previous := resolveSubscriptionHost
+	resolveSubscriptionHost = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	}
+	t.Cleanup(func() { resolveSubscriptionHost = previous })
+}
 
 func TestSubscriptionSettingsAndStoppedCore(t *testing.T) {
 	a := fixture(t)
@@ -114,6 +123,7 @@ func TestSubscriptionCachesRestoreFailedBatch(t *testing.T) {
 	}
 }
 func TestSubscriptionDirectFetchAndRejection(t *testing.T) {
+	useFixtureSubscriptionResolver(t)
 	for _, status := range []int{200, 401, 404} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			a := fixture(t)
@@ -135,7 +145,16 @@ func TestSubscriptionDirectFetchAndRejection(t *testing.T) {
 }
 func TestSubscriptionRejectsUnsafeSources(t *testing.T) {
 	a := fixture(t)
-	for _, s := range []SubscriptionSource{{Name: "../escape", URL: "https://example.com"}, {Name: "Provider1", URL: "http://127.0.0.1/"}, {Name: "Provider1", URL: "https://user:password@example.com/"}} {
+	for _, s := range []SubscriptionSource{
+		{Name: "../escape", URL: "https://example.com"},
+		{Name: "Provider1", URL: "http://127.0.0.1/"},
+		{Name: "Provider1", URL: "http://192.168.1.1/"},
+		{Name: "Provider1", URL: "http://[::1]/"},
+		{Name: "Provider1", URL: "http://2130706433/"},
+		{Name: "Provider1", URL: "http://0x7f000001/"},
+		{Name: "Provider1", URL: "http://127.1/"},
+		{Name: "Provider1", URL: "https://user:password@example.com/"},
+	} {
 		path := a.Root + "/request.json"
 		writeJSON(path, SubscriptionFetch{Sources: []SubscriptionSource{s}})
 		if _, e := a.fetchSubscriptions(context.Background(), path); e == nil {
@@ -143,6 +162,38 @@ func TestSubscriptionRejectsUnsafeSources(t *testing.T) {
 		}
 	}
 }
+
+func TestSubscriptionRejectsUnresolvedSources(t *testing.T) {
+	previous := resolveSubscriptionHost
+	resolveSubscriptionHost = func(context.Context, string) ([]netip.Addr, error) {
+		return nil, fmt.Errorf("resolver unavailable")
+	}
+	t.Cleanup(func() { resolveSubscriptionHost = previous })
+	a := fixture(t)
+	path := a.Root + "/request.json"
+	writeJSON(path, SubscriptionFetch{Sources: []SubscriptionSource{{Name: "Provider1", URL: "https://example.com/sub"}}})
+	if _, e := a.fetchSubscriptions(context.Background(), path); code(e) != "dns_failed" {
+		t.Fatalf("got %v, want dns_failed", e)
+	}
+}
+
+func TestSubscriptionRejectsPrivateResolvedSources(t *testing.T) {
+	previous := resolveSubscriptionHost
+	resolveSubscriptionHost = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{
+			netip.MustParseAddr("93.184.216.34"),
+			netip.MustParseAddr("10.0.0.8"),
+		}, nil
+	}
+	t.Cleanup(func() { resolveSubscriptionHost = previous })
+	a := fixture(t)
+	path := a.Root + "/request.json"
+	writeJSON(path, SubscriptionFetch{Sources: []SubscriptionSource{{Name: "Provider1", URL: "https://example.com/sub"}}})
+	if _, e := a.fetchSubscriptions(context.Background(), path); code(e) != "blocked_download_destination" {
+		t.Fatalf("got %v, want blocked_download_destination", e)
+	}
+}
+
 func TestSubscriptionDaemonStopsWithoutStartingCore(t *testing.T) {
 	a := fixture(t)
 	writeJSON(a.subscriptionSettingsPath(), SubscriptionSettings{Auto: true, IntervalHours: 1, SavedAt: time.Now().Add(-2 * time.Hour)})
@@ -174,6 +225,7 @@ func TestSubscriptionDaemonStopsWithoutStartingCore(t *testing.T) {
 }
 
 func TestSubscriptionRescueEndToEnd(t *testing.T) {
+	useFixtureSubscriptionResolver(t)
 	core, helper, yq := os.Getenv("F50_TEST_MIHOMO"), os.Getenv("F50_TEST_SUB_HELPER"), os.Getenv("F50_TEST_YQ")
 	if core == "" || helper == "" || yq == "" {
 		t.Skip("requires local Mihomo, subscription helper and yq binaries")
@@ -264,15 +316,16 @@ func TestSubscriptionRescueEndToEnd(t *testing.T) {
 }
 
 func TestSubscriptionAutoRefreshAndSingleton(t *testing.T) {
+	useFixtureSubscriptionResolver(t)
 	a := processFixture(t)
 	ctx := context.Background()
 	m, e := a.readYAML(ctx, a.cfg())
 	if e != nil {
 		t.Fatal(e)
 	}
-	m["proxy-providers"] = map[string]any{"Provider1": map[string]any{"type": "file", "path": "./proxies/Provider1.yaml"}, "Provider2": map[string]any{"type": "http", "path": "./proxies/Provider2.yaml", "url": "https://example.com/http"}}
+	m["proxy-providers"] = map[string]any{"Provider1": map[string]any{"type": "file", "path": "./proxies/Provider1.yaml"}, "Provider2": map[string]any{"type": "http", "path": "./proxies/Provider2.yaml", "url": "https://93.184.216.34/http"}}
 	writeJSON(a.cfg(), m)
-	mustWrite(t, a.sourcesPath(), []byte("# KANO_SUB_CONVERT_MODE=local\nhttps://example.com/local Provider1\nhttps://example.com/http Provider2\n# KANO_SUB_DISABLED https://example.com/disabled\n"), 0600)
+	mustWrite(t, a.sourcesPath(), []byte("# KANO_SUB_CONVERT_MODE=local\nhttps://93.184.216.34/local Provider1\nhttps://93.184.216.34/http Provider2\n# KANO_SUB_DISABLED https://93.184.216.34/disabled\n"), 0600)
 	mustWrite(t, a.Root+"/Tools/sub_user_agent.conf", []byte("FixtureUA\n"), 0600)
 	mustWrite(t, a.scripts("clashctl_arm64"), []byte("#!/bin/sh\ncp \"$2\" \"$CLASH_ROOT/fetch-request-seen.json\"\necho 'F50_FETCH_RESULT={\"ok\":true,\"committed\":true,\"providers\":[{\"name\":\"Provider1\",\"ok\":true,\"proxyCount\":1,\"statusCode\":200}]}'\n"), 0755)
 	startFakeCore(t, a)

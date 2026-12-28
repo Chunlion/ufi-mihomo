@@ -119,6 +119,28 @@ func TestManualSourcesStoredOnceAndValidated(t *testing.T) {
 	}
 }
 
+func TestManualSourcesRejectUnsafeURLHosts(t *testing.T) {
+	a := fixture(t)
+	for _, tc := range []struct {
+		url  string
+		code string
+	}{
+		{"https://user:pass@example.com/sub", "manual_source_invalid"},
+		{"http://localhost/sub", "blocked_download_destination"},
+		{"http://127.0.0.1/sub", "blocked_download_destination"},
+		{"http://192.168.1.1/sub", "blocked_download_destination"},
+		{"http://[::1]/sub", "blocked_download_destination"},
+		{"http://2130706433/sub", "manual_source_invalid"},
+		{"http://0x7f000001/sub", "manual_source_invalid"},
+		{"http://127.1/sub", "manual_source_invalid"},
+		{"http://0177.0.0.1/sub", "manual_source_invalid"},
+	} {
+		if e := a.saveManualSources([]ManualSource{{tc.url, true}}); code(e) != tc.code {
+			t.Fatalf("%s: got %v, want %s", tc.url, e, tc.code)
+		}
+	}
+}
+
 func TestManualSourcesConcurrentFileEditCannotCommit(t *testing.T) {
 	a := fixture(t)
 	ctx := context.Background()

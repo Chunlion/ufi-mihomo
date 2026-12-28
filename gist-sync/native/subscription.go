@@ -256,22 +256,41 @@ func (a *App) rescueClient(ctx context.Context, work string, node map[string]any
 	}
 	return &http.Client{Transport: transport, Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, func() { transport.CloseIdleConnections(); stop() }, nil
 }
-func subscriptionURL(raw string) error {
-	u, e := url.Parse(raw)
-	if e != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+
+var resolveSubscriptionHost = resolveDownloadHost
+
+func subscriptionURL(ctx context.Context, raw string) error {
+	valid, e := sourceURL(raw)
+	if e != nil {
+		return e
+	}
+	u, e := url.Parse(valid)
+	if e != nil {
 		return fail("manual_source_invalid")
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if host == "localhost" {
-		return fail("blocked_download_destination")
+	if _, e := netip.ParseAddr(host); e == nil {
+		return nil
 	}
-	for _, suffix := range []string{".localhost", ".local", ".lan", ".home.arpa"} {
-		if strings.HasSuffix(host, suffix) {
+	// Resolve at the point a subscription is about to be fetched. This catches
+	// domains that currently point at private/reserved addresses. Unknown DNS
+	// results fail closed because the direct helper has its own resolver.
+	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	ips, lookupErr := resolveSubscriptionHost(lookupCtx, host)
+	cancel()
+	if lookupErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fail("dns_failed")
+	}
+	if len(ips) == 0 {
+		return fail("dns_failed")
+	}
+	for _, ip := range ips {
+		if !publicIP(ip) {
 			return fail("blocked_download_destination")
 		}
-	}
-	if ip, e := netip.ParseAddr(host); e == nil && !publicIP(ip) {
-		return fail("blocked_download_destination")
 	}
 	return nil
 }
@@ -298,7 +317,7 @@ func (a *App) fetchSubscriptions(ctx context.Context, path string) (result Subsc
 			return result, fail("manual_source_invalid")
 		}
 		seen[s.Name] = true
-		if e = subscriptionURL(s.URL); e != nil {
+		if e = subscriptionURL(ctx, s.URL); e != nil {
 			return result, e
 		}
 	}

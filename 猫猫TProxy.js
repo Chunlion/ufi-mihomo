@@ -2963,7 +2963,7 @@ f50_ensure_live_secret() {
   live_cfg="$F50_ROOT/Proxy/config.yaml"
   live_yq="$F50_ROOT/Tools/yq_linux_arm64"
   [ -s "$live_cfg" ] && [ -x "$live_yq" ] || return 0
-  f50_fill_secret "$live_cfg" "$live_yq" || [ "$?" = 2 ]
+  f50_fill_secret "$live_cfg" "$live_yq"
 }
 f50_update_yaml() {
   update_cfg=$1; update_yq=$2; update_expr=$3; update_budget=$4
@@ -4498,7 +4498,7 @@ printf 'F50_SNAPSHOT_FALLBACK=1\\nF50_CORE_PID=%s\\n' "$(find_runtime_pid)"
 if [ -d ${CLASH_DIR} ]; then echo F50_INSTALL_STATE=damaged; else echo F50_INSTALL_STATE=missing; fi
 exit 0`;
 }
-  async function readStatusSnapshot({fresh=false} = {}) {
+  async function readStatusSnapshot({fresh=false, generationRetries=0} = {}) {
     if (!fresh && statusSnapshotCache && statusSnapshotCache.expires > Date.now()) return statusSnapshotCache.value;
     if (statusSnapshotPromise) return statusSnapshotPromise;
     const generation = statusSnapshotGeneration;
@@ -4527,7 +4527,8 @@ exit 0`;
       const value = await pending;
       if (generation !== statusSnapshotGeneration) {
         if (statusSnapshotPromise === pending) statusSnapshotPromise = null;
-        return readStatusSnapshot({fresh:true});
+        if (generationRetries >= 1) throw new Error('状态快照在读取期间持续变化');
+        return readStatusSnapshot({fresh:true, generationRetries: generationRetries + 1});
       }
       statusSnapshotCache = {value, expires: Date.now()+2000};
       return value;

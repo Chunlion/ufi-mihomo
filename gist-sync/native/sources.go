@@ -2,6 +2,7 @@
 package main
 
 import (
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -17,12 +18,24 @@ type ManualSource struct {
 }
 
 func sourceURL(raw string) (string, error) {
-	if strings.ContainsAny(raw, " \t\r\n") || len(raw) > 8192 {
+	if strings.ContainsAny(raw, " \t\r\n\\") || len(raw) > 8192 {
 		return "", fail("manual_source_invalid")
 	}
 	u, e := url.Parse(raw)
-	if e != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.Opaque != "" {
+	if e != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.Opaque != "" || u.User != nil {
 		return "", fail("manual_source_invalid")
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if strings.Contains(host, "%") || nonstandardIPv4Host(host) {
+		return "", fail("manual_source_invalid")
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".lan") ||
+		strings.HasSuffix(host, ".home.arpa") {
+		return "", fail("blocked_download_destination")
+	}
+	if ip, e := netip.ParseAddr(host); e == nil && !publicIP(ip) {
+		return "", fail("blocked_download_destination")
 	}
 	u.Fragment = ""
 	u.Host = strings.ToLower(u.Host)
@@ -33,6 +46,49 @@ func sourceURL(raw string) (string, error) {
 		u.Path = "/"
 	}
 	return u.String(), nil
+}
+
+// Reject alternate numeric spellings that netip.ParseAddr deliberately does
+// not accept, such as a decimal integer, hexadecimal host, or short/octal
+// dotted IPv4 address. They can otherwise resolve to loopback or private
+// destinations in permissive HTTP clients.
+func nonstandardIPv4Host(host string) bool {
+	if host == "" {
+		return false
+	}
+	allDigits := true
+	for _, r := range host {
+		if r < '0' || r > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits || strings.HasPrefix(host, "0x") || strings.HasPrefix(host, "0X") {
+		return true
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) == 1 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		for _, r := range part {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+	}
+	if len(parts) != 4 {
+		return true
+	}
+	for _, part := range parts {
+		if len(part) > 1 && part[0] == '0' {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) sourcesPath() string { return a.Root + "/Proxy/subscription_urls.txt" }

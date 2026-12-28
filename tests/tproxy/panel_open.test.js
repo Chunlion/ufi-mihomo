@@ -285,3 +285,29 @@ test('popup opening caps retries when snapshot generation keeps advancing', asyn
   assert.equal(builds, 5);
   assert.equal(h.windows[0].replacements.length, 1);
 });
+
+test('status snapshot generation churn is bounded', async () => {
+  let bump = null;
+  let calls = 0;
+  const api = vm.runInNewContext(
+    slice('  let statusSnapshotCache =', '  function shouldShowOperationProgress(')
+      + slice('  function invalidateStatusSnapshot()', '  // One read-only device request')
+      + slice('  async function readStatusSnapshot', '  function validateSubscriptionMode')
+      + '\n({read:readStatusSnapshot,bump:invalidateStatusSnapshot})',
+    {
+      buildStatusSnapshotCommand: () => 'snapshot',
+      hostRunShellWithRoot: async () => {
+        calls++;
+        if (bump) bump();
+        return { success: true, content: 'F50_SNAPSHOT={"corePid":"","apiOk":false}\n' };
+      },
+      parseKeyValueOutput: () => ({}),
+      f50Error: String,
+      sanitizeSubscriptionSecrets: String,
+      console: { error() {} },
+    },
+  );
+  bump = api.bump;
+  await assert.rejects(api.read(), /状态快照在读取期间持续变化/);
+  assert.equal(calls, 2);
+});

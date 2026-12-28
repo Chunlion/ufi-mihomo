@@ -20,6 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: refs/tags/${{ inputs.tag }}
           fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
@@ -28,7 +29,17 @@ jobs:
         with:
           go-version: '1.27.0'
           cache-dependency-path: gist-sync/native/go.sum
+      - name: Verify release tag and source commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          git check-ref-format "refs/tags/$TAG"
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$TAG^{commit}")"
+          test "$(gh release view "$TAG" --json tagName --jq .tagName)" = "$TAG"
       - name: Build the component package
+        env:
+          F50_PACKAGE_URL: https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}/tproxy-yq.zip
         run: python3 scripts/build_gist_sync.py
       - name: Minify the single-file plugin
         run: |

@@ -10,29 +10,33 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { readSourceRange } = require('./source_sections');
+const { declarations } = require('../tests/tproxy/plugin_source');
 const root = path.resolve(__dirname, '..');
 const source = fs.readFileSync(path.join(root, '猫猫TProxy.js'), 'utf8');
-function slice(start, end) {
-  return readSourceRange(source, 'all_plugin', start, end);
-}
 if (!process.argv[2]) throw new Error('usage: node scripts/refresh_package_service.js <service file> [output]');
 const input = process.argv[2];
 const output = process.argv[3] || input;
 const packaged = fs.readFileSync(input, 'utf8').replace(/\r\n/g, '\n');
-const configApi = vm.runInNewContext(`${slice('const F50_PORTS', 'const F50_COMPAT_VERSION')}
-  ${slice('const F50_ORIGINAL_MANAGED_KEYS', 'let f50BackendReady')}
-  ${slice('function createPrivateRouteLogic()', '// SPDX-License-Identifier: AGPL-3.0-or-later')}
-  ${slice('function buildF50Tun6CompatFunctions()', 'function buildF50InspectHelpers()')}
-  ({ functions: buildF50OriginalConfigFunctions, panelCheck: buildF50PanelConfigCheck, dnsCompat: buildF50Ipv6DnsCompatFunctions, tunCompat: buildF50Tun6CompatFunctions })`, {
-  F50_ZASHBOARD_UI_URL: 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip',
-});
+const configApi = vm.runInNewContext(declarations(source, `
+  F50_SERVICE_PATCH_VERSION f50ServicePatchMarker F50_SENSITIVE_KEYS F50_DEFAULT_SECRET
+  F50_MIPS_MIN_VERSION F50_ROOT_FALLBACK F50_ZASHBOARD_UI_URL F50_PANEL_DIR_REL F50_PORTS
+  F50_ORIGINAL_MANAGED_KEYS F50_ORIGINAL_DNS_KEYS CONTROLLED_TOP_KEYS CONTROLLED_DNS_KEYS
+  CONTROLLED_TUN_KEYS F50_FORBIDDEN_TOP_KEYS F50_RESTORE_EXCLUDED_KEYS
+  shellQuote buildF50LeaseFunctions buildF50ServiceLeaseGate buildF50RedactFunction
+  buildF50OriginalConfigFunctions buildF50PanelConfigCheck buildF50ZashboardValidationFunction
+  buildF50CurlLocator buildF50PanelHelpers buildF50TableProbe buildF50Ipv6DnsCompatFunctions buildF50Tun6CompatFunctions
+`) + `
+  ({
+    functions: buildF50OriginalConfigFunctions, panelCheck: buildF50PanelConfigCheck,
+    panelHelpers: buildF50PanelHelpers, dnsCompat: buildF50Ipv6DnsCompatFunctions, tunCompat: buildF50Tun6CompatFunctions,
+  })
+`);
 const functions = configApi.functions();
 function shellQuote(value) { return `'${value.replace(/'/g, `'"'"'`)}'`; }
 // The panel guard check line, as inserted by the awk patch (shellQuote of the expression).
 const guardLine = '  if "$yq" eval -e ' + shellQuote(configApi.panelCheck()) + ' "$cfg" >/dev/null 2>&1; then';
 // The panel repair line: same text the awk patch prints, taken from the shell branch.
-const expression = source.match(/\| (\(select\(strenv\(F50_CONFIG_SOURCE\).*?= true\)\)\)\))' 8/);
+const expression = configApi.panelHelpers().match(/\| (\(select\(strenv\(F50_CONFIG_SOURCE\).*?= true\)\)\)\))' 8/);
 if (!expression) throw new Error('panel repair expression not found');
 const panelLine = '    ' + expression[1] + ' |';
 const guardPattern = /^  if "\$yq" eval -e '.*' "\$cfg" >\/dev\/null 2>&1; then$/m;

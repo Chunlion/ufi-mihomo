@@ -1,14 +1,20 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
-const {readSourceRange}=require('./source_sections');
-const {buildPlugin}=require('./build_plugin');
-const root=path.resolve(__dirname,'..');
-const source=buildPlugin();
-function block(name){return readSourceRange(source,'all_plugin','function '+name+'(','\nfunction ');}
-function arrow(name,next){return readSourceRange(source,'all_plugin','  const '+name+' =','  const '+next+' =');}
-const context={shellQuote:v=>"'"+String(v).replace(/'/g,"'\\''")+"'"};vm.createContext(context);
-const profile=readSourceRange(source,'all_plugin','const F50_ZASHBOARD_UI_URL','function buildF50EmergencyScript');
-vm.runInContext(profile+block('buildF50ConfigTransactionFunctions')+arrow('prepareYqRuntimeCmd','pruneKanoBackupsCmd')+arrow('yqExecutableCheckCmd','readYamlObject')+block('buildF50YamlCommitBody')+'\nthis.body=buildF50YamlCommitBody(false,true);this.recover=buildF50ConfigTransactionFunctions();this.profiles=F50_FIXED_PROFILES;',context);
+const { declarations, profileInitializers } = require('../tests/tproxy/plugin_source');
+const { buildPlugin } = require('./build_plugin');
+const root = path.resolve(__dirname, '..');
+const source = buildPlugin();
+const context = vm.runInNewContext(declarations(source, `
+  F50_ZASHBOARD_UI_URL F50_PORTS F50_PANEL_DIR_REL F50_DEFAULT_SECRET
+  f50IsPlainObject f50DeepClone f50DeepMerge PROFILE_BASE PROFILE_DELTA F50_FIXED_PROFILES
+  shellQuote prepareYqRuntimeCmd yqExecutableCheckCmd buildF50ConfigTransactionFunctions buildF50YamlCommitBody
+`) + profileInitializers(source) + `
+  ({
+    body: buildF50YamlCommitBody(false, true),
+    recover: buildF50ConfigTransactionFunctions(),
+    profiles: F50_FIXED_PROFILES,
+  })
+`);
 const dir=path.join(root,'build/gist-sync/clash/Scripts');fs.mkdirSync(dir,{recursive:true});
 const header=`#!/system/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-or-later

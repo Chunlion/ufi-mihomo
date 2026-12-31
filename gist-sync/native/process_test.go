@@ -199,7 +199,7 @@ func processFixture(t *testing.T) *App {
 	copyFixture(t, exe, a.Root+"/Tools/kano-gist-sync")
 	t.Setenv("F50_TEST_CHILD_ROOT", a.Root)
 	saveFixture(t, a)
-	mustWrite(t, filepath.Dir(a.Root)+"/remote.sim", simulatedCipher(fixtureKey, remoteConfig(1)), 0600)
+	mustWrite(t, filepath.Dir(a.Root)+"/remote.sim", fixtureCipher(fixtureKey, remoteConfig(1)), 0600)
 	t.Cleanup(func() {
 		ctx, c := context.WithTimeout(context.Background(), 12*time.Second)
 		defer c()

@@ -40,6 +40,9 @@ func main() {
 		emit(map[string]any{"ok": false, "code": "missing_command"})
 		os.Exit(2)
 	}
+	if args[0] == "age" {
+		os.Exit(ageCLI(args[1:]))
+	}
 	if args[0] == "version" {
 		emit(map[string]any{"ok": true, "version": version, "goos": runtime.GOOS, "goarch": runtime.GOARCH, "goVersion": runtime.Version(), "protocol": 1})
 		return

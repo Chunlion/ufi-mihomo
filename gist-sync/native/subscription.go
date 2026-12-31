@@ -582,7 +582,7 @@ func (a *App) startSubscriptionDaemon(ctx context.Context) error {
 	if readJSON(a.runtime()+"/subscription-daemon.json", &r) == nil && r.Alive() {
 		return nil
 	}
-	if e = a.spawn("subscription-daemon"); e != nil {
+	if e = a.spawn(nil, "subscription-daemon"); e != nil {
 		return e
 	}
 	for i := 0; i < 40; i++ {

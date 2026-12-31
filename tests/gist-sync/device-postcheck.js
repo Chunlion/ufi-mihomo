@@ -9,7 +9,8 @@ backup=$(cat /data/local/tmp/maomao-rc4-backup.path)
 case "$backup" in /data/local/tmp/maomao-rc4-backup-*) ;; *) exit 1;; esac
 (cd /data/clash && sha256sum -c "$backup/critical.sha256")
 ${checks}
-/data/clash/Tools/age --version
+[ ! -e /data/clash/Tools/age ]
+/data/clash/Tools/kano-gist-sync age version
 /data/clash/Tools/kano-gist-sync version
 /data/clash/Tools/kano-gist-sync start-daemon
 [ ! -e /data/clash.install.lock.d ] && [ ! -e /dev/kano_tproxy_operation.lock ] || exit 1

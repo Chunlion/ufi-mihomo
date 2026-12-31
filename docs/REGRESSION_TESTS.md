@@ -60,6 +60,10 @@ node scripts/verify_plugin.js
 
 完整构建后运行 `python3 tests/gist-sync/package-check.py` 核对 ZIP 成员、权限、清单和交付副本。`release_consistency.test.js` 在 Linux/amd64 上用包内转发脚本执行实际转换。`http_subscription.test.js` 检查新包不含 ARMv7 控制器，并从历史提交 `83655d6` 提取旧控制器验证升级兼容性，需保留该提交历史。`python3 tests/gist-sync/arm64-components.py` 在 QEMU 下验证两个 ARM64 入口。
 
+构建前运行 `npm install --no-package-lock`。[build_components.test.js](../tests/tproxy/build_components.test.js) 在临时副本重排模块和箭头函数，逐字节比较 ConfigCommit、固定配置和 Service，并从绝对路径、相对路径与 PATH 调用打包的 helper。
+
+安装回归和 QEMU 测试使用真实的独立 age 作为互通参照。组件包只带内置 age 的 `kano-gist-sync` 和许可证。完整集成运行前用 `go -C gist-sync/native test -c -o ../../build/gist-sync/bin/native.test .` 构建中断测试程序，再执行 `python3 tests/gist-sync/integration.py`。隔离设备内不安装外部 age，检查解密、回滚、自动同步及私钥残留。
+
 Gist 回滚测试需要先重新生成组件包内的 `Clash.ConfigCommit`。准备好真实 yq、Mihomo 和 Gist 测试工具后，在支持挂载、网络及 PID 命名空间的 Linux/WSL 环境中执行以下命令。
 
 ```sh

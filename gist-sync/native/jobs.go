@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -100,16 +101,10 @@ func (a *App) dispatchRequest(ctx context.Context, action string, req Request) (
 		return "", fail("too_many_tasks")
 	}
 	id := nonce()
-	request := a.data() + "/jobs/" + id + ".request"
-	if e = writeJSON(request, req); e != nil {
-		return "", e
-	}
 	if e = writeJSON(a.jobPath(id), Job{ID: id, Action: action, Status: "queued", StartedAt: time.Now().UTC()}); e != nil {
-		os.Remove(request)
 		return "", e
 	}
-	if e = a.spawn("worker", id, action); e != nil {
-		os.Remove(request)
+	if e = a.spawn(jsonBytes(req), "worker", id, action); e != nil {
 		return "", fail("task_start_failed")
 	}
 	for i := 0; i < 40; i++ {
@@ -129,15 +124,16 @@ func (a *App) worker(ctx context.Context, id, action string) error {
 	if !idRE.MatchString(id) || !validAction(action) {
 		return fail("invalid_job")
 	}
-	currentJobID = id
-	request := a.data() + "/jobs/" + id + ".request"
-	defer os.Remove(request)
-	var req Request
-	if e := readJSON(request, &req); e != nil {
-		return fail("request_unreadable")
+	queued, e := a.readJob(id)
+	if e != nil || queued.ID != id || queued.Action != action || queued.Status != "queued" {
+		return fail("invalid_job")
 	}
-	if e := os.Remove(request); e != nil {
-		return fail("request_cleanup_failed")
+	currentJobID = id
+	// The dispatcher passes the request through an anonymous pipe, never a job file.
+	var req Request
+	data, e := io.ReadAll(io.LimitReader(os.Stdin, maxConfig+1))
+	if e != nil || int64(len(data)) > maxConfig || json.Unmarshal(data, &req) != nil {
+		return fail("request_unreadable")
 	}
 	job := Job{ID: id, Action: action, Process: selfRecord(), Status: "running", StartedAt: time.Now().UTC()}
 	if e := writeJSON(a.jobPath(id), job); e != nil {
@@ -285,6 +281,5 @@ func (a *App) status(ctx context.Context) (map[string]any, error) {
 	source, sourceErr := readFile(a.source(), 4096)
 	gistActive := liveErr == nil && sourceErr == nil && strings.TrimSpace(string(source)) == "KANO_CONFIG_SOURCE=uploaded_config" &&
 		(live[gistMeta] == true || (stateErr == nil && ferr == nil && state.Applied.Config != "" && state.Applied.Config == fp.Config))
-	age, e := run(ctx, 4*time.Second, nil, filepath.Join(a.Root, "Tools/age"), "--version")
-	return map[string]any{"ok": true, "manualSources": 1, "gistActive": gistActive, "version": version, "protocol": 1, "settings": s, "identitySet": keySet, "pinnedURL": pinned, "schedulerRunning": a.daemonAlive(), "state": state, "stateError": code(stateErr), "currentFingerprint": fp, "fingerprintError": code(ferr), "activationPending": exists(a.journalDir()), "ageReady": e == nil && strings.TrimSpace(string(age)) != "", "jobs": jobs}, nil
+	return map[string]any{"ok": true, "manualSources": 1, "gistActive": gistActive, "version": version, "protocol": 1, "settings": s, "identitySet": keySet, "pinnedURL": pinned, "schedulerRunning": a.daemonAlive(), "state": state, "stateError": code(stateErr), "currentFingerprint": fp, "fingerprintError": code(ferr), "activationPending": exists(a.journalDir()), "ageReady": true, "jobs": jobs}, nil
 }

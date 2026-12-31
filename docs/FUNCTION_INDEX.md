@@ -45,6 +45,7 @@ Service 的兼容脚本由 `buildF50OriginalServicePatchScript` 等生成，[ref
 - 在仓库根目录执行 `npm install --no-package-lock` 安装开发依赖。修改模块后运行 `node scripts/build_plugin.js`，将根目录可读版与模块一同提交。`node scripts/build_plugin.js --check` 只读比对，回归和发布工作流均在组件构建前执行此检查。
 - `npm run build:plugin` 依次运行拼装和 `node scripts/compact_plugin.js --release`，生成 `dist/猫猫TProxy.js`。正式 Release 资产名为 `TProxy.js`，不提交 `dist/`。
 - `npm run test:fast` 覆盖压缩、发行一致性和伴生插件，`npm run test:full` 覆盖主插件、伴生插件、Go 与镜像同步。功能入口、状态职责或覆盖测试变化时同步更新本索引。
+- [Regression 工作流](../.github/workflows/regression.yml) 在隔离网络中执行 [`node scripts/verify_plugin.js --ci`](../scripts/verify_plugin.js)。先运行 `real_templates.test.js` 的 8 个分片生成离线配置，再由 `config_lifecycle.test.js` 和 `config_recovery.test.js` 验证生命周期、ARM64 控制器与恢复流程。主插件有未运行项时 CI 失败。
 - 修改后按 [回归测试](REGRESSION_TESTS.md) 运行定向用例；涉及发行时通过完整 Regression CI、`compact.test.js` 与组件一致性检查。[Release assets](../.github/workflows/release-assets.yml) 从对应提交构建压缩插件和 `tproxy-yq.zip`，验证附件与 SHA-256 后发布。不改变控制器协议或密钥约定。
 
 ## 验证边界

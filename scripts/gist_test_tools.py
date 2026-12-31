@@ -19,6 +19,10 @@ def main():
     (CACHE/'mihomo-linux-amd64').write_bytes(gzip.decompress(archive.read_bytes()))
     yq=spec['yq'];target=CACHE/'yq-linux-amd64'
     if not target.exists() or sha(target.read_bytes())!=yq['binary_sha256']:fetch(yq['source'],target,yq['binary_sha256'])
+    for name,resource in spec['geodata'].items():
+        database=CACHE/'geodata'/name
+        if not database.exists() or sha(database.read_bytes())!=resource['sha256']:
+            fetch(resource['source'],database,resource['sha256'])
     age=spec['age_amd64'];directory=CACHE/'age-amd64';directory.mkdir(exist_ok=True)
     if not all((directory/n).exists() for n in ['age','age-keygen']):
         data=fetch(age['source'],CACHE/'age-linux-amd64.tar.gz')

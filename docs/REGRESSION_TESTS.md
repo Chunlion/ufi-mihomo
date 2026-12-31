@@ -7,7 +7,15 @@
 - `npm run test:fast` 运行 `compact.test.js`、`release_consistency.test.js` 和两个伴生插件套件。
 - `npm run test:full` 运行 `verify_plugin.js`、两个伴生插件套件、两套 Go 测试和 Python 镜像同步测试。请在 Linux 或 WSL 中准备好下文的真实测试工具、组件包、构建目录及 `scripts/requirements.txt` 依赖，使用可读取 ZIP 的 `tar`。环境变量见 [回归工作流](../.github/workflows/regression.yml)。
 
-汇总脚本对每个文件限时 120 秒。若真实模板在本机超时，可用 `F50_TEMPLATE_SHARD=0/8` 至 `7/8` 分片运行 `tests/tproxy/real_templates.test.js`，汇报时列出全部分片覆盖情况。
+汇总脚本对每个文件或分片限时 120 秒。本机可用 `F50_TEMPLATE_SHARD=0/8` 至 `7/8` 单独调试 `tests/tproxy/real_templates.test.js`。
+
+### 隔离环境的完整回归
+
+[Regression 工作流](../.github/workflows/regression.yml) 使用 `node scripts/verify_plugin.js --ci`。它先跑完 8 个真实模板分片，再运行其他主插件测试。报告保留每个分片的命令、日志与子测试。93 个模板各运行一次，Node 另计 8 个分片的父测试。任一测试失败或未运行都会使该命令返回非零。
+
+1. 在联网阶段将固定提交的模板仓库检出到 `F50_TEMPLATE_REPO`。[gist_test_tools.py](../scripts/gist_test_tools.py) 按 [test-tools.json](../gist-sync/test-tools.json) 校验工具与 MaxMind 官方 Country、ASN 测试数据库的 SHA-256。
+2. 构建组件后从同一 ZIP 提取 `Scripts/clashctl_arm64` 到 `F50_TEST_CONTROLLER`，将 `Proxy/GeoIP.dat` 和 `Proxy/GeoSite.dat` 与两份 MMDB 放入 `F50_TEST_GEODATA_DIR`。编译 [no_network.c](../tests/tproxy/no_network.c) 得到 `F50_TEST_NO_NETWORK`。
+3. 按工作流向 `sudo env` 显式传入测试路径，并将主仓库和模板仓库分别列为 Git 安全目录。在只启用回环的网络命名空间中，真实 Mihomo 检查模板并将离线输入写入 `F50_TEMPLATE_CORE_INPUTS`。配置恢复测试复用这些输入，通过 QEMU 运行 ARM64 控制器。
 
 单独调试主插件时可以直接运行关联文件。
 

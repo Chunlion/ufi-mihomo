@@ -245,38 +245,6 @@ func (a *App) download(ctx context.Context, s string) ([]byte, error) {
 	}
 	return nil, last
 }
-func (a *App) decrypt(ctx context.Context, encrypted []byte, identity, work string) (string, error) {
-	key := strings.TrimSpace(identity)
-	if !keyRE.MatchString(key) {
-		return "", fail("invalid_age_identity")
-	}
-	if e := atomicWrite(work+"/identity.txt", []byte(key+"\n"), 0600); e != nil {
-		return "", e
-	}
-	defer os.Remove(work + "/identity.txt")
-	if e := atomicWrite(work+"/cipher.age", encrypted, 0600); e != nil {
-		return "", e
-	}
-	age := filepath.Join(a.Root, "Tools/age")
-	if e := noLinks(age); e != nil {
-		return "", e
-	}
-	plain, e := run(ctx, 30*time.Second, nil, age, "--decrypt", "--identity", work+"/identity.txt", work+"/cipher.age")
-	if e != nil {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		return "", fail("age_decrypt_failed")
-	}
-	if len(plain) == 0 || int64(len(plain)) > maxConfig {
-		return "", fail("plaintext_size_invalid")
-	}
-	path := work + "/plain.yaml"
-	if e = atomicWrite(path, plain, 0600); e != nil {
-		return "", e
-	}
-	return path, nil
-}
 
 // Static Linux binaries cannot use Android netd through libc. Use public DNS only
 // when the system resolver fails; TLS and post-resolution address checks still apply.

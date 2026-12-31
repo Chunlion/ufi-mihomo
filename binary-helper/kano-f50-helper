@@ -1,2 +1,10 @@
 #!/system/bin/sh
-KANO_F50_HELPER_ENTRY=1 exec "${0%/*}/kano-gist-sync" "$@"
+case "$0" in
+    */*) helper=$0 ;;
+    *) helper=$(command -v "$0") || helper=$0 ;;
+esac
+case "$helper" in
+    */*) dir=${helper%/*} ;;
+    *) dir=. ;;
+esac
+KANO_F50_HELPER_ENTRY=1 exec "$dir/kano-gist-sync" "$@"

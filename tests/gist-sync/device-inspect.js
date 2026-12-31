@@ -13,7 +13,7 @@ for rel in Proxy/config.yaml Proxy/config.yaml.bak Tools/config_source.conf; do
 done
 for rel in Tools/gist-sync/activation Proxy/config.yaml.kano_tx; do [ ! -e "/data/clash/$rel" ] || echo PENDING_TRANSACTION=1; done
 df -Pk /data | tail -n 1 | awk '{print "DATA_AVAILABLE_KB=" $4}'
-if [ -x /data/clash/Tools/age ]; then /data/clash/Tools/age --version; else echo AGE_MISSING=1; fi
+if [ -x /data/clash/Tools/kano-gist-sync ]; then /data/clash/Tools/kano-gist-sync age version || echo AGE_MISSING=1; else echo AGE_MISSING=1; fi
 if [ -x /data/clash/Tools/kano-gist-sync ]; then /data/clash/Tools/kano-gist-sync version; else echo GIST_SYNC_MISSING=1; fi
 echo DEVICE_INSPECT_DONE=1`;
  const r=await runShellWithRoot(command,15000);

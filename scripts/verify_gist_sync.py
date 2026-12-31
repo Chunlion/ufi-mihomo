@@ -43,7 +43,7 @@ def main():
             check('compile current Go tests','STATIC',['go','-C','gist-sync/native','test','-c','-o','../../build/gist-sync/bin/native.test','.'])
             check('Go unit and process tests','UNIT',['wsl','-d','Debian','--cd',WSLROOT+'/gist-sync/native','--','../../build/gist-sync/bin/native.test','-test.v','-test.timeout=240s'],timeout=260)
             check('production CLI real transactions and daemon','INTEGRATION',wsl+['python3',WSLROOT+'/tests/gist-sync/integration.py'],timeout=300)
-            check('shipped ARM64 age real decryption under QEMU','INTEGRATION',wsl+['python3',WSLROOT+'/tests/gist-sync/arm64-components.py'])
+            check('built-in ARM64 age interoperability under QEMU','INTEGRATION',wsl+['python3',WSLROOT+'/tests/gist-sync/arm64-components.py'])
         for file in ['rc3-ui.js','ui-logic.js']:
             check('Gist UI and protocol '+file,'MOCK',wsl+['node',WSLROOT+'/tests/gist-sync/'+file])
         check('full original regression including ARM64 emulation','MOCK',wsl+linuxenv+['node',WSLROOT+'/scripts/verify_plugin.js'],timeout=600)

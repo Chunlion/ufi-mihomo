@@ -1,6 +1,7 @@
 'use strict';
 
 const test = require('node:test');
+const { spawnSync } = require('node:child_process');
 const { fs, path, assert, shell, shellApi, quote, temp, write, source } = require('./optimization_harness');
 const yq = process.env.F50_TEST_YQ;
 const config = 'secret: existing-secret\nproxies:\n  - {name: Test, type: socks5, server: example.com, port: 1080}\n';
@@ -28,8 +29,7 @@ exit ${options.startRc || 0}
   writePackage('Proxy/WebUI/zashboard/registerSW.js', 'register');
   writePackage('Proxy/WebUI/zashboard/assets/main.js', 'zashboard');
   const components = path.resolve(__dirname,'../../build/gist-sync/clash');
-  for (const rel of ['Tools/age','Tools/kano-gist-sync','Tools/age.LICENSE','Tools/gist-sync-component.json','Scripts/Clash.GistSync','Scripts/Clash.ConfigCommit']) writePackage(rel,fs.readFileSync(path.join(components,rel)));
-  if (options.legacy) for (const rel of ['Tools/age','Tools/kano-gist-sync','Tools/age.LICENSE','Tools/gist-sync-component.json','Scripts/Clash.GistSync','Scripts/Clash.ConfigCommit']) fs.rmSync(path.join(pkg,rel));
+  if (!options.legacy) for (const rel of ['Tools/kano-gist-sync','Tools/age.LICENSE','Tools/gist-sync-component.json','Scripts/Clash.GistSync','Scripts/Clash.ConfigCommit']) writePackage(rel,fs.readFileSync(path.join(components,rel)));
   if (options.missing) fs.rmSync(path.join(pkg, options.missing));
   if (options.old) {
     write(root, 'Proxy/config.yaml', config + 'custom-old: retained\n');
@@ -49,7 +49,6 @@ f50_limit() {
  shift
  case "$1" in
  */Tools/kano-gist-sync) if [ "$2" = start-daemon ]; then printf resumed > ${quote(path.join(root,'gist-resumed'))}; return 0; fi; ${options.runtimeProbeFailure ? 'echo \'{"ok":true,"version":"1.0.0-rc4","protocol":1}\'; return 1;' : ''} ${options.futureVersion ? 'echo \'{"ok":true,"version":"1.1.0","protocol":1}\'; return 0;' : ''} shift; ${quote(path.resolve(__dirname,'../../build/gist-sync/bin/kano-gist-sync-linux-amd64'))} "$@";;
- */Tools/age) ${options.futureVersion ? 'echo v1.99.0; return 0;' : ''} shift; ${quote(path.resolve(__dirname,'../../.cache/gist-sync/tools/age-amd64/age'))} "$@";;
  *) "$@";;
  esac
 }
@@ -298,7 +297,7 @@ for (const option of ['lockCleanupFailure', 'unknownLockEntry', 'stagingCleanupF
   });
 }
 
-test('repeated full update preserves private identity and exact settings bytes', {skip:!yq},()=>{
+test('repeated full update preserves legacy private identity and exact settings bytes', {skip:!yq},()=>{
  const c=installCase({old:true,stopped:true});
  try {
   assert.equal(c.result.status,0,c.result.stdout+c.result.stderr);
@@ -318,6 +317,54 @@ test('repeated full update preserves private identity and exact settings bytes',
  }finally{fs.rmSync(c.dir,{recursive:true,force:true});}
 });
 
+test('full update drops standalone age and the installed ARM64 program reads and writes age backups', { skip: !yq }, () => {
+  const c = installCase({ old: true, stopped: true });
+  try {
+    assert.equal(c.result.status, 0, c.result.stdout + c.result.stderr);
+    const tools = path.resolve(__dirname, '../../.cache/gist-sync/tools');
+    const age = path.join(tools, 'age-amd64/age');
+    const qemu = process.env.F50_TEST_QEMU || path.join(tools, 'qemu-aarch64');
+    const installed = path.join(c.root, 'Tools/kano-gist-sync');
+    const oldAge = write(c.root, 'Tools/age', fs.readFileSync(age));
+    const saved = ['Tools/gist-sync/identity.key', 'Tools/gist-sync/sources/fixture/identity.enc']
+      .map((name, i) => {
+        const bytes = require('node:crypto').randomBytes(i ? 120 : 32);
+        const file = write(c.root, name, bytes);
+        fs.chmodSync(file, 0o600);
+        return { file, bytes };
+      });
+    const update = c.execute();
+    assert.equal(update.status, 0, update.stdout + update.stderr);
+    assert.match(update.stdout, /KANO_INSTALL_OK=1/);
+    assert.ok(!fs.existsSync(oldAge));
+    for (const { file, bytes } of saved) {
+      assert.ok(fs.readFileSync(file).equals(bytes));
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    }
+    const manifest = JSON.parse(fs.readFileSync(path.join(c.root, 'Tools/gist-sync-component.json')));
+    assert.equal(manifest.age_builtin, true);
+    assert.equal(manifest.age_included, true);
+    assert.ok(!Object.hasOwn(manifest.files, 'Tools/age'));
+    const run = (binary, args, input) => {
+      const result = spawnSync(binary, args, { cwd: c.root, input });
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, path.basename(binary) + ' failed');
+      return result.stdout;
+    };
+    const builtin = (args, input) => run(qemu, [installed, 'age', ...args], input);
+    assert.match(builtin(['version']).toString(), /^age \S+\n$/);
+    const keygen = age + '-keygen';
+    const key = run(keygen, []).toString().split('\n').find(line => line && !line.startsWith('#')) + '\n';
+    const recipient = run(keygen, ['-y'], key).toString().trim();
+    const original = Buffer.from('rules:\r\n  - MATCH,DIRECT\r\n');
+    const legacy = run(age, ['-a', '-r', recipient], original);
+    assert.deepEqual(builtin(['decrypt'], Buffer.concat([Buffer.from(key), legacy])), original);
+    const backup = write(c.dir, 'backup.age', builtin(['encrypt', recipient], original));
+    assert.deepEqual(run(age, ['-d', '-i', '-', backup], key), original);
+    assert.ok(!fs.readdirSync(c.dir, { recursive: true }).some(name => path.basename(name) === 'identity.txt'));
+  } finally { fs.rmSync(c.dir, { recursive: true, force: true }); }
+});
+
 test('upgrade preserves hidden custom provider and rule files referenced by the configuration', { skip: !yq }, () => {
   const c = installCase({ old: true, stopped: true });
   try {
@@ -334,7 +381,7 @@ test('upgrade preserves hidden custom provider and rule files referenced by the 
   } finally { fs.rmSync(c.dir, { recursive: true, force: true }); }
 });
 
-for(const options of [{futureVersion:true},{missing:'Tools/gist-sync-component.json'},{missing:'Tools/age'},{missing:'Tools/kano-gist-sync'},{runtimeProbeFailure:true},{legacy:true}]) {
+for(const options of [{futureVersion:true},{missing:'Tools/gist-sync-component.json'},{missing:'Tools/age.LICENSE'},{missing:'Tools/kano-gist-sync'},{runtimeProbeFailure:true},{legacy:true}]) {
  test('compatible package installs without release pins '+JSON.stringify(options),{skip:!yq},()=>{
   const c=installCase(options);
   try {assert.equal(c.result.status,0,c.result.stdout+c.result.stderr);assert.match(c.result.stdout,/KANO_INSTALL_OK=1/);}
@@ -347,12 +394,15 @@ test('legacy online update retains installed GistSync and its settings',{skip:!y
  try {
   assert.equal(c.result.status,0,c.result.stdout+c.result.stderr);
   const components=path.resolve(__dirname,'../../build/gist-sync/clash');
-  const files=['Tools/age','Tools/kano-gist-sync','Scripts/Clash.GistSync','Scripts/Clash.ConfigCommit'];
+  const files=['Tools/kano-gist-sync','Scripts/Clash.GistSync','Scripts/Clash.ConfigCommit'];
   for(const rel of files)write(c.root,rel,fs.readFileSync(path.join(components,rel)));
+  const legacyAge=fs.readFileSync(path.resolve(__dirname,'../../.cache/gist-sync/tools/age-amd64/age'));
+  write(c.root,'Tools/age',legacyAge);
   const settings='{"auto":false,"intervalHours":24}\n';
   write(c.root,'Tools/gist-sync/settings.conf',settings);
   const result=c.execute();assert.equal(result.status,0,result.stdout+result.stderr);
   for(const rel of files)assert.deepEqual(fs.readFileSync(path.join(c.root,rel)),fs.readFileSync(path.join(components,rel)));
+  assert.deepEqual(fs.readFileSync(path.join(c.root,'Tools/age')),legacyAge);
   assert.equal(fs.readFileSync(path.join(c.root,'Tools/gist-sync/settings.conf'),'utf8'),settings);
  }finally{fs.rmSync(c.dir,{recursive:true,force:true});}
 });

@@ -69,16 +69,20 @@ function forEachUsing(source, name) {
   return render(source, [unique(matches, name)]);
 }
 
+function profileInitializers(source) {
+  const loops = index(source).loops;
+  return render(source, ['PROFILE_DELTA', 'F50_FIXED_PROFILES'].map(name =>
+    unique(loops.filter(node => node.right.arguments?.[0]?.name === name), name + ' initialization')));
+}
+
 // The historical comparison fixture predates section markers and controlled keys.
 function profileCode(source) {
   if (!index(source).legacy) {
     return readSourceSection(source, 'core_profile') + declarations(source, 'F50_COMPAT_VERSION');
   }
-  const loops = index(source).loops;
   return declarations(source, `F50_ZASHBOARD_UI_URL F50_PORTS F50_MIPS_MIN_VERSION f50TunStack
     F50_DEFAULT_SECRET f50IsPlainObject f50DeepClone f50DeepMerge PROFILE_BASE PROFILE_DELTA
-    F50_FIXED_PROFILES F50_COMPAT_VERSION`) + render(source, ['PROFILE_DELTA', 'F50_FIXED_PROFILES'].map(name =>
-    unique(loops.filter(node => node.right.arguments?.[0]?.name === name), name + ' initialization')));
+    F50_FIXED_PROFILES F50_COMPAT_VERSION`) + profileInitializers(source);
 }
 
 function controlledCode(source) {
@@ -145,6 +149,6 @@ function shellFunction(text, name) {
 }
 
 module.exports = {
-  declarations, assignment, forEachUsing, profileCode, controlledCode, serviceCode, maintenanceCode,
+  declarations, assignment, forEachUsing, profileInitializers, profileCode, controlledCode, serviceCode, maintenanceCode,
   shellCode, providerCode, yamlCode, yamlReaderCode, managedCode, shellFunction,
 };

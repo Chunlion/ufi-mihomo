@@ -32,11 +32,14 @@
 | DNS、IPv6 监测与绕过 | `buildF50Ipv6DnsCompatFunctions`、`f50_watch_tick`、`f50_watch_ipv6_reason`、`f50_tun6_verify_route`、`f50_expand_ipv6_bypass_suffixes` | DNS 监听与接管、IPv6 默认路由、1776/1777 删除事件与 3 秒复查、动态后缀和固定 SNAT 映射 | `ipv6_dns.test.js`、`config_package.test.js` |
 | Zashboard 面板 | `ensureZashboardPanelReady`、`buildPanelUrl`、`refreshPanel` | 本地控制 API、面板资源与地址缓存 | `panel_open.test.js` |
 | Gist 与加密同步 | `f50GistDispatch`、`f50GistManaged`、`f50GistUpdateSources` | 加密请求、Gist 设置、订阅状态；[原生实现](../gist-sync/native/) | `gist_sources.test.js`、原生 Go 测试 |
+| 内置 age 与凭据 | [ageCLI、decryptAge](../gist-sync/native/age.go)、[saveIdentity、identity](../gist-sync/native/identity.go) | 解密走内存。仅保存设置时写入 `Tools/gist-sync/identity.key` 与 `sources/<generation>/identity.enc`，旧版明文在重新保存后迁移 | [real_age_test.go](../gist-sync/native/real_age_test.go)、[arm64-components.py](../tests/gist-sync/arm64-components.py)、`optimization_install.test.js` |
 | Gist 激活回滚 | [rollback](../gist-sync/native/transaction.go)、[buildF50YamlCommitBody](../src/plugin/shell/transaction.js) | 从激活快照原样恢复配置和来源，字节校验失败时保留事务记录 | [rollback_bytes_test.go](../gist-sync/native/rollback_bytes_test.go)、[integration.py](../tests/gist-sync/integration.py) |
 
 Service 的兼容脚本由 `buildF50OriginalServicePatchScript` 等生成，[refresh_package_service.js](../scripts/refresh_package_service.js) 同步到包内 `Scripts/Clash.Service`。浏览器发起的操作和设备开机直接运行 Service 是两条入口。Controller（clashctl）完整源码不在仓库，[patch_controller_http.js](../scripts/patch_controller_http.js) 仅负责既有 HTTP 兼容补丁。Mihomo 是实际代理核心。
 
 [build_gist_sync.py](../scripts/build_gist_sync.py) 打包合并后的 Go 程序、[helper 转发脚本](../binary-helper/kano-f50-helper) 和 ARM64 控制器。[Go 入口](../gist-sync/native/main.go) 分发 GistSync 与 [辅助命令](../binary-helper/helper/helper.go)。分发、包成员及转发回归分别见 [multicall_test.go](../gist-sync/native/multicall_test.go)、[package-check.py](../tests/gist-sync/package-check.py) 和 [release_consistency.test.js](../tests/tproxy/release_consistency.test.js)。
+
+[sync_gist_plugin.js](../scripts/sync_gist_plugin.js) 与 [refresh_package_service.js](../scripts/refresh_package_service.js) 通过 [Acorn 声明选择器](../tests/tproxy/plugin_source.js) 生成事务脚本、固定配置和 Service 补丁。[build_components.test.js](../tests/tproxy/build_components.test.js) 检查重排后的产物和 helper 的路径解析。
 
 [开机自启修复.js](../开机自启修复.js)、[USB网络模式切换插件.js](../USB网络模式切换插件.js) 是独立插件，不属于主插件卸载范围。
 

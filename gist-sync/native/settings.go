@@ -82,20 +82,6 @@ func (a *App) readSettings() (Settings, error) {
 	}
 	return s, nil
 }
-func (a *App) identity(s Settings) (string, error) {
-	if s.Deleted || !idRE.MatchString(s.Generation) {
-		return "", fail("age_identity_missing")
-	}
-	b, e := readFile(a.data()+"/sources/"+s.Generation+"/identity.txt", 512)
-	if e != nil {
-		return "", fail("age_identity_missing")
-	}
-	key := strings.TrimSpace(string(b))
-	if !keyRE.MatchString(key) {
-		return "", fail("invalid_age_identity")
-	}
-	return key, nil
-}
 func (a *App) snapshot() (Settings, string, error) {
 	lock, e := lockFile(a.runtime() + "/settings.lock")
 	if e != nil {
@@ -285,7 +271,10 @@ func (a *App) validateSave(ctx context.Context, req Request, save bool) (out Out
 		if e = privateDir(dir); e != nil {
 			return out, e
 		}
-		if e = atomicWrite(dir+"/identity.txt", []byte(key+"\n"), 0600); e != nil {
+	}
+	legacy := a.data() + "/sources/" + next.Generation + "/identity.txt"
+	if !sameSource || exists(legacy) {
+		if e = a.saveIdentity(next.Generation, key); e != nil {
 			return out, e
 		}
 	}
@@ -307,6 +296,9 @@ func (a *App) validateSave(ctx context.Context, req Request, save bool) (out Out
 	out.Generation = next.Generation
 	out.Code = "settings_saved"
 	out.OK = true
+	if e = os.Remove(legacy); e != nil && !os.IsNotExist(e) {
+		out.Warning = "old_identity_cleanup_failed"
+	}
 	// Readers snapshot identities before releasing settings.lock.
 	entries, _ := os.ReadDir(a.data() + "/sources")
 	for _, entry := range entries {
@@ -417,7 +409,7 @@ func (a *App) deleteSettings(ctx context.Context) (out Outcome, err error) {
 	if e = a.stopOtherJobs(ctx); e != nil {
 		return out, e
 	}
-	for _, name := range []string{"sources", "work", "state.json", "yq-runtime"} {
+	for _, name := range []string{"sources", "identity.key", "work", "state.json", "yq-runtime"} {
 		if e = secureRemove(filepath.Join(a.data(), name)); e != nil {
 			return out, e
 		}

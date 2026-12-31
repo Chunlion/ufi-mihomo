@@ -15,6 +15,10 @@ def call(args,**kwargs):
     if p.returncode:raise RuntimeError('Command failed: '+str(args[0])+' exit '+str(p.returncode)+' '+p.stderr.decode(errors='replace')[-500:])
     return p.stdout
 
+def new_identity():
+    keys=call([str(CACHE/'age-amd64/age-keygen')])
+    return next(s for s in keys.decode().splitlines() if s.startswith('AGE-SECRET-KEY-1'))
+
 class Fixture:
     def __init__(self,base):
         self.jail=base/'root';self.test=self.jail/'test';self.clash=self.jail/'data/clash';self.payload=b'';self.http_status=200;self.requests=0
@@ -29,7 +33,7 @@ class Fixture:
         (self.jail/'etc/hosts').write_text('127.0.0.1 localhost\n'+IP+' gist.githubusercontent.com\n')
         (self.jail/'etc/nsswitch.conf').write_text('hosts: files dns\n');(self.jail/'etc/resolv.conf').write_text('nameserver 127.0.0.1\n')
         (self.jail/'sdcard/ufi_tools_boot.sh').write_text('#!/bin/sh\n# unrelated startup preserved\n')
-        for src,relative in [(BUILD/'bin/kano-gist-sync-linux-amd64','Tools/kano-gist-sync'),(CACHE/'age-amd64/age','Tools/age'),(CACHE/'yq-linux-amd64','Tools/yq_linux_arm64'),(CACHE/'mihomo-linux-amd64','Proxy/Clash.Core'),(BUILD/'clash/Scripts/Clash.ConfigCommit','Scripts/Clash.ConfigCommit'),(ROOT/'gist-sync/Clash.GistSync','Scripts/Clash.GistSync')]:
+        for src,relative in [(BUILD/'bin/kano-gist-sync-linux-amd64','Tools/kano-gist-sync'),(CACHE/'yq-linux-amd64','Tools/yq_linux_arm64'),(CACHE/'mihomo-linux-amd64','Proxy/Clash.Core'),(BUILD/'clash/Scripts/Clash.ConfigCommit','Scripts/Clash.ConfigCommit'),(ROOT/'gist-sync/Clash.GistSync','Scripts/Clash.GistSync')]:
             shutil.copyfile(src,self.clash/relative);os.chmod(self.clash/relative,0o755)
         shutil.copyfile(self.clash/'Scripts/Clash.ConfigCommit',self.test/'commit-real.sh')
         (self.clash/'Scripts/Clash.ConfigCommit').write_text('#!/bin/sh\nsh /test/commit-real.sh "$@" >/test/commit.stdout 2>/test/commit.stderr\nrc=$?\ncat /test/commit.stdout\nexit "$rc"\n')
@@ -45,9 +49,8 @@ class Fixture:
                 if name in z.namelist():(self.clash/name).write_bytes(z.read(name))
         call(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',str(self.test/'tls.key'),'-out',str(self.test/'tls.crt'),'-days','1','-subj','/CN=gist.githubusercontent.com','-addext','subjectAltName=DNS:gist.githubusercontent.com,IP:93.184.216.34'])
         shutil.copyfile(self.test/'tls.crt',self.jail/'etc/ssl/certs/ca-certificates.crt')
-        call([str(CACHE/'age-amd64/age-keygen'),'-o',str(self.test/'identity.txt')]);os.chmod(self.test/'identity.txt',0o600)
-        self.identity=next(s for s in (self.test/'identity.txt').read_text().splitlines() if s.startswith('AGE-SECRET-KEY-1'))
-        self.recipient=call([str(CACHE/'age-amd64/age-keygen'),'-y',str(self.test/'identity.txt')]).decode().strip()
+        self.identity=new_identity()
+        self.recipient=call([str(CACHE/'age-amd64/age-keygen'),'-y'],input=(self.identity+'\n').encode()).decode().strip()
         fixture=self
         self.unavailable_seen=False
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -104,6 +107,12 @@ class Fixture:
         for name,field in [('settings.conf','savedAt'),('state.json','lastChecked')]:
             path=self.clash/'Tools/gist-sync'/name;value=json.loads(path.read_text());value[field]='2020-01-01T00:00:00Z';staged=path.with_suffix('.test-new');staged.write_text(json.dumps(value));os.chmod(staged,0o600);os.replace(staged,path)
     def config_hash(self):return SHA((self.clash/'Proxy/config.yaml').read_bytes())
+    def sync_finished(self):
+        # A new YAML is visible before runtime verification and lease release.
+        if (self.jail/'dev/kano_tproxy_operation.lock').exists():return False
+        st=json.loads((self.clash/'Tools/gist-sync/state.json').read_text())
+        return (st['last'].get('code') in ['synced','up_to_date'] and st.get('cipherHash')==SHA(self.payload)
+                and st.get('applied',{})==self.cli('status')['currentFingerprint'])
     def wait_file(self,name,timeout=15):
         deadline=time.monotonic()+timeout
         while time.monotonic()<deadline:
@@ -209,7 +218,7 @@ def inside():
             document['x-fixture-generation']=31;f.remote(31,plain=json.dumps(document).encode());f.save(auto=True,intervalHours=1);f.due()
             deadline=time.monotonic()+20
             while time.monotonic()<deadline:
-                if config().get('x-fixture-generation')==31:break
+                if config().get('x-fixture-generation')==31 and f.sync_finished():break
                 time.sleep(.1)
             else:raise AssertionError('background merge not observed')
             assert config()['x-f50-gist-manual-providers']==names and len(config()['proxy-providers'])==1
@@ -237,8 +246,7 @@ def inside():
         # Restore the fixture's own local edit, never a production file.
         p=f.clash/'Proxy/config.yaml';p.write_text(p.read_text().replace('\nx-user-local-change: keep\n',''))
         def wrong_key():
-            other=f.test/'other.txt';call([str(CACHE/'age-amd64/age-keygen'),'-o',str(other)])
-            identity=next(s for s in other.read_text().splitlines() if s.startswith('AGE-SECRET-KEY-1'))
+            identity=new_identity()
             old=f.config_hash();out=f.action('test',{'url':URL,'identity':identity},expect='age_decrypt_failed');assert not out['ok'] and f.config_hash()==old
         check('genuine age rejects wrong identity without a configuration write',wrong_key)
         def truncated_cipher():
@@ -315,8 +323,7 @@ def inside():
             # production clock or shortening the production scheduling interval.
             f.due();deadline=time.monotonic()+15
             while time.monotonic()<deadline:
-                st=json.loads((f.clash/'Tools/gist-sync/state.json').read_text())
-                if st['last'].get('code') in ['synced','up_to_date'] and st.get('applied',{})==f.cli('status')['currentFingerprint']:
+                if f.sync_finished():
                     result=json.loads(call([str(CACHE/'yq-linux-amd64'),'e','-o=json','.',str(f.clash/'Proxy/config.yaml')]))
                     if result.get('x-fixture-generation')==12:break
                 time.sleep(.1)
@@ -332,9 +339,11 @@ def inside():
             before=f.requests;time.sleep(6);assert f.requests==before
         check('detached daemon, due work, repeated saves, boot hook and disable',scheduler)
         def private_cleanup():
-            for p in f.clash.rglob('*'):
-                if p.is_file() and p.name not in ['identity.txt'] and p.suffix not in ['.yaml','.age']:
-                    assert f.identity.encode() not in p.read_bytes(),'Identity leaked into '+p.name
+            for directory in [f.clash, f.jail/'tmp', f.test]:
+                for p in directory.rglob('*'):
+                    assert p.name!='identity.txt','Unexpected identity file'
+                    if p.is_file():
+                        assert f.identity.encode() not in p.read_bytes(),'Identity leaked into '+p.name
             assert not list((f.clash/'Tools/gist-sync/work').iterdir())
         check('private identity absent from logs, receipts and leftover work',private_cleanup)
         (ROOT/'reports/gist-sync/integration.json').write_text(json.dumps({'binary_sha256':SHA((BUILD/'bin/kano-gist-sync-linux-amd64').read_bytes()),'components':'genuine production CLI, age, yq, Mihomo; local TLS fixture; isolated Off service adapter','tests':RESULTS},indent=2)+'\n')

@@ -587,8 +587,10 @@ if [ ! -s "$PKG/Proxy/Clash.Core" ]; then
   PKG=$MERGED
 fi
 mkdir -p "$PKG/Scripts" "$PKG/Proxy" "$PKG/Tools" "$PKG/Policy" || { f50_install_fail package_directory_failed; exit 1; }
-# A legacy component package may omit optional files already installed.
-for grel in Tools/age Tools/kano-gist-sync Tools/age.LICENSE Tools/gist-sync-component.json Scripts/Clash.GistSync Scripts/Clash.ConfigCommit; do
+# Only carry the old age executable when retaining its GistSync from an older install.
+legacy_age=
+if [ ! -e "$PKG/Tools/kano-gist-sync" ] && [ -f "$F50_ROOT/Tools/kano-gist-sync" ]; then legacy_age=Tools/age; fi
+for grel in $legacy_age Tools/kano-gist-sync Tools/age.LICENSE Tools/gist-sync-component.json Scripts/Clash.GistSync Scripts/Clash.ConfigCommit; do
   if [ ! -e "$PKG/$grel" ] && [ -f "$F50_ROOT/$grel" ]; then
     cp -p "$F50_ROOT/$grel" "$PKG/$grel" || { f50_install_fail gist_preserve_failed; exit 1; }
   fi

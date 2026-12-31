@@ -12,8 +12,8 @@ import (
 	"time"
 )
 
-const fixtureKey = "AGE-SECRET-KEY-1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-const otherKey = "AGE-SECRET-KEY-1BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+var fixtureKey = newFixtureKey()
+var otherKey = newFixtureKey()
 
 func mustWrite(t *testing.T, p string, b []byte, mode os.FileMode) {
 	t.Helper()
@@ -29,9 +29,6 @@ func copyFixture(t *testing.T, src, dst string) {
 	}
 	mustWrite(t, dst, b, 0755)
 }
-func simulatedCipher(key string, plain []byte) []byte {
-	return []byte("SIM-AGE-TEST-ONLY\n" + hashBytes([]byte(key)) + "\n" + hashBytes(plain) + "\n" + string(plain))
-}
 func fixture(t *testing.T) *App {
 	t.Helper()
 	base := t.TempDir()
@@ -45,7 +42,6 @@ func fixture(t *testing.T) *App {
 		t.Fatal(e)
 	}
 	copyFixture(t, "../../tests/gist-sync/mock-yq.py", a.Root+"/Tools/yq_linux_arm64")
-	copyFixture(t, "../../tests/gist-sync/mock-age.py", a.Root+"/Tools/age")
 	copyFixture(t, "../../build/gist-sync/clash/Scripts/Clash.ConfigCommit", a.scripts("Clash.ConfigCommit"))
 	mustWrite(t, a.Root+"/Proxy/Clash.Core", []byte("#!/bin/sh\ncase \"$1\" in -v) echo 'Mihomo Meta v1.19.31'; exit 0;; esac\nfile=; while [ $# -gt 0 ]; do if [ \"$1\" = -f ]; then shift; file=$1; fi; shift; done\n! grep -q TEST_CORE_INVALID \"$file\"\n"), 0755)
 	mustWrite(t, a.scripts("Clash.Service"), []byte("#!/bin/sh\necho POLICY_APPLY_OK\necho START_STATE=started_verified_process\n"), 0755)
@@ -65,7 +61,7 @@ func remoteConfig(n int) []byte {
 }
 func setRemote(a *App, key string, plain []byte) {
 	a.HTTPClient = doFunc(func(*http.Request) (*http.Response, error) {
-		return response(200, string(simulatedCipher(key, plain))), nil
+		return response(200, string(fixtureCipher(key, plain))), nil
 	})
 }
 func saveFixture(t *testing.T, a *App) {
@@ -139,7 +135,7 @@ func TestManualWorkflow(t *testing.T) {
 	if e != nil || s.Auto || s.IntervalHours != 6 {
 		t.Fatal(s, e)
 	}
-	st, e := os.Stat(a.data() + "/sources/" + s.Generation + "/identity.txt")
+	st, e := os.Stat(a.data() + "/sources/" + s.Generation + "/identity.enc")
 	if e != nil || st.Mode().Perm() != 0600 {
 		t.Fatal("identity permission", e)
 	}
@@ -324,7 +320,9 @@ func TestSourceGenerationFence(t *testing.T) {
 		next.URL = strings.Replace(goodURL, "config.yaml.age", "new.age", 1)
 		dir := a.data() + "/sources/" + next.Generation
 		_ = privateDir(dir)
-		_ = atomicWrite(dir+"/identity.txt", []byte(fixtureKey+"\n"), 0600)
+		if err := a.saveIdentity(next.Generation, fixtureKey); err != nil {
+			return err
+		}
 		return writeJSON(a.settingsPath(), next)
 	}
 	out, e := a.syncConfig(ctx, Request{}, false)

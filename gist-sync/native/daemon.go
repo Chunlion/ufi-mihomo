@@ -107,7 +107,7 @@ func (a *App) editBoot(enable bool) (err error) {
 	}
 	return nil
 }
-func (a *App) spawn(args ...string) error {
+func (a *App) spawn(input []byte, args ...string) error {
 	binary := filepath.Join(a.Root, "Tools/kano-gist-sync")
 	if e := noLinks(binary); e != nil {
 		return e
@@ -119,6 +119,14 @@ func (a *App) spawn(args ...string) error {
 	defer f.Close()
 	cmd := exec.Command(binary, args...)
 	cmd.Stdin = f
+	var reader, writer *os.File
+	if input != nil {
+		reader, writer, e = os.Pipe()
+		if e != nil {
+			return e
+		}
+		cmd.Stdin = reader
+	}
 	cmd.Stdout = f
 	cmd.Stderr = f
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -128,7 +136,25 @@ func (a *App) spawn(args ...string) error {
 		}
 	}
 	if e = cmd.Start(); e != nil {
+		if reader != nil {
+			reader.Close()
+			writer.Close()
+		}
 		return e
+	}
+	if reader != nil {
+		// The dispatcher exits without Wait. Finish the copy before detaching.
+		reader.Close()
+		if e = writer.SetWriteDeadline(time.Now().Add(2 * time.Second)); e == nil {
+			_, e = writer.Write(input)
+		}
+		if closeErr := writer.Close(); e == nil {
+			e = closeErr
+		}
+		if e != nil {
+			cmd.Process.Release()
+			return e
+		}
 	}
 	return cmd.Process.Release()
 }
@@ -147,7 +173,7 @@ func (a *App) startDaemon(ctx context.Context) error {
 	if a.daemonAlive() {
 		return nil
 	}
-	if e = a.spawn("daemon"); e != nil {
+	if e = a.spawn(nil, "daemon"); e != nil {
 		return fail("scheduler_start_failed")
 	}
 	for i := 0; i < 40; i++ {

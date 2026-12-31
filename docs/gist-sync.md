@@ -6,6 +6,7 @@ Windows 需要 Node.js、Python 3、Go 1.23 或更新版本，以及 Debian WSL�
 
 ```powershell
 $env:PYTHONUTF8='1'
+npm install --no-package-lock
 py -3 scripts/build_gist_sync.py
 py -3 scripts/verify_gist_sync.py --clean
 ```
@@ -28,7 +29,19 @@ py -3 scripts/package_gist_sync.py
 
 将配套 JS 导入宿主，再在原组件管理中导入完整 ZIP。Gist 页面提供“测试”“保存设置”“同步”：测试不保存，保存不应用配置，同步使用已保存的设置；维护操作收在“更多”中。原组件检查在替换旧安装前完成；升级保留 `Tools/gist-sync` 中的设置和私钥，清理任务、运行态和临时工作目录。成功安装与事务收尾分别报告；收尾失败时保留恢复线索。
 
-原「在线安装/更新」按 GitCode、Gitee、GitHub 的顺序下载 `tproxy-yq.zip`，首个成功来源即停止，全部失败时保留各来源原因。发布新包无需同步修改提交地址、包哈希或插件版本；安装仍检查 ZIP 和原组件可用性；Gist 协议在调用时检查。旧包不含 GistSync 时保留已安装组件；首次安装旧包仍可使用原有功能，Gist 需更新完整包。`gist-sync/release.json` 仅记录构建版本和协议；age 构建来源校验及包内哈希清单保留。也可继续导入完整 ZIP。
+「在线安装/更新」按 GitCode、Gitee、GitHub 的顺序下载 `tproxy-yq.zip`，首个成功来源即停止，全部失败时保留各来源原因。也可导入完整 ZIP。旧包不含 GistSync 时保留已安装的运行时及其依赖。首次安装旧包仍可使用原有功能，Gist 需更新完整包。
+
+## 内置 age
+
+`kano-gist-sync` 通过 Go 模块 `filippo.io/age` 支持标准 X25519 备份。组件清单中的 `age_included` 和 `age_builtin` 均为真。ZIP 保留库许可证 `Tools/age.LICENSE`，移除独立的 `Tools/age` 程序。
+
+| 命令 | 标准输入 | 成功输出 |
+| --- | --- | --- |
+| `kano-gist-sync age version` | 无 | age 库版本 |
+| `kano-gist-sync age encrypt [--armor] <recipient>` | 明文 | 默认二进制密文，指定 `--armor` 时为 ASCII 装甲 |
+| `kano-gist-sync age decrypt` | 首行为私钥，换行符 LF 后紧接二进制或装甲密文 | 完整认证成功后输出明文 |
+
+命令无需 root，成功退出 0，处理失败退出 1，参数错误退出 2。命令行备份明文上限 64 MiB。Gist 同步仍使用 8 MiB 配置上限，直接在进程内解密。
 
 Gist 配置应用后，订阅设置会读取其中的订阅和内置节点；手动链接仍保存在原 `Proxy/subscription_urls.txt`。每次手动或后台同步从最新 Gist 重新合并，按 URL 去重，保留 Gist 规则及策略组；删除、禁用手动链接不会删除 Gist 原有来源。手动订阅使用 HTTP Provider，核心运行时确认实际节点加载；失败进入原事务回滚。不同 URL 的订阅可能包含相同节点，不跨来源删除节点。
 
@@ -36,7 +49,9 @@ Gist 托管期间，「更新订阅」先更新机场链接（按当前 config.y
 
 ## 私钥与错误处理
 
-Gist 私钥不调用 `upload_img`。含新私钥或订阅凭据的请求使用设备一次性公钥加密；不含凭据的控制操作复用普通任务入口。RSA 封装优先使用 WebCrypto，F50 HTTP 宿主保留原传输实现；设备通过已有 root shell 接口接收密文，校验认证码、用途、有效期并消费请求钥匙。私钥只保存在设备受限目录（目录 0700、文件 0600），不会返回到状态页。生成的测试私钥只存在隔离测试目录，测试结束清理。
+Gist 私钥不调用 `upload_img`。含新私钥或订阅凭据的请求使用设备一次性公钥加密，不含凭据的控制操作复用普通任务入口。RSA 封装优先使用 WebCrypto，F50 HTTP 宿主保留原传输实现。设备通过已有 root shell 接口接收密文，校验认证码、用途、有效期并消费请求钥匙。任务派发使用匿名管道，解密不创建私钥文件。
+
+用户保存设置时，为支持重启后自动同步，程序在 `Tools/gist-sync` 下生成本机保护密钥 `identity.key`，用 AES-GCM 加密私钥，写入 `sources/<generation>/identity.enc`。目录权限 0700，两个文件权限 0600。两者同时被读走时无法保护私钥。旧版 `identity.txt` 仍可读取，重新保存设置后迁移并清理。删除设置时同步清理保护密钥和凭据。
 
 HTTP 宿主缺乏可验证的页面完整性，受控宿主、同源脚本或设备 root 仍可取得输入或明文。加密请求不能解决主动篡改页面的问题，不能宣称私钥绝对安全。未审计到宿主服务端所有日志代码；只验证本功能不经图片上传、普通任务回执及日志不含私钥。
 

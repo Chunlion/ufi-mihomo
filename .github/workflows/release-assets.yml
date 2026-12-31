@@ -37,6 +37,8 @@ jobs:
           git check-ref-format "refs/tags/$TAG"
           test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$TAG^{commit}")"
           test "$(gh release view "$TAG" --json tagName --jq .tagName)" = "$TAG"
+      - name: Install plugin build dependencies
+        run: npm install --no-package-lock
       - name: Check committed plugin against source modules
         run: node scripts/build_plugin.js --check
       - name: Build the component package
@@ -46,9 +48,7 @@ jobs:
           python3 scripts/build_helper.py
           python3 tests/gist-sync/package-check.py
       - name: Minify the single-file plugin
-        run: |
-          npm install --no-package-lock
-          node scripts/compact_plugin.js --release
+        run: node scripts/compact_plugin.js --release
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}

@@ -605,6 +605,24 @@ probe=$(CLASH_ROOT="$PKG" f50_limit 5 "$PKG/Scripts/clashctl_arm64" version 2>&1
 case "$probe" in *F50_CONTROLLER=?*) ;; *) f50_install_fail controller_protocol_mismatch; exit 1 ;; esac
 probe=$(f50_limit 5 "$PKG/Proxy/Clash.Core" -v 2>&1); probe_rc=$?
 [ "$probe_rc" = 0 ] || { f50_install_fail core_not_executable "$probe"; exit 1; }
+# A separately upgraded core can be newer than its package metadata. Compare actual stable builds.
+live_core="$F50_ROOT/Proxy/Clash.Core"
+if [ -f "$live_core" ] && [ -x "$live_core" ] && [ ! -L "$live_core" ] &&
+   live_banner=$(f50_limit 5 "$live_core" -v 2>/dev/null) &&
+   awk -v live="$live_banner" -v pkg="$probe" '
+     function parse(banner, v) {
+       if (banner !~ /^Mihomo Meta v[0-9]+[.][0-9]+[.][0-9]+([[:space:]]|$)/) return 0
+       split(substr(banner,14), v, /[.[:space:]]/)
+       return 1
+     }
+     BEGIN {
+       if (!parse(live,a) || !parse(pkg,b)) exit 1
+       for (i=1;i<=3;i++) if (a[i]+0!=b[i]+0) exit !(a[i]+0>b[i]+0)
+       exit 1
+     }'; then
+  cp -p "$live_core" "$PKG/Proxy/Clash.Core" || { f50_install_fail preserve_user_data_failed; exit 1; }
+  echo F50_CORE_PRESERVED=newer_installed
+fi
 f50_patch_service "$PKG/Scripts/Clash.Service" || { f50_install_fail service_patch_failed; exit 1; }
 sh -n "$PKG/Scripts/Clash.Service" || { f50_install_fail service_script_invalid; exit 1; }
 probe=$(CLASH_ROOT="$PKG" f50_limit 5 sh "$PKG/Scripts/Clash.Service" version 2>&1); probe_rc=$?

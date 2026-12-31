@@ -124,6 +124,7 @@ const F50_DIAGNOSTIC_LABELS = {
   network_apply_failed: '网络接管规则应用失败；请查看具体的防火墙或路由错误。',
   service_finalize_failed: '核心已启动，但 Service 收尾失败；请查看面板重载诊断。',
   service_failed: '服务脚本执行失败；请查看“状态与日志”。',
+  unsupported_proxy_type: '当前 Mihomo 核心不支持配置中的节点类型。',
   start_timeout: '启动失败：等待核心启动超时；请查看“状态与日志”。',
   activation_unverified: '启动失败：服务未返回启动结果。',
   activation_failed: '新组件启动失败；请查看后端返回的具体原因。',
@@ -145,6 +146,8 @@ function f50Diagnostic(content, fallback = '操作失败') {
   const get = key => { const row = lines.find(s => s.startsWith(key + '=')); return row ? row.slice(key.length + 1).trim() : ''; };
   const code = get('F50_INSTALL_CODE') || get('F50_START_CODE') || get('F50_CLEAN_ERROR') || get('KANO_INSTALL_ERROR');
   const backend = get('F50_INSTALL_CAUSE') || get('F50_ERROR');
+  const unsupportedProxyType = code === 'service_failed' && /^provider .+: node validation failed:/.test(backend)
+    && /\bproxy \d+: unsupport(?:ed)? proxy type:/.test(safe);
   const cleanup = get('F50_CLEAN_ERROR');
   const cause = backend || cleanup || code;
   const labels = F50_DIAGNOSTIC_LABELS;
@@ -164,6 +167,7 @@ function f50Diagnostic(content, fallback = '操作失败') {
   }
   else if (/CONFIG_TEST_FAILED|configuration is not a YAML mapping|yq parse failed|rules must be a list/i.test(cause)) summary = '配置校验未通过；请检查配置格式与策略引用。';
   else if (/policy|iptables|ip6tables|route|downstream|network|TUN|listener/i.test(cause) && code === 'activation_failed') summary = '网络接管规则应用失败：' + cause;
+  else if (unsupportedProxyType) summary = labels.unsupported_proxy_type;
   else if (['activation_failed','service_failed','network_apply_failed'].includes(code) && backend) summary = '启动失败：' + backend;
   const serviceRc = (lines.filter(line => line.startsWith('START_SERVICE_RC=')).pop() || '').slice('START_SERVICE_RC='.length).trim();
   if (!backend && (serviceRc === '124' || serviceRc === '137')) summary = '启动失败：等待核心启动超时；请查看“状态与日志”。';
@@ -181,7 +185,8 @@ function f50Diagnostic(content, fallback = '操作失败') {
   }
   const keyLines = lines.filter(line => /^(F50_(?:INSTALL_[A-Z_]+|CONFIG_STATE|BACKUP_LEFT|ERROR|START_(?:CODE|OK)|ROLLBACK|RECOVERY_[A-Z_]+)|KANO_INSTALL_OK|START_SERVICE_RC|START_STATE)=/.test(line));
   const details = safe.length <= 6000 ? safe : keyLines.slice(0, 12).join('\n').slice(0, 2500) + '\n[OUTPUT_TRUNCATED]\n' + safe.slice(-3500);
-  return {code, summary: summary.slice(0, 280), details, serviceRc, rollback, componentsInstalled, transactionState, ok: false};
+  return {code, summary: summary.slice(0, 280), details, serviceRc, rollback, componentsInstalled, transactionState,
+    ...(unsupportedProxyType ? {unsupportedProxyType: true} : {}), ok: false};
 }
 function f50Error(content) { return f50Diagnostic(content).summary; }
 
@@ -252,6 +257,10 @@ function f50InstallReport(diagnostic, phase) {
   } else if (/^(invalid_config|invalid_subscription|config|secret_|panel_config|user_data_|preserve_|gist_)/.test(code)) {
     stage = '迁移和校验配置';
     action = code === 'invalid_subscription' ? '检查订阅地址，使用不含账号密码的 HTTP 或 HTTPS 链接。' : '备份现有配置，检查 YAML 格式及配置目录的读写权限后重试。';
+  } else if (diagnostic.unsupportedProxyType) {
+    stage = '启动并验证核心';
+    reason = F50_DIAGNOSTIC_LABELS.unsupported_proxy_type;
+    action = '请升级 Mihomo 核心，或使用包含兼容核心的组件包重试。';
   } else if (/^(network_apply|tun|service_failed|service_finalize|start_timeout|activation_)/.test(code)) {
     stage = code === 'network_apply_failed' ? '应用网络接管规则' : '启动并验证核心';
     const cause = details.match(/^F50_(?:INSTALL_CAUSE|ERROR)=(ip6?tables_apply_failed|policy_apply_failed|core_start_failed|curl_executable_unavailable)$/m)?.[1];

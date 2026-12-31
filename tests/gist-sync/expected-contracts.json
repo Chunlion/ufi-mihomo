@@ -48,19 +48,19 @@
   "operations": {
     "inspect": {
       "before": "a16eb3d7e45f1874a5559f7b8d3646629d5c9eeb0fc67ba50ab0105b52dfb7c8",
-      "after": "5fb847c7de6d69f321e07600663b2a4f660168eb8e404fbe14bdeef58cf2b485"
+      "after": "ce4eb540ba4b517d4c75dc5ee725db6d2f2913d956d6ebbfc62fc63f153a4514"
     },
     "cleanup": {
       "before": "f49d8fbbd313ba4e77cc97bffd269d516ac2625583f07261fa7cf281f62afbb2",
-      "after": "8e0d20afaaa7e8257c6564becbb75a73cf4e12090c5c7400353890c8819f9f29"
+      "after": "c217a22fbc9294b9b17628e6f36370a34f99cbb13321f1f939eb772f65657757"
     },
     "final": {
       "before": "b42c7d9ba116c2aba0c4a043b6b9b16d8a10464ea4895719faf8781b5d2df1e0",
-      "after": "c11b69a207514d4483791e5f054eba3afd1ea47759b399c3435abcd4148f3733"
+      "after": "c3c78ecbbf9cc375a7b4a5c21ae3e35b24ec5fb09d92fa86fe0d9e646e30c9c6"
     },
     "uninstall": {
       "before": "7e7378f896aaf8b8b504fddabd8d0fc8a0ee13d8f1889af6458c907831f89827",
-      "after": "45c39f2fa08051d4a8c6e24273c40d61811a9e7c056f4735a16c98f7d0a2bfc6"
+      "after": "a71ac9790ce687f8190af3bd035871469dc3b72c5c06f76608c5c48715827deb"
     }
   },
   "labels": {
@@ -113,6 +113,7 @@
     "network_apply_failed": "网络接管规则应用失败；请查看具体的防火墙或路由错误。",
     "service_finalize_failed": "核心已启动，但 Service 收尾失败；请查看面板重载诊断。",
     "service_failed": "服务脚本执行失败；请查看“状态与日志”。",
+    "unsupported_proxy_type": "当前 Mihomo 核心不支持配置中的节点类型。",
     "start_timeout": "启动失败：等待核心启动超时；请查看“状态与日志”。",
     "activation_unverified": "启动失败：服务未返回启动结果。",
     "activation_failed": "新组件启动失败；请查看后端返回的具体原因。",

@@ -1,6 +1,8 @@
 """Build GistSync from repository sources and refresh the complete component package."""
 from pathlib import Path
-import hashlib,json,os,shutil,subprocess,sys,tempfile,urllib.request,zipfile
+import gzip,hashlib,json,os,shutil,subprocess,sys,tempfile,urllib.request,zipfile
+from gist_test_tools import CACHE, fetch
+from update_package_core import CORE, VERSION_FILE, COMPONENTS, core_metadata
 
 ROOT=Path(__file__).resolve().parents[1]
 BUILD=ROOT/'build/gist-sync'
@@ -19,6 +21,23 @@ def package_source():
     os.replace(temporary,PACKAGE)
     print(f'downloaded component package from {url}')
     return PACKAGE
+
+def refresh_core(files, metadata):
+    spec=json.loads((ROOT/'gist-sync/test-tools.json').read_text(encoding='utf-8'))['mihomo']
+    android=spec['android_arm64_v8']
+    data=files.get(CORE,b'')
+    if sha(data)!=android['binary_sha256']:
+        archive=CACHE/Path(android['source']).name
+        compressed=archive.read_bytes() if archive.is_file() else b''
+        if sha(compressed)!=android['archive_sha256']:
+            compressed=fetch(android['source'],archive,android['archive_sha256'])
+        data=gzip.decompress(compressed)
+    core=core_metadata(data,spec['version'])
+    if core['core_sha256']!=android['binary_sha256']:
+        raise SystemExit('Android Mihomo binary checksum mismatch')
+    files[CORE]=data
+    files[VERSION_FILE]=(spec['version']+'\n').encode()
+    metadata['core']=core
 
 def build_native(arch, output):
     version=RELEASE['version']
@@ -59,10 +78,11 @@ def main():
         service.write_bytes(files['Scripts/Clash.Service'])
         subprocess.run(['node','scripts/refresh_package_service.js',str(service)],cwd=ROOT,check=True)
         files['Scripts/Clash.Service']=service.read_bytes()
-    metadata=json.loads(files['Tools/components.json'])
+    metadata=json.loads(files[COMPONENTS])
+    refresh_core(files,metadata)
     metadata.pop('mosdns',None)
     metadata['full_package_version']=release['version'];metadata['gist_sync']=manifest
-    files['Tools/components.json']=(json.dumps(metadata,indent=2)+'\n').encode()
+    files[COMPONENTS]=(json.dumps(metadata,indent=2)+'\n').encode()
     for name in OWNED-{'Tools/full-component-release.json'}:files[name]=(BUILD/'clash'/name).read_bytes()
     with tempfile.NamedTemporaryFile(dir=PACKAGE.parent,prefix='.gist-package-',suffix='.zip',delete=False) as tmp:temporary=Path(tmp.name)
     try:

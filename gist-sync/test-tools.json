@@ -1,8 +1,13 @@
 {
   "mihomo": {
-    "version": "v1.19.35",
-    "source": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-linux-amd64-v1.19.35.gz",
-    "archive_sha256": "1230ba33f77f9da3a79583a4ebaacf12c4fb61884a4e9f178e96ced3f685f72a"
+    "version": "v1.19.36",
+    "source": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-linux-amd64-v1.19.36.gz",
+    "archive_sha256": "05b3d60ccfd828ce62f5b70e1e24f15b8e4cda312e4795d82775ed3ce0c0ffcf",
+    "android_arm64_v8": {
+      "source": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-android-arm64-v8-v1.19.36.gz",
+      "archive_sha256": "940699606b2e00110db6190615cac44201b7bc58ad3dac9bf5e0466a112782e2",
+      "binary_sha256": "c6ed981640f62fe43befc6c455558c1b594869ee152199764465ef9b660f0f40"
+    }
   },
   "yq": {
     "version": "v4.53.3",

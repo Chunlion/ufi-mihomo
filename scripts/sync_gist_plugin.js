@@ -1,18 +1,9 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
-const {readSourceSection,readSourceRange}=require('./source_sections');
-const root=path.resolve(__dirname,'..'), file=path.join(root,'猫猫TProxy.js');
-let source=fs.readFileSync(file,'utf8').replace(/\r\n/g,'\n');
-const read=p=>fs.readFileSync(path.join(root,p),'utf8').replace(/\r\n/g,'\n');
-function replaceSection(name,replacement){
-  const start='// @f50-section:start '+name, end='// @f50-section:end '+name;
-  readSourceSection(source, name);
-  const a=source.indexOf(start), body=source.indexOf('\n',a), b=source.indexOf(end,body+1);
-  if(a<0||body<0||b<0)throw Error('Missing Gist section sentinel: '+name);
-  source=source.slice(0,body+1)+replacement+'\n'+source.slice(b);
-}
-replaceSection('gist_plugin_core',read('gist-sync/plugin-gist.js'));
-replaceSection('gist_ui',read('gist-sync/ui-gist.js'));
+const {readSourceRange}=require('./source_sections');
+const {buildPlugin}=require('./build_plugin');
+const root=path.resolve(__dirname,'..');
+const source=buildPlugin();
 function block(name){return readSourceRange(source,'all_plugin','function '+name+'(','\nfunction ');}
 function arrow(name,next){return readSourceRange(source,'all_plugin','  const '+name+' =','  const '+next+' =');}
 const context={shellQuote:v=>"'"+String(v).replace(/'/g,"'\\''")+"'"};vm.createContext(context);
@@ -36,5 +27,4 @@ fi
 fs.writeFileSync(path.join(dir,'Clash.ConfigCommit'),header+'if [ "$1" = recover ]; then\n'+context.recover+'\nf50_config_tx_recover "$TARGET" "$SOURCE_FILE"\nexit $?\nfi\n'+context.body.replace('KANO_YQ_RUNTIME=/data/kano_yq_runtime','KANO_YQ_RUNTIME=${F50_YQ_RUNTIME:-/data/kano_yq_runtime}'));
 fs.copyFileSync(path.join(root,'gist-sync/Clash.GistSync'),path.join(dir,'Clash.GistSync'));
 fs.writeFileSync(path.join(root,'gist-sync/native/profiles.json'),JSON.stringify(context.profiles,null,2)+'\n');
-fs.writeFileSync(file,source);
-console.log('Gist modules, shared transaction and profiles synchronized');
+console.log('Shared transaction and profiles synchronized');

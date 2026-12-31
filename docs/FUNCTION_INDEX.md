@@ -1,10 +1,21 @@
 # 功能索引
 
-开发与 AI 审查先在可读源码 [猫猫TProxy.js](../猫猫TProxy.js) 中按符号定位，不必通读压缩后的发行文件。组件关系、运行目录和事务边界见 [架构](ARCHITECTURE.md)、[网络模型](NETWORK_MODEL.md)、[恢复与事务](RECOVERY_AND_TRANSACTION.md)。
+开发与 AI 审查先在 [src/plugin/](../src/plugin/) 按符号定位。[猫猫TProxy.js](../猫猫TProxy.js) 是构建器生成的可读合并版。组件关系、运行目录和事务边界见 [架构](ARCHITECTURE.md)、[网络模型](NETWORK_MODEL.md)、[恢复与事务](RECOVERY_AND_TRANSACTION.md)。
 
 ## 主插件入口
 
-下表的 JS 与生成的 Shell 函数均位于主源码；测试文件位于 [tests/tproxy](../tests/tproxy)。
+[index.js](../src/plugin/index.js) 保留宿主 IIFE 和装配顺序。`// @include 文件名#片段名` 对应源码的 `// @part 片段名`，让同一职责的代码保留原本的执行位置。`// @f50-section` 哨兵随合并版保留，供脚本和测试取用。
+
+| 模块 | 查找内容 |
+| --- | --- |
+| [constants.js](../src/plugin/constants.js) | 端口、兼容版本、Service 补丁版本、固定 Profiles |
+| [shell/](../src/plugin/shell/) | `lease` 的租约和回执，`preflight` 与 `install` 的下载、安装和预检，`boot`、`transaction`、`recovery` 的启动、提交和恢复 |
+| [shell/network.js](../src/plugin/shell/network.js)、[service-patch.js](../src/plugin/shell/service-patch.js)、[tun6.js](../src/plugin/shell/tun6.js)、[ipv6-dns.js](../src/plugin/shell/ipv6-dns.js) | 网络归属清理、Service 与 curl 补丁、TUN 回程和 DNS 监控 |
+| [ui/](../src/plugin/ui/) | `panel-bootstrap` 的样式与面板挂载，`panel`、`dialogs`、`settings-diagnostics` 的状态和交互，`policy-dialog` 的网络设置，`settings` 的订阅保存，`subscriptions` 的订阅编辑 |
+| [Gist 逻辑](../gist-sync/plugin-gist.js) 和 [Gist 界面](../gist-sync/ui-gist.js) | 装配器与独立 Gist 测试直接读取同一份源码 |
+| [core-legacy.js](../src/plugin/core-legacy.js) | 私网路由、配置和模板处理、Provider、备份与回滚 |
+
+定向测试位于 [tests/tproxy](../tests/tproxy)。
 
 | 功能 | 搜索符号 | 输入、状态或输出 | 定向测试 |
 | --- | --- | --- | --- |
@@ -24,8 +35,9 @@ Service 的兼容脚本由 `buildF50OriginalServicePatchScript` 等生成，[ref
 
 ## 源码与压缩发行
 
-- 始终修改可读的 `猫猫TProxy.js`，不得把压缩产物复制回源码。功能入口、状态职责或覆盖测试变化时同步更新本索引。
-- 在仓库根目录运行 `npm install --no-save --no-package-lock esbuild acorn` 后执行 `node scripts/compact_plugin.js --release`，生成 `dist/猫猫TProxy.js`，正式 Release 资产名为 `TProxy.js`。`dist/` 不提交。
+- 在仓库根目录执行 `npm install --no-package-lock` 安装开发依赖。修改模块后运行 `node scripts/build_plugin.js`，将根目录可读版与模块一同提交。`node scripts/build_plugin.js --check` 只读比对，回归和发布工作流均在组件构建前执行此检查。
+- `npm run build:plugin` 依次运行拼装和 `node scripts/compact_plugin.js --release`，生成 `dist/猫猫TProxy.js`。正式 Release 资产名为 `TProxy.js`，不提交 `dist/`。
+- `npm run test:fast` 覆盖压缩、发行一致性和伴生插件，`npm run test:full` 覆盖主插件、伴生插件、Go 与镜像同步。功能入口、状态职责或覆盖测试变化时同步更新本索引。
 - 修改后按 [回归测试](REGRESSION_TESTS.md) 运行定向用例；涉及发行时通过完整 Regression CI、`compact.test.js` 与组件一致性检查。[Release assets](../.github/workflows/release-assets.yml) 从对应提交构建压缩插件和 `tproxy-yq.zip`，验证附件与 SHA-256 后发布。不改变控制器协议或密钥约定。
 
 ## 验证边界

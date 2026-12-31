@@ -40,7 +40,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libarchive-tools busybox iproute2
-          npm install --no-save --no-package-lock esbuild acorn
+          npm install --no-package-lock
       - name: Prepare genuine test tools
         run: |
           python3 scripts/gist_test_tools.py
@@ -48,6 +48,8 @@ jobs:
           mkdir -p .cache/gist-sync/bin
           ln -s /usr/bin/bsdtar .cache/gist-sync/bin/tar
           echo "$PWD/.cache/gist-sync/bin" >> "$GITHUB_PATH"
+      - name: Check committed plugin against source modules
+        run: node scripts/build_plugin.js --check
       - name: Build components
         run: |
           python3 scripts/build_gist_sync.py

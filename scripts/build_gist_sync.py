@@ -43,6 +43,7 @@ def main():
         return
     BUILD.mkdir(parents=True,exist_ok=True)
     package_source()
+    # sync_gist_plugin uses build_plugin.js once for the plugin, ConfigCommit and profiles.
     subprocess.run(['node','scripts/sync_gist_plugin.js'],cwd=ROOT,check=True)
     release=json.loads((ROOT/'gist-sync/release.json').read_text(encoding='utf-8'))
     native=ROOT/'gist-sync/native'
@@ -80,7 +81,7 @@ def main():
                 info.external_attr=(0o100755 if executable else 0o100644)<<16;z.writestr(info,data)
         os.replace(temporary,PACKAGE)
     finally:temporary.unlink(missing_ok=True)
-    subprocess.run(['node','--check','猫猫TProxy.js'],cwd=ROOT,check=True)
+    subprocess.run(['node','scripts/build_plugin.js','--check'],cwd=ROOT,check=True)
     output=ROOT/'dist/gist-sync';output.mkdir(parents=True,exist_ok=True)
     shutil.copyfile(PACKAGE,output/'tproxy-yq-gistsync-full.zip')
     shutil.copyfile(ROOT/'猫猫TProxy.js',output/'猫猫TProxy.js')

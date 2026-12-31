@@ -1,0 +1,12 @@
+{
+  "private": true,
+  "scripts": {
+    "build:plugin": "node scripts/build_plugin.js && node scripts/compact_plugin.js --release",
+    "test:fast": "node scripts/build_plugin.js --check && node tests/tproxy/compact.test.js && node tests/tproxy/release_consistency.test.js && node tests/boot-fix/run_tests.js && node tests/usb-mode/run_tests.js",
+    "test:full": "node scripts/build_plugin.js --check && node scripts/verify_plugin.js && node tests/boot-fix/run_tests.js && node tests/usb-mode/run_tests.js && go -C binary-helper test ./... && go -C gist-sync/native test ./... && python3 -m unittest discover -s tests -p test_sync_component.py"
+  },
+  "devDependencies": {
+    "acorn": "^8.19.2",
+    "esbuild": "^0.28.2"
+  }
+}

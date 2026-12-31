@@ -1,6 +1,6 @@
 # GistSync 维护与复测
 
-仓库中的 `猫猫TProxy.js` 是主插件，`gist-sync/plugin-gist.js` 和 `ui-gist.js` 是对应模块的维护源。构建时将模块同步回主插件，从原有事务生成 `Clash.ConfigCommit`，再从 Go 源码构建同步程序；版本号由 `gist-sync/release.json` 注入。不要只修改交付 ZIP。
+Gist 逻辑和界面分别维护在 [plugin-gist.js](../gist-sync/plugin-gist.js) 和 [ui-gist.js](../gist-sync/ui-gist.js)。[主插件入口](../src/plugin/index.js) 直接引用这两份片段。`scripts/build_gist_sync.py` 调用 `scripts/sync_gist_plugin.js`，先通过共享构建器生成 `猫猫TProxy.js`，再从同一份源码派生 `Clash.ConfigCommit` 和 `profiles.json`。Go 同步程序的版本号由 `gist-sync/release.json` 注入。
 
 Windows 需要 Node.js、Python 3、Go 1.23 或更新版本，以及 Debian WSL。CI 使用 Go 1.27.0 构建和测试。测试还需要 WSL 的 Python、Node、OpenSSL、iproute2、BusyBox、libarchive-tools 和 dpkg-deb。测试工具按 `gist-sync/test-tools.json` 校验；QEMU 只解出一个可执行文件，不安装系统服务或注册 binfmt。
 

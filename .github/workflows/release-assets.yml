@@ -37,13 +37,15 @@ jobs:
           git check-ref-format "refs/tags/$TAG"
           test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$TAG^{commit}")"
           test "$(gh release view "$TAG" --json tagName --jq .tagName)" = "$TAG"
+      - name: Check committed plugin against source modules
+        run: node scripts/build_plugin.js --check
       - name: Build the component package
         env:
           F50_PACKAGE_URL: https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}/tproxy-yq.zip
         run: python3 scripts/build_helper.py
       - name: Minify the single-file plugin
         run: |
-          npm install --no-save --no-package-lock esbuild acorn
+          npm install --no-package-lock
           node scripts/compact_plugin.js --release
       - name: Upload release assets
         env:

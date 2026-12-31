@@ -6,24 +6,22 @@ const vm = require('node:vm');
 const os = require('node:os');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
-const { readSourceRange, readSourceSection, readDelimitedRange } = require('../../scripts/source_sections');
+const { readSourceSection } = require('../../scripts/source_sections');
+const { declarations, serviceCode, shellCode, providerCode } = require('./plugin_source');
 const root = path.resolve(__dirname, '../..');
 const baselineRef = process.env.F50_BASELINE_REF || '6811caf1c7d1891d616fdeccc2cb2eb16d69ab69';
 const baseline = spawnSync('git', ['show', `${baselineRef}:猫猫TProxy.js`], { cwd: root, encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 });
 assert.equal(baseline.status, 0, baseline.stderr);
 const original = baseline.stdout.replace(/\r\n/g, '\n');
 const source = fs.readFileSync(path.join(root, process.env.F50_PLUGIN || '猫猫TProxy.js'), 'utf8').replace(/\r\n/g, '\n');
-const servicePatchVersions = Object.fromEntries([...source.matchAll(/^\s+(KANO_[A-Z0-9_]+):\s*(\d+),?$/gm)]
-  .map((match) => [match[1], Number(match[2])]));
-const servicePatchMarker = (name) => `# ${name}=${servicePatchVersions[name]}`;
+const servicePatchMarker = vm.runInNewContext(declarations(source, 'F50_SERVICE_PATCH_VERSION f50ServicePatchMarker') + 'f50ServicePatchMarker');
 const quote = value => `'${String(value).replace(/\\/g, '/').replace(/'/g, `'"'"'`)}'`;
 const plain = value => JSON.parse(JSON.stringify(value));
-function slice(start, end, text = source) {
-  if (text.includes('// @f50-section:start all_plugin')) return readSourceRange(text, 'all_plugin', start, end);
-  return readDelimitedRange(text, start, end, 'fixture');
+function code(names, text = source) {
+  return declarations(text, names);
 }
-function run(code, context = {}) {
-  return vm.runInNewContext(slice('function buildF50GistFence', 'function f50AssertSafeJsonNumbers') + code,
+function run(script, context = {}) {
+  return vm.runInNewContext(code('buildF50GistFence buildF50YamlCommitBody') + script,
     { console, f50ServicePatchMarker: servicePatchMarker, ...context }, { timeout: 10000 });
 }
 function shell(input, env = {}) {
@@ -38,12 +36,8 @@ function syntax(input) {
   assert.equal(result.status, 0, result.stderr);
 }
 function shellApi(text = source, extra = '', contextOverrides = {}) {
-  return run(slice('const F50_PORTS', 'const F50_ORIGINAL_MANAGED_KEYS', text)
-    + slice('const F50_ORIGINAL_MANAGED_KEYS', 'let f50BackendReady', text)
-    + slice('const rotateClashLogCmd', 'async function installF50PackageAtDevicePath', text)
-      .replace('const rotateClashLogCmd =', 'let rotateClashLogCmd =')
-      .replace('const dataSpaceGuardCmd =', 'let dataSpaceGuardCmd =')
-    + slice('function buildF50CleanupScript(', 'let refreshDashboardAfterModeChange', text)
+  return run(serviceCode(text) + shellCode(text)
+    + code('buildF50CleanupScript buildF50FinalCheckScript buildUninstallStages', text)
     + extra + '\n({base:buildF50ShellBase,maintenance:buildF50MaintenanceFunctions, start:buildF50StartScript, inspect:buildF50InspectScript, install:buildF50InstallScript, cleanup:buildF50CleanupScript, final:buildF50FinalCheckScript, uninstall:buildUninstallStages,patch:buildF50OriginalServicePatchScript,emergency:buildF50EmergencyScript,eligibility:buildF50RecoveryEligibilityFunctions,lease:buildF50LeaseFunctions,transaction:buildF50ConfigTransactionFunctions,panelValidator:buildF50ZashboardValidationFunction})', {
       shellQuote: quote, F50_FILES_DIR: '/data/data/com.minikano.f50_sms/files',
       KANO_INSTALL_TOOLBOX_BIN: '/data/kano_tproxy_tools/bin', BOOT_FILE: '/sdcard/ufi_tools_boot.sh',
@@ -65,8 +59,9 @@ const subContext = {
 };
 function subscriptionApi(extra = '', context = {}) {
   const shell = context.runShellWithRoot || (async () => ({ success: true, content: '' }));
-  return run(slice('const providerNameFor', 'const readConfigSource')
-    + slice('const normalizeSubConvertModeValue', 'const fileSnapshotHelpersCmd')
+  return run(providerCode(source) + code(`normalizeSubRuleModeValue
+      readCurrentSubRuleMode parseSubRuleModeFromText normalizeSubConvertModeValue parseSubConvertModeFromText
+      subFileCmd readSavedSubConvertMode`)
     + extra, { ...subContext, shellQuote: quote,
       // 读操作在 1c71f86 后改走 hostRunShellWithRoot，沙箱补等价入口与回执解析。
       hostRunShellWithRoot: shell,
@@ -82,5 +77,5 @@ function write(dir, relative, text) {
   fs.writeFileSync(file, text);
   return file;
 }
-module.exports = { fs, path, vm, assert, root, source, original, slice, readSourceSection, run, shell, syntax, shellApi,
+module.exports = { fs, path, vm, assert, root, source, original, code, readSourceSection, run, shell, syntax, shellApi,
   subContext, subscriptionApi, plain, quote, temp, write };

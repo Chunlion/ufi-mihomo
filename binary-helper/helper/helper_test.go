@@ -1,4 +1,4 @@
-package main
+package helper
 
 import (
 	"context"
@@ -315,14 +315,14 @@ func TestNormalizeRejectsDeepJSONWrappers(t *testing.T) {
 }
 
 func TestNormalizeRegressionFixtures(t *testing.T) {
-	provider, err := os.ReadFile(filepath.Join("testdata", "clash.yaml"))
+	provider, err := os.ReadFile(filepath.Join("..", "testdata", "clash.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, count, format, err := normalizeProviderDocument(provider); err != nil || count != 1 || format != "yaml" {
 		t.Fatalf("Clash fixture: format=%q count=%d err=%v", format, count, err)
 	}
-	shareLinks, err := os.ReadFile(filepath.Join("testdata", "vless.txt"))
+	shareLinks, err := os.ReadFile(filepath.Join("..", "testdata", "vless.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}

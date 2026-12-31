@@ -2,12 +2,30 @@
 
 ## 入口与运行边界
 
-主插件测试是 Node 脚本，不依赖仓库根目录的 npm test 入口。定向修改优先运行关联文件，不默认叠加全量构建、lint 或设备操作。
+修改 `src/plugin/` 或 Gist 片段后先运行 `node scripts/build_plugin.js`。以下两个 npm 入口都会先用 `--check` 核对根目录合并版，发现差异时直接报错。
+
+- `npm run test:fast` 运行 `compact.test.js`、`release_consistency.test.js` 和两个伴生插件套件。
+- `npm run test:full` 运行 `verify_plugin.js`、两个伴生插件套件、两套 Go 测试和 Python 镜像同步测试。请在 Linux 或 WSL 中准备好下文的真实测试工具、组件包、构建目录及 `scripts/requirements.txt` 依赖，使用可读取 ZIP 的 `tar`。环境变量见 [回归工作流](../.github/workflows/regression.yml)。
+
+汇总脚本对每个文件或分片限时 120 秒。本机可用 `F50_TEMPLATE_SHARD=0/8` 至 `7/8` 单独调试 `tests/tproxy/real_templates.test.js`。
+
+### 隔离环境的完整回归
+
+[Regression 工作流](../.github/workflows/regression.yml) 使用 `node scripts/verify_plugin.js --ci`。它先跑完 8 个真实模板分片，再运行其他主插件测试。报告保留每个分片的命令、日志与子测试。93 个模板各运行一次，Node 另计 8 个分片的父测试。任一测试失败或未运行都会使该命令返回非零。
+
+1. 在联网阶段将固定提交的模板仓库检出到 `F50_TEMPLATE_REPO`。[gist_test_tools.py](../scripts/gist_test_tools.py) 按 [test-tools.json](../gist-sync/test-tools.json) 校验工具与 MaxMind 官方 Country、ASN 测试数据库的 SHA-256。
+2. 构建组件后从同一 ZIP 提取 `Scripts/clashctl_arm64` 到 `F50_TEST_CONTROLLER`，将 `Proxy/GeoIP.dat` 和 `Proxy/GeoSite.dat` 与两份 MMDB 放入 `F50_TEST_GEODATA_DIR`。编译 [no_network.c](../tests/tproxy/no_network.c) 得到 `F50_TEST_NO_NETWORK`。
+3. 按工作流向 `sudo env` 显式传入测试路径，并将主仓库和模板仓库分别列为 Git 安全目录。在只启用回环的网络命名空间中，真实 Mihomo 检查模板并将离线输入写入 `F50_TEMPLATE_CORE_INPUTS`。配置恢复测试复用这些输入，通过 QEMU 运行 ARM64 控制器。
+
+单独调试主插件时可以直接运行关联文件。
 
 ```text
 node tests/tproxy/run_tests.js
+node --test tests/tproxy/plugin_source.test.js
 node --test --test-concurrency=1 tests/tproxy/<相关文件>.test.js
 ```
+
+VM 回归使用仓库开发依赖 Acorn。新增用例优先运行完整脚本或复用已有注释哨兵。需要隔离初始化逻辑时，用 [plugin_source.js](../tests/tproxy/plugin_source.js) 的 `declarations(source, '函数名 常量名')` 或 `assignment(source, '按钮名.onclick')` 提取完整语句。符号缺失或重名会报错。旧版对照测试传入原始基线文本，避免误用当前实现。Gist 界面另可运行 `node tests/gist-sync/rc3-ui.js` 和 `node tests/gist-sync/ui-logic.js`。
 
 `<相关文件>` 是待替换的测试文件名，不是可直接执行的路径。汇总回归入口是：
 
@@ -38,7 +56,20 @@ node scripts/verify_plugin.js
 | 压缩与兼容 | `compact.test.js`、`optimization.test.js` | 11 组生成 Shell 逐字节保持、raw string/反斜杠/正则保持、六种 profile 语义不变 |
 | 下载镜像 | `download_archive.test.js` | GitCode→Gitee→GitHub 顺序、首成功停止、全失败保留原因 |
 
-以上均位于 [tests/tproxy](../tests/tproxy)。Go 辅助程序的测试是 [binary-helper/main_test.go](../binary-helper/main_test.go)，在 `binary-helper` 目录运行 `go test ./...`；它不证明闭源 Controller 或 ARM64 设备行为。
+以上均位于 [tests/tproxy](../tests/tproxy)。`go -C binary-helper test ./...` 覆盖[辅助命令](../binary-helper/helper/helper_test.go)，`go -C gist-sync/native test ./...` 包含[合并入口分发测试](../gist-sync/native/multicall_test.go)。设置 `F50_TEST_SUB_HELPER` 时，使用构建出的 Linux/amd64 合并程序，文件名为 `kano-f50-helper-amd64`。
+
+完整构建后运行 `python3 tests/gist-sync/package-check.py` 核对 ZIP 成员、权限、清单和交付副本。`release_consistency.test.js` 在 Linux/amd64 上用包内转发脚本执行实际转换。`http_subscription.test.js` 检查新包不含 ARMv7 控制器，并从历史提交 `83655d6` 提取旧控制器验证升级兼容性，需保留该提交历史。`python3 tests/gist-sync/arm64-components.py` 在 QEMU 下验证两个 ARM64 入口。
+
+Gist 回滚测试需要先重新生成组件包内的 `Clash.ConfigCommit`。准备好真实 yq、Mihomo 和 Gist 测试工具后，在支持挂载、网络及 PID 命名空间的 Linux/WSL 环境中执行以下命令。
+
+```sh
+python3 scripts/build_gist_sync.py
+go -C gist-sync/native test -run 'TestFailedSyncRestoresOriginalBytes|TestRollbackKeepsSnapshotOnByteMismatch|TestInterruptedJournalAndDeletedSettings' .
+CGO_ENABLED=0 go -C gist-sync/native test -c -o ../../build/gist-sync/bin/native.test .
+python3 tests/gist-sync/integration.py
+```
+
+配置 `F50_TEST_YQ` 和 `F50_TEST_MIHOMO` 后，定向测试会用真实工具验证带 BOM、CRLF、注释和引号的配置。集成测试还检查失败的手动来源请求确实发生，原配置和已保存的来源文件都逐字节不变。
 
 ## 独立插件
 

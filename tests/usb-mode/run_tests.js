@@ -4,9 +4,31 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const vm = require('vm');
+const acorn = require('acorn');
 const { Sandbox, DASH } = require('../boot-fix/harness');
 const source = fs.readFileSync(path.resolve(__dirname, '../../USB网络模式切换插件.js'), 'utf8');
-const backend = Buffer.from(source.match(/const BACKEND_DATA = '([^']+)'/)[1], 'base64').toString();
+const program = acorn.parse(source, { ecmaVersion: 'latest' });
+const iife = program.body.find(node => node.expression?.type === 'CallExpression'
+  && node.expression.callee.type === 'ArrowFunctionExpression');
+assert(iife, 'USB plugin IIFE must be present');
+function pluginConstant(name) {
+  for (const statement of iife.expression.callee.body.body) {
+    if (statement.type !== 'VariableDeclaration' || statement.kind !== 'const') continue;
+    const binding = statement.declarations.find(item => item.id.name === name);
+    if (binding) return { start: statement.start, init: binding.init };
+  }
+  throw new Error('Missing USB plugin constant: ' + name);
+}
+const backend = Buffer.from(pluginConstant('BACKEND_DATA').init.value, 'base64').toString();
+const { start: buttonStart, init: button } = pluginConstant('button');
+assert.equal(button.type, 'CallExpression');
+assert.equal(button.callee.object.name, 'document');
+assert.equal(button.callee.property.name, 'createElement');
+assert.deepEqual(button.arguments.map(arg => arg.value), ['button']);
+function exposeApi(names, context) {
+  const expose = `globalThis.api = { ${names} }; return;\n`;
+  vm.runInNewContext(source.slice(0, buttonStart) + expose + source.slice(buttonStart), context);
+}
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'f50-usb-mode-'));
 const sandbox = new Sandbox(root);
 let passed = 0;
@@ -27,9 +49,9 @@ function run(name, script) {
     const functions = `. '${sandbox.posix}/functions.sh'\nmkdir -p "$BASE"\n`;
     run('embedded shell syntax', `${DASH} -n '${sandbox.posix}/backend.sh'`);
     fs.writeFileSync(sandbox.p('raw-backend.sh'), backend);
-    const sum = source.match(/const BACKEND_SUM = '([^']+)'/)[1];
+    const sum = pluginConstant('BACKEND_SUM').init.value;
     run('embedded payload matches the installed checksum contract', `set -- $(cksum '${sandbox.posix}/raw-backend.sh'); [ "$1:$2" = '${sum}' ]`);
-    assert.equal(Buffer.byteLength(backend), Number(source.match(/const BACKEND_BYTES = (\d+)/)[1]));
+    assert.equal(Buffer.byteLength(backend), pluginConstant('BACKEND_BYTES').init.value);
     fs.mkdirSync(sandbox.p('data/kano_usb_mode_manager_v3'), { recursive: true });
     fs.writeFileSync(sandbox.p('data/kano_usb_mode_manager_v3/config.env'),
       'MODE="ncm"\r\nMODE=ecm\r\nWIRED_ADB="1"\r\nPERMANENT=1\r\nPATROL_ENABLED=0\r\nAUTO_ROLLBACK=0\r\nBOOT_DELAY_SECONDS=45\r\nPOLL_INTERVAL_SECONDS=8\r\nBRIDGE=br0');
@@ -126,9 +148,7 @@ function run(name, script) {
     let callback, requests = 0, finish;
     const ctx = { document: { hidden: false }, setInterval: fn => { callback = fn; return 1; }, clearInterval() {},
       runShellWithRoot: () => { requests++; return new Promise(resolve => { finish = resolve; }); } };
-    const marker = "  const button = document.createElement('button');";
-    assert(source.includes(marker));
-    vm.runInNewContext(source.replace(marker, `globalThis.api = { session, startStatusRefresh }; return;\n${marker}`), ctx);
+    exposeApi('session, startStatusRefresh', ctx);
     ctx.api.session.modal = { isConnected: true };
     ctx.api.startStatusRefresh();
     const pending = callback();
@@ -194,7 +214,7 @@ function run(name, script) {
       setTimeout(fn) { fn(); return 1; },
       runShellWithRoot: script => new Promise(resolve => stateRequests.push({ script, resolve })),
     };
-    vm.runInNewContext(source.replace(marker, `globalThis.api = { readState, refresh, session, open, startStatusRefresh }; return;\n${marker}`), stateContext);
+    exposeApi('readState, refresh, session, open, startStatusRefresh', stateContext);
     const stateApi = stateContext.api;
     const pendingState = stateApi.readState();
     assert.equal(stateApi.readState(), pendingState);
@@ -240,7 +260,7 @@ function run(name, script) {
         return rpcCalls === 2 ? { success: false, content: 'signal is aborted without reason' } : rpcReply(script);
       },
     };
-    vm.runInNewContext(source.replace(marker, `globalThis.api = { rpc, install, legacyScan, session }; return;\n${marker}`), retryContext);
+    exposeApi('rpc, install, legacyScan, session', retryContext);
     const retryResult = await retryContext.api.rpc('echo ok', 100, { transientRetries: 2 });
     assert.equal(retryResult.text, 'ok');
     assert.equal(rpcCalls, 3, 'read-only RPC must retry the bounded number of transient aborts');
@@ -335,7 +355,7 @@ STOP=907' ]
         return rpcReply(script);
       },
     };
-    vm.runInNewContext(source.replace(marker, `globalThis.api = { launch }; return;\n${marker}`), launchContext);
+    exposeApi('launch', launchContext);
     assert.equal(await launchContext.api.launch(['repair'], 'repair'), 0);
     assert.equal(pollAttempts, 3, 'job polling must resume after a cancelled query');
     passed++; console.log('PASS submitted jobs keep polling after a cancelled query');

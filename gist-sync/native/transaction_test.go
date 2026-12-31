@@ -397,7 +397,14 @@ func TestInterruptedJournalAndDeletedSettings(t *testing.T) {
 	saveFixture(t, a)
 	ctx := context.Background()
 	s, _ := a.readSettings()
-	before, _ := a.fingerprint(ctx)
+	before, e := a.fingerprint(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	originalHash, e := fileHash(a.cfg())
+	if e != nil {
+		t.Fatal(e)
+	}
 	l, e := a.acquireLease(ctx, false)
 	if e != nil {
 		t.Fatal(e)
@@ -433,9 +440,15 @@ func TestInterruptedJournalAndDeletedSettings(t *testing.T) {
 	if e = l.Release(); e != nil {
 		t.Fatal(e)
 	}
-	after, _ := a.fingerprint(ctx)
+	after, e := a.fingerprint(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
 	if before != after {
 		t.Fatal("recovery mismatch")
+	}
+	if restoredHash, e := fileHash(a.cfg()); e != nil || restoredHash != originalHash {
+		t.Fatal("interrupted recovery changed original YAML bytes", e)
 	}
 	out, e = a.deleteSettings(ctx)
 	if e != nil || !out.OK {

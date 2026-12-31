@@ -3,7 +3,7 @@
 const test = require('node:test');
 const { execFileSync, spawnSync } = require('node:child_process');
 const { parse, visit } = require('../../scripts/compact_plugin');
-const { fs, assert, source, slice, run, shell, shellApi, syntax, plain, quote, temp, write } = require('./optimization_harness');
+const { fs, assert, source, code, run, shell, shellApi, syntax, plain, quote, temp, write } = require('./optimization_harness');
 const baseline = execFileSync('git', ['show', 'c2d916b76b770ca0735eeacbb997ec66956b8c52:猫猫TProxy.js'], { encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 }).replace(/\r\n/g, '\n');
 const contracts=require('../gist-sync/expected-contracts.json');
 const names = [];
@@ -13,9 +13,7 @@ visit(parse(baseline), node => {
 names.push('buildOwnedCoreFunctions', 'buildApiCurl');
 function builders(text) {
   const extra = `const CLASH_DIR='/data/clash', CLASH_CORE=CLASH_DIR+'/Proxy/Clash.Core', CLASH_SERVICE=CLASH_DIR+'/Scripts/Clash.Service';\n`
-    + slice('const buildOwnedCoreFunctions', 'const removePluginOwnedArtifactsCmd', text)
-    + slice('function buildStatusSnapshotCommand()', 'async function readStatusSnapshot', text)
-    + slice('const buildApiCurl =', 'const callMihomoApi =', text)
+    + code('buildOwnedCoreFunctions buildStatusSnapshotCommand buildApiCurl', text)
     + `\nbuildF50InstallScript.cleanupBuilders = {${names.join(',')}};`;
   return shellApi(text, extra).install.cleanupBuilders;
 }
@@ -65,13 +63,14 @@ for (const committed of [false, true]) test('configuration recovery ' + (committ
 });
 
 test('cleanup preserves all diagnostic labels and result fields', () => {
-  const expectedLabels = run(slice('  const labels = {', '  let summary', baseline) + '\nlabels');
+  const oldSource = code('f50Diagnostic', baseline);
+  const expectedLabels = run(code('labels', oldSource) + 'labels');
   for (const key of contracts.removedLabels) delete expectedLabels[key];
-  const actualLabels = run(slice('const F50_DIAGNOSTIC_LABELS', 'function f50Diagnostic') + '\nF50_DIAGNOSTIC_LABELS');
+  const actualLabels = run(code('F50_DIAGNOSTIC_LABELS') + 'F50_DIAGNOSTIC_LABELS');
   assert.deepEqual(plain(actualLabels), {...plain(expectedLabels),...contracts.labels});
   const context = { sanitizeSubscriptionSecrets: String };
-  const oldDiagnostic = run(slice('function f50Diagnostic', 'function f50Error', baseline) + '\nf50Diagnostic', context);
-  const newDiagnostic = run(slice('const F50_DIAGNOSTIC_LABELS', 'function f50Error') + '\nf50Diagnostic', context);
+  const oldDiagnostic = run(oldSource + 'f50Diagnostic', context);
+  const newDiagnostic = run(code('F50_DIAGNOSTIC_LABELS F50_CURL_ERRORS f50Diagnostic') + 'f50Diagnostic', context);
   const inputs = ['', 'timed out', 'F50_ERROR=unknown_cleanup_code', 'F50_ERROR=original_config_invalid\nF50_CONFIG_TEST_DETAIL=yaml: invalid mapping',
     'F50_ERROR=subscription URL must use HTTP(S), no userinfo.', 'secret: fixture-value\nhttps://example.invalid/private',
     'START_SERVICE_RC=124', 'F50_INSTALL_COMPONENTS_OK=1\nF50_INSTALL_TRANSACTION_STATE=finalize_failed\nF50_INSTALL_STATUS=installed_running',

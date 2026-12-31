@@ -3,12 +3,13 @@
 const test = require('node:test');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
+const { shellCode, serviceCode } = require('./plugin_source');
 const { compact } = require('../../scripts/compact_plugin');
-const { assert, original, shellApi, slice, run, quote, syntax } = require('./optimization_harness');
+const { assert, original, shellApi, run, quote, syntax } = require('./optimization_harness');
 const compacted = compact(original).source;
 function generators(text) {
-  return run(slice('const F50_ZASHBOARD_UI_URL', 'let f50BackendReady', text)
-    + slice('const rotateClashLogCmd', 'async function installF50PackageAtDevicePath', text)
+  return run(serviceCode(text)
+    + shellCode(text)
     + '\n({install:buildF50InstallScript,start:buildF50StartScript,emergency:buildF50EmergencyScript,service:buildF50OriginalServicePatchScript,http:buildF50HttpSubscriptionPatchScript,tun6:buildF50Tun6CompatFunctions,dns:buildF50Ipv6DnsCompatFunctions,lease:buildF50LeaseFunctions,transaction:buildF50ConfigTransactionFunctions})', {
       shellQuote: quote, F50_FILES_DIR: '/data/data/com.minikano.f50_sms/files',
       KANO_INSTALL_TOOLBOX_BIN: '/data/kano_tproxy_tools/bin',

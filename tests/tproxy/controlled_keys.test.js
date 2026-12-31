@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
-const { readSourceRange } = require('../../scripts/source_sections');
+const { declarations, controlledCode } = require('./plugin_source');
 
 const root = path.resolve(__dirname, '../..');
 const read = (relative) => fs.readFileSync(path.join(root, relative), 'utf8');
@@ -20,7 +20,7 @@ const reference = read('tests/gist-sync/baseline-normalizer.js');
 // 和多行定义（F50_RESTORE_EXCLUDED_KEYS）。
 function pluginConstants() {
   const tail = ';({tun:CONTROLLED_TUN_KEYS,dns:CONTROLLED_DNS_KEYS,top:CONTROLLED_TOP_KEYS,excluded:F50_RESTORE_EXCLUDED_KEYS})';
-  return vm.runInNewContext(readSourceRange(plugin, 'all_plugin', 'const F50_ORIGINAL_MANAGED_KEYS', 'function buildF50EmergencyScript') + tail);
+  return vm.runInNewContext(controlledCode(plugin) + tail);
 }
 const constants = pluginConstants();
 const sorted = (values) => [...new Set(values)].sort();
@@ -31,14 +31,12 @@ function goKeys(section) {
   return sorted(match[1].match(/"([^"]+)"/g).map((item) => item.slice(1, -1)));
 }
 function referenceKeys(section) {
-  const start = reference.indexOf('const controlled = key === \'dns\'');
-  assert.ok(start > 0, 'baseline-normalizer 缺少 controlled 列表');
-  const window = reference.slice(start, start + 400);
-  const match = section === 'dns'
-    ? /\['enable', 'listen'\]/.exec(window)
-    : /key === 'tun' \? (\[[^\]]*\])/.exec(window);
-  assert.ok(match, `baseline-normalizer 缺少 ${section} 受控键`);
-  return sorted((match[1] || match[0]).match(/'([^']+)'/g).map((item) => item.slice(1, -1)));
+  const definition = declarations(reference, 'controlled');
+  assert.ok(definition, 'baseline-normalizer 缺少 controlled 列表');
+  const keys = vm.runInNewContext(definition + 'controlled', { key: section });
+  assert.ok(Array.isArray(keys) && keys.length, `baseline-normalizer 缺少 ${section} 受控键`);
+  if (section === 'dns') assert.deepEqual([...keys], ['enable', 'listen']);
+  return sorted(keys);
 }
 function packageKeys(section) {
   const archive = spawnSync('tar', ['-xOf', path.join(root, 'tproxy-yq.zip'), 'Scripts/Clash.Service'], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });

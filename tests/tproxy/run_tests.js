@@ -4,7 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const { spawnSync } = require('child_process');
-const { readSourceRange } = require('../../scripts/source_sections');
+const { declarations, controlledCode, profileCode, providerCode,
+  shellCode, maintenanceCode, serviceCode, shellFunction } = require('./plugin_source');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const PLUGIN = path.resolve(ROOT, process.env.F50_PLUGIN || '猫猫TProxy.js');
@@ -28,9 +29,6 @@ function equal(actual, expected, message) {
   check(left === right, message, `got=${left} want=${right}`);
 }
 
-function slice(start, end) {
-  return readSourceRange(source, 'all_plugin', start, end);
-}
 
 function runBlock(code, context = {}) {
   const sandbox = { console, ...context };
@@ -72,18 +70,18 @@ check(packageService.status === 0 && packageService.stdout.includes('# KANO_IPV6
 
 console.log('--- Zashboard identity and routing ---');
 check(source.includes("const F50_ZASHBOARD_UI_URL = 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip'"), '面板更新源固定为 Zashboard');
-check(runBlock(slice('const F50_PANEL_DIR_REL', '// Proxy/') + slice('  const ZASHBOARD_UI_DIR', '  const ZASHBOARD_UI_URL') + '; this.panelDir = ZASHBOARD_UI_DIR;').panelDir === 'WebUI/zashboard', '面板目录固定为 WebUI/zashboard');
+check(runBlock(declarations(source, 'F50_PANEL_DIR_REL ZASHBOARD_UI_DIR') + '; this.panelDir = ZASHBOARD_UI_DIR;').panelDir === 'WebUI/zashboard', '面板目录固定为 WebUI/zashboard');
 check(source.includes("profile['unified-delay'] = true"), '固定运行配置启用 unified-delay');
 check(source.includes("delete config['external-ui-name']"), '固定运行配置删除 external-ui-name');
 check(source.includes("/ui/?_f50=${Date.now()}#/"), '面板缓存参数位于 Hash 路由之前');
 check(!source.includes('/ui/#/?t='), '旧的无效缓存参数路径已移除');
 check(!source.includes('/settings?section=generalSettings'), '没有 MetaCubeXD settings 路由');
-const panelValidator = slice('function buildF50ZashboardValidationFunction()', 'function buildF50MaintenanceFunctions(');
+const panelValidator = declarations(source, 'buildF50ZashboardValidationFunction');
 check(panelValidator.includes("<title>[[:space:]]*zashboard"), '面板校验要求 Zashboard 标题');
 check(panelValidator.includes("wrong_identity"), '面板校验拒绝 MetaCubeXD');
 check(!panelValidator.includes('manifest.webmanifest') && !panelValidator.includes('registerSW.js') && panelValidator.includes('missing_main_asset'), '面板校验仅要求身份和实际入口资源');
 
-const dashboardCode = slice('const applyManagedDashboardFields', 'const applyRequiredF50Fields');
+const dashboardCode = declarations(source, 'applyManagedDashboardFields');
 const dashboard = runBlock(`${dashboardCode}; this.apply = applyManagedDashboardFields;`, {
   ZASHBOARD_UI_DIR: 'WebUI/zashboard',
   ZASHBOARD_UI_URL: 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip',
@@ -102,10 +100,8 @@ equal([customPanel['external-ui'], customPanel['external-ui-url']], [
 ], '自定义面板目录与地址保持不变');
 
 console.log('--- generated maintenance shell ---');
-const originalServiceSource = slice('const F50_PORTS', 'const F50_ORIGINAL_MANAGED_KEYS')
-  + slice('const F50_ORIGINAL_MANAGED_KEYS', 'let f50BackendReady');
-const maintenanceSource = originalServiceSource
-  + slice('function buildF50ZashboardValidationFunction()', 'function buildF50InspectScript()');
+const originalServiceSource = serviceCode(source);
+const maintenanceSource = originalServiceSource + maintenanceCode(source);
 const maintenance = runBlock(`${maintenanceSource}; this.build = buildF50MaintenanceFunctions;`, {
   shellQuote: (value) => `'${String(value).replace(/'/g, `'"'"'`)}'`,
   F50_FILES_DIR: '/data/data/com.minikano.f50_sms/files',
@@ -129,8 +125,7 @@ check(maintenanceShell.includes('F50_START_CODE=secret_ensure_failed'), '控制�
 check(maintenanceShell.includes('f50_ensure_live_panel_config'), '每次启动前强制固定 Zashboard 配置');
 check(maintenanceShell.includes('F50_START_CODE=panel_config_write_failed'), '面板配置无法固定时拒绝启动');
 check(maintenanceShell.includes('F50_ERROR=panel_http_identity_mismatch'), '启动验收拒绝 HTTP 返回 MetaCubeXD 或未知面板');
-const installSource = originalServiceSource
-  + slice('const rotateClashLogCmd', 'async function installF50PackageAtDevicePath');
+const installSource = originalServiceSource + shellCode(source);
 const install = runBlock(`${installSource}; this.build = buildF50InstallScript;`, {
   shellQuote: (value) => `'${String(value).replace(/'/g, `'"'"'`)}'`,
   F50_FILES_DIR: '/data/data/com.minikano.f50_sms/files',
@@ -153,9 +148,10 @@ try {
   fs.writeFileSync(path.join(oldRoot, 'Tools/config_source.conf'), original);
   fs.writeFileSync(path.join(oldRoot, 'Proxy/config.yaml'), 'dns:\n  nameserver: [1.1.1.1]\n');
   const installShell = install.build('/data/upload.zip');
-  const from = installShell.indexOf('f50_preserve_user_data() {');
-  const to = installShell.indexOf('YQ="$PKG/Tools/yq_linux_arm64"', from);
-  const preserved = spawnSync('sh', ['-c', `F50_ROOT=${quotePath(oldRoot)}\nPKG=${quotePath(stagedRoot)}\nf50_install_fail() { return 1; }\n${installShell.slice(from, to)}`], { encoding: 'utf8' });
+  const preserve = shellFunction(installShell, 'f50_preserve_user_data');
+  const invoke = installShell.match(/^f50_preserve_user_data\s+\|\|\s+exit 1$/m);
+  check(Boolean(invoke), '安装脚本在保留用户数据失败时退出');
+  const preserved = spawnSync('sh', ['-c', `F50_ROOT=${quotePath(oldRoot)}\nPKG=${quotePath(stagedRoot)}\nf50_install_fail() { return 1; }\n${preserve}\n${invoke?.[0]}`], { encoding: 'utf8' });
   check(preserved.status === 0 && fs.readFileSync(path.join(stagedRoot, 'Tools/config_source.conf'), 'utf8') === original,
     '重装同时保留原配置和配置来源标记', preserved.stderr.trim());
   fs.mkdirSync(path.join(oldRoot, 'Scripts'), { recursive: true });
@@ -197,7 +193,7 @@ f50_start_service restart 5`;
 
 check(source.includes("callMihomoApi('/upgrade/ui', 'POST'"), '面板打开前可通过固定源修复错误面板');
 check(source.includes("message: '面板更新结果不是 Zashboard，已阻止加载'"), '在线更新结果身份错误时阻止加载');
-const zashboardGuard = slice('const probeZashboardGuard', 'const buildProviderUpdateResult');
+const zashboardGuard = declarations(source, 'probeZashboardGuard zashboardGuardPromise ensureZashboardPanelReady');
 check(zashboardGuard.includes('F50_ZASHBOARD_GUARD_OK=1'), '正常面板使用单次快速探针');
 check(zashboardGuard.indexOf('if (await probeZashboardGuard()) return') < zashboardGuard.indexOf("readYamlObject(CLASH_CONFIG"), '快速探针通过时不读取和重写 YAML');
 check(!zashboardGuard.includes('zashboardNormalizedCorePid'), '新标签页不再因页面内存 PID 为空而热加载配置');
@@ -249,7 +245,7 @@ cat "$3"`, encoding: 'utf8' });
 check(source.includes('F50_UNINSTALL_STATE=clean'), '卸载包含最终清洁状态');
 
 console.log('--- subscription sources ---');
-const localUrlCode = slice('const isPrivateOrReservedIpv4', 'const getUploadedPath');
+const localUrlCode = declarations(source, 'isPrivateOrReservedIpv4 isPrivateOrReservedIpv6 validateLocalSubscriptionUrl');
 const localUrl = runBlock(`${localUrlCode}; this.validate = validateLocalSubscriptionUrl;`, { URL }).validate;
 check(localUrl('https://example.com/sub').ok, '本地订阅允许公网 HTTPS 地址');
 check(localUrl('http://example.com/sub').ok && localUrl('http://example.com/sub').port === '80', '本地订阅允许公网 HTTP 地址并使用默认端口 80');
@@ -258,8 +254,8 @@ check(!localUrl('ftp://example.com/sub').ok && !localUrl('http://user:pass@examp
 check(!localUrl('https://127.0.0.1/sub').ok && !localUrl('https://2130706433/sub').ok, '本地订阅拒绝常规和整数形式的回环地址');
 check(source.includes('const subUrlChecks = clean.map((source) => ({ source, check: validateLocalSubscriptionUrl(source.url) }))'), '本地转换前校验全部订阅地址');
 check(source.includes('const invalidSubSource = cleanSources'), '保存订阅前校验启用地址');
-const subscriptionHelpers = slice('const providerNameFor', 'const normalizeSubRuleModeValue');
-const providerBuilder = slice('const buildManagedProxyProviders', 'const buildManagedRuleProviders');
+const subscriptionHelpers = providerCode(source);
+const providerBuilder = declarations(source, 'buildManagedProxyProviders');
 const subscriptions = runBlock(`${subscriptionHelpers}\n${providerBuilder}; this.api = { normalizeStoredSubSourceList, normalizeSubSourceList, buildSubUrlsFileText, parseStoredSubSourcesFromText, buildManagedProxyProviders };`, {
   SUB_RULE_MODE_TEMPLATE: 'template',
   SUB_RULE_MODE_ORIGINAL: 'original',
@@ -289,7 +285,7 @@ equal(subscriptions.api.parseStoredSubSourcesFromText(storedText).map((item) => 
 check(source.includes('使用插件本地模板的规则和策略组') && !source.includes('<option value="${SUB_RULE_MODE_ORIGINAL}">'), '界面只提供本地模板模式');
 
 console.log('--- provider groups and traffic modes ---');
-const groupsSource = slice('const normalizeManagedProxyGroups', 'const MANAGED_RULE_SET_PATTERN');
+const groupsSource = declarations(source, 'normalizeManagedProxyGroups');
 const groups = runBlock(`${groupsSource}; this.normalize = normalizeManagedProxyGroups;`, {
   cloneJsonValue: (value) => JSON.parse(JSON.stringify(value)),
   isPlainYamlObject: (value) => !!value && typeof value === 'object' && !Array.isArray(value),
@@ -298,7 +294,7 @@ const groupConfig = { 'proxy-groups': [{ name: 'Proxy', type: 'select', use: ['O
 groups.normalize(groupConfig, ['Provider1', 'Provider2', 'Provider3', 'Provider4']);
 equal(groupConfig['proxy-groups'][0].use, ['Provider1', 'Provider2', 'Provider3', 'Provider4'], '策略组同时引用全部 Provider');
 
-const profileSource = slice('const F50_PORTS', 'const F50_COMPAT_VERSION');
+const profileSource = profileCode(source);
 const profileApi = runBlock(`${profileSource}; this.profiles = F50_FIXED_PROFILES; this.base = PROFILE_BASE;`, {
   F50_ZASHBOARD_UI_URL: 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip',
 });
@@ -306,10 +302,11 @@ const profiles = profileApi.profiles;
 equal(Object.keys(profiles), ['tproxy4', 'tproxy6', 'tun4', 'tun6', 'off4', 'off6'], '固定配置覆盖三种模式和双栈');
 check(Object.values(profiles).every((profile) => profile['external-ui'] === 'WebUI/zashboard'), '所有固定配置使用同一面板目录');
 check(profiles.tproxy4.dns !== profiles.tproxy6.dns && profiles.tproxy4.tun !== profiles.tun4.tun, '固定配置深合并后不共享可变对象');
-const templateSource = slice('const buildF50TemplateObject', 'const readRuleOverrideConfig');
+const templateSource = declarations(source, `buildF50TemplateObject updateAirportDnsTemplate readAirportDnsTemplate saveAirportDnsPolicy
+  extractAirportDnsPolicy parseAirportDnsText`);
 check(templateSource.includes("'redir-port': 0") && Object.values(profiles).every(profile => profile['redir-port'] === 0), '生成模板与全部运行配置关闭未使用的 Redir 端口');
-const kprSource = slice('const F50_COMPAT_VERSION', 'function buildF50EmergencyScript')
-  + slice('function createPrivateRouteLogic()', '// SPDX-License-Identifier: AGPL-3.0-or-later');
+const kprSource = declarations(source, 'F50_COMPAT_VERSION') + controlledCode(source)
+  + declarations(source, 'createPrivateRouteLogic');
 const kpr = runBlock(`${kprSource}; this.KPR = createPrivateRouteLogic();`, { F50_FIXED_PROFILES: profiles, f50TunStack: profileApi.f50TunStack, f50IsPlainObject: profileApi.f50IsPlainObject }).KPR;
 const baseConfig = {
   proxies: [],
@@ -343,12 +340,14 @@ check(Array.isArray(tunPrivateRoute.tun['dns-hijack']) && tunPrivateRoute.tun['d
 const backToTproxy = kpr.runtime(tunPrivateRoute, { traffic_mode: 'tproxy', ipv6: 'off' });
 check(backToTproxy.tun.enable === false && !backToTproxy['x-kano-private-route'], '从 TUN 切回 TProxy 清理 TUN 私网整形');
 
-const urlGuardSource = slice('const isPrivateOrReservedIpv4', 'const validateLocalSubscriptionUrl');
+const urlGuardSource = declarations(source, 'isPrivateOrReservedIpv4 isPrivateOrReservedIpv6');
 const urlGuard = runBlock(`${urlGuardSource}; this.isPrivateV4 = isPrivateOrReservedIpv4;`).isPrivateV4;
 check(urlGuard('2130706433') && urlGuard('0x7f000001') && !urlGuard('8.8.8.8'), '订阅地址检查识别十进制和十六进制回环地址');
 
 console.log('--- diagnostics and uninstall verdict ---');
-const diagnosticSource = slice('let lastInstallDiagnostic', 'async function performF50Uninstall()');
+const diagnosticSource = declarations(source, `lastInstallDiagnostic F50_DIAGNOSTIC_LABELS F50_CURL_ERRORS f50Diagnostic f50Error
+  f50InstallReport f50StartResult rotateClashLogCmd dataSpaceGuardCmd buildF50StartScript
+  f50UninstallVerdict`);
 const diagnostics = runBlock(`${diagnosticSource}; this.api = { f50Diagnostic, f50StartResult, f50UninstallVerdict };`, {
   sanitizeSubscriptionSecrets: (value) => String(value),
   buildF50MaintenanceFunctions: () => '',

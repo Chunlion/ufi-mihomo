@@ -6,6 +6,16 @@ sha=lambda b:hashlib.sha256(b).hexdigest()
 with zipfile.ZipFile(ROOT/'tproxy-yq.zip') as current:
     assert current.testzip() is None
     gist=json.loads(current.read('Tools/gist-sync-component.json'))
+    assert len(set(current.namelist()))==len(current.namelist())
+    assert 'Scripts/clashctl_armv7' not in current.namelist()
+    assert not any(n.startswith('Tools/kano-f50-helper-bundled') for n in current.namelist())
+    for name in ['Scripts/clashctl_arm64','Tools/kano-f50-helper-converter']:
+        assert current.getinfo(name).file_size>0 and (current.getinfo(name).external_attr>>16)&0o111
+    entry='Tools/kano-f50-helper'
+    assert entry in gist['files'] and (current.getinfo(entry).external_attr>>16)&0o111
+    assert current.read(entry)==(ROOT/'binary-helper/kano-f50-helper').read_text(encoding='utf-8').encode()
+    assert current.read(entry).startswith(b'#!/system/bin/sh\n')
+    assert json.loads(current.read('Tools/components.json'))['gist_sync']==gist
     for name,expected in gist['files'].items():assert sha(current.read(name))==expected,name
     for name in ['Tools/age','Tools/kano-gist-sync']:
         binary=current.read(name);assert binary[:4]==b'\x7fELF';assert struct.unpack('<H',binary[18:20])[0]==183

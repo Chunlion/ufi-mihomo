@@ -43,7 +43,7 @@ flowchart TD
 | Recovery | `buildF50RecoveryEligibilityFunctions`、`buildF50EmergencyScript`、`networkRescue` | 只读资格检查、恢复锁内复核、取消栅栏、归属清理与结果确认 |
 | 卸载 | `buildUninstallStages`、`buildF50RemovalHelpers`、`buildF50FinalProbeHelpers` | 先解除运行资源，再清自启动与限定路径；残留/无法检查均不能报成功 |
 
-`binary-helper/main.go` 是仓库保留的辅助程序源码，不是 `clashctl` 的完整替代实现。不要把两者混为一套控制器。
+组件包将 [辅助命令](../binary-helper/helper/helper.go) 和 [GistSync](../gist-sync/native/main.go) 编译到同一个 ARM64 程序 `Tools/kano-gist-sync`。`Tools/kano-f50-helper` 用 Shell 转发原参数和退出码，Go 入口在进入辅助命令前清除一次性环境标记。两套命令各自保留版本信息和 JSON 格式。独立的 `Scripts/clashctl_arm64` 继续负责控制器协议。
 
 ## 持久化状态
 

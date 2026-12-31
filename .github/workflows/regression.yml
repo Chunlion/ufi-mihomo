@@ -18,6 +18,10 @@ jobs:
       F50_TEST_MIHOMO: ${{ github.workspace }}/.cache/gist-sync/tools/mihomo-linux-amd64
       F50_TEST_SUB_HELPER: ${{ github.workspace }}/build/gist-sync/bin/kano-f50-helper-amd64
       F50_TEMPLATE_REPO: ${{ github.workspace }}/.cache/MIHOMO_YAMLS
+      F50_TEST_CONTROLLER: ${{ github.workspace }}/.cache/gist-sync/tools/clashctl_arm64
+      F50_TEST_NO_NETWORK: ${{ github.workspace }}/.cache/gist-sync/tools/no-network
+      F50_TEST_GEODATA_DIR: ${{ github.workspace }}/.cache/gist-sync/tools/geodata
+      F50_TEMPLATE_CORE_INPUTS: ${{ github.workspace }}/build/template-core-inputs
     steps:
       - uses: actions/checkout@v7
         with:
@@ -39,8 +43,8 @@ jobs:
       - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libarchive-tools busybox iproute2
-          npm install --no-save --no-package-lock esbuild acorn
+          sudo apt-get install -y libarchive-tools busybox iproute2 gcc libc6-dev unzip
+          npm install --no-package-lock
       - name: Prepare genuine test tools
         run: |
           python3 scripts/gist_test_tools.py
@@ -48,10 +52,14 @@ jobs:
           mkdir -p .cache/gist-sync/bin
           ln -s /usr/bin/bsdtar .cache/gist-sync/bin/tar
           echo "$PWD/.cache/gist-sync/bin" >> "$GITHUB_PATH"
+      - name: Check committed plugin against source modules
+        run: node scripts/build_plugin.js --check
       - name: Build components
         run: |
           python3 scripts/build_gist_sync.py
-          go -C binary-helper build -o ../build/gist-sync/bin/kano-f50-helper-amd64 .
+          python3 tests/gist-sync/package-check.py
+          python3 tests/gist-sync/arm64-components.py
+          ln -f build/gist-sync/bin/kano-gist-sync-linux-amd64 "$F50_TEST_SUB_HELPER"
           go -C binary-helper test ./...
       - name: Test mirror sync logic
         run: |
@@ -59,15 +67,24 @@ jobs:
           python3 -m unittest discover -s tests -p 'test_sync_component.py'
       - name: Test native subscriptions and Gist sync
         run: |
-          sudo env PATH="$PATH" F50_TEST_YQ="$F50_TEST_YQ" F50_TEST_MIHOMO="$F50_TEST_MIHOMO" F50_TEST_SUB_HELPER="$F50_TEST_SUB_HELPER" \
+          sudo env PATH="$PATH" GOMODCACHE="$(go env GOMODCACHE)" F50_TEST_YQ="$F50_TEST_YQ" F50_TEST_MIHOMO="$F50_TEST_MIHOMO" F50_TEST_SUB_HELPER="$F50_TEST_SUB_HELPER" \
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD" \
             unshare --net sh -c 'ip link set lo up; cd gist-sync/native; exec go test -race ./...'
+      - name: Prepare offline controller and core inputs
+        run: |
+          unzip -p tproxy-yq.zip Scripts/clashctl_arm64 > "$F50_TEST_CONTROLLER"
+          chmod +x "$F50_TEST_CONTROLLER"
+          unzip -jo tproxy-yq.zip Proxy/GeoIP.dat Proxy/GeoSite.dat -d "$F50_TEST_GEODATA_DIR"
+          gcc -O2 -Wall tests/tproxy/no_network.c -o "$F50_TEST_NO_NETWORK"
       - name: Run regression tests
         # Device shell fixtures use root; mocked public URLs must stay off the Internet.
         run: |
           sudo env PATH="$PATH" F50_TEST_YQ="$F50_TEST_YQ" F50_TEST_QEMU="$F50_TEST_QEMU" F50_TEST_MIHOMO="$F50_TEST_MIHOMO" \
-            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD" \
-            unshare --net sh -c 'ip link set lo up; exec node scripts/verify_plugin.js'
+            F50_TEMPLATE_REPO="$F50_TEMPLATE_REPO" F50_TEMPLATE_CORE_INPUTS="$F50_TEMPLATE_CORE_INPUTS" \
+            F50_TEST_CONTROLLER="$F50_TEST_CONTROLLER" F50_TEST_NO_NETWORK="$F50_TEST_NO_NETWORK" F50_TEST_GEODATA_DIR="$F50_TEST_GEODATA_DIR" \
+            GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD" \
+            GIT_CONFIG_KEY_1=safe.directory GIT_CONFIG_VALUE_1="$F50_TEMPLATE_REPO" \
+            unshare --net sh -ec 'ip link set lo up; exec node scripts/verify_plugin.js --ci'
       - name: Run companion plugin regressions
         run: |
           node tests/boot-fix/run_tests.js

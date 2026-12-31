@@ -49,6 +49,7 @@ class Fixture:
         self.identity=next(s for s in (self.test/'identity.txt').read_text().splitlines() if s.startswith('AGE-SECRET-KEY-1'))
         self.recipient=call([str(CACHE/'age-amd64/age-keygen'),'-y',str(self.test/'identity.txt')]).decode().strip()
         fixture=self
+        self.unavailable_seen=False
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 fixture.requests+=1
@@ -56,7 +57,9 @@ class Fixture:
                     (fixture.test/'download-held').write_text('1');fixture.release.wait(30)
                 data=fixture.payload;status=fixture.http_status
                 if self.path.startswith('/manual.yaml'):
-                    if 'unavailable' in self.path:status=503
+                    if 'unavailable' in self.path:
+                        fixture.unavailable_seen=True
+                        status=503
                     data=json.dumps({'proxies':[{'name':'manual-node','type':'ss','server':'example.test','port':443,'cipher':'aes-128-gcm','password':'isolated-fixture'}]}).encode()
                 self.send_response(status);self.send_header('Content-Length',str(len(data)));self.end_headers()
                 try:self.wfile.write(data)
@@ -191,9 +194,16 @@ def inside():
             observed=f.api('/providers/proxies')['providers'][names[0]]['proxies'];assert [p['name'] for p in observed]==['manual-node']
             for _ in range(3):f.action('sync',expect='up_to_date');assert f.config_hash()==stable
             assert (f.test/'core.pid').read_text()==pid
+            original=(f.clash/'Proxy/config.yaml').read_bytes()
+            source_file=f.clash/'Proxy/subscription_urls.txt'
+            saved_sources=source_file.read_bytes()
+            assert u.encode() in saved_sources.splitlines() and b'unavailable' not in saved_sources
             old=f.config_hash();failed=update([{'url':u+'?unavailable=1','enabled':True}],expect='manual_provider_update_failed')
             assert not failed['ok'] and failed['warning']=='old_config_restored' and f.config_hash()==old
-            assert 'unavailable' in (f.clash/'Proxy/subscription_urls.txt').read_text()
+            assert (f.clash/'Proxy/config.yaml').read_bytes()==original
+            # The failed provider must have been requested, but only verified activations publish sources.
+            assert f.unavailable_seen
+            assert source_file.read_bytes()==saved_sources
             update([{'url':u,'enabled':True}],expect='up_to_date')
             # Background scheduler executes the same production merge without a browser.
             document['x-fixture-generation']=31;f.remote(31,plain=json.dumps(document).encode());f.save(auto=True,intervalHours=1);f.due()

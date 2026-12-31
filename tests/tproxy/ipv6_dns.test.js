@@ -7,16 +7,13 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
-const { readSourceRange, readSourceSection } = require('../../scripts/source_sections');
+const { declarations } = require('./plugin_source');
+const { readSourceSection } = require('../../scripts/source_sections');
 const root = path.resolve(__dirname, '../..');
 const source = fs.readFileSync(path.join(root, '猫猫TProxy.js'), 'utf8').replace(/\r\n/g, '\n');
 const quote = value => `'${value.replace(/\\/g, '/').replace(/'/g, `'"'"'`)}'`;
-const servicePatchVersions = Object.fromEntries([...source.matchAll(/^\s+(KANO_[A-Z0-9_]+):\s*(\d+),?$/gm)]
-  .map((match) => [match[1], Number(match[2])]));
-const servicePatchMarker = (name) => `# ${name}=${servicePatchVersions[name]}`;
-const helpers = vm.runInNewContext(readSourceSection(source, 'ipv6_dns_compat') + '\nbuildF50Ipv6DnsCompatFunctions()', {
-  F50_ROOT_FALLBACK: source.match(/const F50_ROOT_FALLBACK = '([^']+)';/)[1], f50ServicePatchMarker: servicePatchMarker,
-});
+const compatConstants = declarations(source, 'F50_ROOT_FALLBACK F50_SERVICE_PATCH_VERSION f50ServicePatchMarker');
+const helpers = vm.runInNewContext(compatConstants + readSourceSection(source, 'ipv6_dns_compat') + '\nbuildF50Ipv6DnsCompatFunctions()');
 function fixture({ mode = 'tproxy', capability = 'missing', backendRc = 0, restoreRc = 0, missingRule = false, privateRoute = false, pending = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f50-dns6-'));
   const bin = path.join(dir, 'bin');
@@ -401,16 +398,15 @@ test('policy verification checks IPv4 rules without rebuilding them', () => {
 });
 test('the settings probe preserves the requested DNS preference', async () => {
   const toasts = [];
-  const normalize = vm.runInNewContext(readSourceRange(source, 'all_plugin', 'async function normalizeIpv6DnsCapability(', 'const policyTransactionFiles') + '\nnormalizeIpv6DnsCapability', { buildF50NatProbe: () => 'probe', runShellWithRoot: async () => ({ success: true, content: 'F50_IPV6_NAT=0' }), createToast: (text, color) => toasts.push([text, color]) });
+  const normalize = vm.runInNewContext(declarations(source, 'normalizeIpv6DnsCapability verifyF50TunStack') + '\nnormalizeIpv6DnsCapability', { buildF50NatProbe: () => 'probe', runShellWithRoot: async () => ({ success: true, content: 'F50_IPV6_NAT=0' }), createToast: (text, color) => toasts.push([text, color]) });
   const state = { options: { ipv6: 'on', dns_hijack: 'on' } };
   await normalize(state);
   // 探测只提示不修改：DNS 偏好必须原样保留，并弹一次说明。
   assert.equal(state.options.dns_hijack, 'on');
   assert.equal(toasts.length, 1);
 });
-const tunHelpers = vm.runInNewContext(source.match(/const F50_MIPS_MIN_VERSION = '[^']+';/)[0] + '\n' + source.match(/const F50_ROOT_FALLBACK = '[^']+';/)[0] + '\n' + readSourceSection(source, 'tun_compat') + '\nbuildF50Tun6CompatFunctions()', {
-  f50ServicePatchMarker: servicePatchMarker,
-});
+const tunHelpers = vm.runInNewContext(compatConstants + declarations(source, 'F50_MIPS_MIN_VERSION')
+  + readSourceSection(source, 'tun_compat') + '\nbuildF50Tun6CompatFunctions()');
 function tunFixture(coreRc = 0, version = 'Mihomo Meta v1.19.32 android arm64', stack = 'auto') {
   const f = fixture({ mode: 'tun' });
   fs.mkdirSync(path.join(f.dir, 'Proxy'));
@@ -531,7 +527,7 @@ for (const stack of ['mixed', 'system', 'gvisor']) test(`explicit ${stack} survi
 });
 test('settings reject unsupported mips before any saved-state operation', async () => {
   let probes = 0;
-  const verify = vm.runInNewContext(readSourceSection(source, 'core_profile') + '\n' + readSourceRange(source, 'all_plugin', 'async function verifyF50TunStack(', 'const policyTransactionFiles') + '\nverifyF50TunStack', {
+  const verify = vm.runInNewContext(readSourceSection(source, 'core_profile') + '\n' + declarations(source, 'verifyF50TunStack') + '\nverifyF50TunStack', {
     buildF50Tun6CompatFunctions: () => tunHelpers,
     runShellWithRoot: async () => { probes++; return { success: true, content: 'F50_ERROR=mips_requires_mihomo_1.19.31' }; },
   });
@@ -569,7 +565,7 @@ test('automatic mode stops when executing the core version probe fails', () => {
 });
 test('automatic settings resolve mips without changing the saved preference', async () => {
   let probes = 0;
-  const verify = vm.runInNewContext(readSourceSection(source, 'core_profile') + '\n' + readSourceRange(source, 'all_plugin', 'async function verifyF50TunStack(', 'const policyTransactionFiles') + '\nverifyF50TunStack', {
+  const verify = vm.runInNewContext(readSourceSection(source, 'core_profile') + '\n' + declarations(source, 'verifyF50TunStack') + '\nverifyF50TunStack', {
     buildF50Tun6CompatFunctions: () => tunHelpers,
     runShellWithRoot: async () => { probes++; return { success: true, content: 'F50_MIPS_VERSION_OK=1' }; },
   });
@@ -580,7 +576,7 @@ test('automatic settings resolve mips without changing the saved preference', as
   assert.equal(probes, 1);
 });
 test('settings do not treat a failed version read as an old kernel', async () => {
-  const verify = vm.runInNewContext(readSourceSection(source, 'core_profile') + '\n' + readSourceRange(source, 'all_plugin', 'async function verifyF50TunStack(', 'const policyTransactionFiles') + '\nverifyF50TunStack', {
+  const verify = vm.runInNewContext(readSourceSection(source, 'core_profile') + '\n' + declarations(source, 'verifyF50TunStack') + '\nverifyF50TunStack', {
     buildF50Tun6CompatFunctions: () => tunHelpers,
     runShellWithRoot: async () => ({ success: true, content: 'F50_ERROR=mips_core_version_unavailable' }),
   });

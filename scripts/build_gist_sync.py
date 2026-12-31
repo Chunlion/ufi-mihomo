@@ -5,7 +5,9 @@ import hashlib,io,json,os,shutil,subprocess,sys,tarfile,tempfile,urllib.request,
 ROOT=Path(__file__).resolve().parents[1]
 BUILD=ROOT/'build/gist-sync'
 PACKAGE=ROOT/'tproxy-yq.zip'
-OWNED={'Tools/kano-gist-sync','Tools/age','Tools/age.LICENSE','Scripts/Clash.GistSync','Scripts/Clash.ConfigCommit','Tools/gist-sync-component.json','Tools/full-component-release.json'}
+RELEASE=json.loads((ROOT/'gist-sync/release.json').read_text(encoding='utf-8'))
+OWNED={'Tools/kano-gist-sync','Tools/kano-f50-helper','Tools/age','Tools/age.LICENSE','Scripts/Clash.GistSync','Scripts/Clash.ConfigCommit','Tools/gist-sync-component.json','Tools/full-component-release.json'}
+OBSOLETE={'Scripts/clashctl_armv7','Tools/kano-f50-helper-bundled','Tools/kano-f50-helper-bundled-armv7','Tools/mosdns_arm64'}
 sha=lambda b:hashlib.sha256(b).hexdigest()
 
 def age_files():
@@ -37,35 +39,43 @@ def package_source():
     print(f'downloaded component package from {url}')
     return PACKAGE
 
+def build_native(arch, output):
+    version=RELEASE['version']
+    env=dict(os.environ,GOOS='linux',GOARCH=arch,CGO_ENABLED='0')
+    output.parent.mkdir(parents=True,exist_ok=True)
+    subprocess.run(['go','build','-buildvcs=false','-trimpath',f'-ldflags=-s -w -buildid= -X main.version={version}','-o',str(output),'.'],
+                   cwd=ROOT/'gist-sync/native',env=env,check=True)
+
 def main():
     if '--prepare-package' in sys.argv[1:]:
         package_source()
         return
     BUILD.mkdir(parents=True,exist_ok=True)
     package_source()
+    # sync_gist_plugin uses build_plugin.js once for the plugin, ConfigCommit and profiles.
     subprocess.run(['node','scripts/sync_gist_plugin.js'],cwd=ROOT,check=True)
-    release=json.loads((ROOT/'gist-sync/release.json').read_text(encoding='utf-8'))
-    native=ROOT/'gist-sync/native'
+    release=RELEASE
     for arch in ['arm64','amd64']:
-        env=dict(os.environ,GOOS='linux',GOARCH=arch,CGO_ENABLED='0')
-        output=BUILD/f'bin/kano-gist-sync-linux-{arch}';output.parent.mkdir(exist_ok=True)
-        subprocess.run(['go','build','-buildvcs=false','-trimpath',f'-ldflags=-s -w -buildid= -X main.version={release["version"]}','-o',str(output),'.'],cwd=native,env=env,check=True)
+        build_native(arch, BUILD/f'bin/kano-gist-sync-linux-{arch}')
     tools=BUILD/'clash/Tools';tools.mkdir(parents=True,exist_ok=True)
     shutil.copyfile(BUILD/'bin/kano-gist-sync-linux-arm64',tools/'kano-gist-sync')
+    wrapper=(ROOT/'binary-helper/kano-f50-helper').read_text(encoding='utf-8')
+    (tools/'kano-f50-helper').write_text(wrapper,encoding='utf-8',newline='\n')
     age,license=age_files();(tools/'age').write_bytes(age);(tools/'age.LICENSE').write_bytes(license)
+    # QEMU runs the staged tools directly, before ZIP permissions take effect.
+    for name in ('age','kano-gist-sync','kano-f50-helper'):
+        (tools/name).chmod(0o755)
     names=sorted(OWNED-{'Tools/full-component-release.json','Tools/gist-sync-component.json'})
     manifest={'version':release['version'],'protocol':release['protocol'],'platform':'linux-arm64','age_included':True,'files':{n:sha((BUILD/'clash'/n).read_bytes()) for n in names}}
     (tools/'gist-sync-component.json').write_text(json.dumps(manifest,indent=2)+'\n',encoding='utf-8',newline='\n')
     with zipfile.ZipFile(PACKAGE) as z:
         files={i.filename:z.read(i) for i in z.infolist() if not i.is_dir() and i.filename not in OWNED
-               and i.filename!='Tools/mosdns_arm64' and not i.filename.startswith('Tools/imosdns/')}
+               and i.filename not in OBSOLETE and not i.filename.startswith('Tools/imosdns/')}
     with tempfile.TemporaryDirectory(dir=BUILD) as temporary_service:
         service=Path(temporary_service)/'Clash.Service'
         service.write_bytes(files['Scripts/Clash.Service'])
         subprocess.run(['node','scripts/refresh_package_service.js',str(service)],cwd=ROOT,check=True)
         files['Scripts/Clash.Service']=service.read_bytes()
-    if 'Tools/kano-f50-helper' in files and files.get('Tools/kano-f50-helper-bundled')==files['Tools/kano-f50-helper']:
-        del files['Tools/kano-f50-helper-bundled']
     metadata=json.loads(files['Tools/components.json'])
     metadata.pop('mosdns',None)
     metadata['full_package_version']=release['version'];metadata['gist_sync']=manifest
@@ -80,7 +90,7 @@ def main():
                 info.external_attr=(0o100755 if executable else 0o100644)<<16;z.writestr(info,data)
         os.replace(temporary,PACKAGE)
     finally:temporary.unlink(missing_ok=True)
-    subprocess.run(['node','--check','猫猫TProxy.js'],cwd=ROOT,check=True)
+    subprocess.run(['node','scripts/build_plugin.js','--check'],cwd=ROOT,check=True)
     output=ROOT/'dist/gist-sync';output.mkdir(parents=True,exist_ok=True)
     shutil.copyfile(PACKAGE,output/'tproxy-yq-gistsync-full.zip')
     shutil.copyfile(ROOT/'猫猫TProxy.js',output/'猫猫TProxy.js')

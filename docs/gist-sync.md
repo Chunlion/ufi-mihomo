@@ -1,6 +1,6 @@
 # GistSync 维护与复测
 
-仓库中的 `猫猫TProxy.js` 是主插件，`gist-sync/plugin-gist.js` 和 `ui-gist.js` 是对应模块的维护源。构建时将模块同步回主插件，从原有事务生成 `Clash.ConfigCommit`，再从 Go 源码构建同步程序；版本号由 `gist-sync/release.json` 注入。不要只修改交付 ZIP。
+Gist 逻辑和界面分别维护在 [plugin-gist.js](../gist-sync/plugin-gist.js) 和 [ui-gist.js](../gist-sync/ui-gist.js)。[主插件入口](../src/plugin/index.js) 直接引用这两份片段。`scripts/build_gist_sync.py` 调用 `scripts/sync_gist_plugin.js`，先通过共享构建器生成 `猫猫TProxy.js`，再从同一份源码派生 `Clash.ConfigCommit` 和 `profiles.json`。Go 同步程序的版本号由 `gist-sync/release.json` 注入。
 
 Windows 需要 Node.js、Python 3、Go 1.23 或更新版本，以及 Debian WSL。CI 使用 Go 1.27.0 构建和测试。测试还需要 WSL 的 Python、Node、OpenSSL、iproute2、BusyBox、libarchive-tools 和 dpkg-deb。测试工具按 `gist-sync/test-tools.json` 校验；QEMU 只解出一个可执行文件，不安装系统服务或注册 binfmt。
 
@@ -18,7 +18,9 @@ py -3 scripts/verify_gist_sync.py --clean
 py -3 scripts/package_gist_sync.py
 ```
 
-`build_helper.py` 的默认完整构建先确保 `tproxy-yq.zip` 就位，再注入 `kano-f50-helper` 的 Linux/arm64 二进制，最后只调用一次 GistSync 构建刷新组件包。`--skip-package` 仅构建辅助程序，不更新组件包。`refresh_package_service.py` 只负责把已刷新的独立 Service 文件写回 ZIP，`refresh_package_service.js` 负责从主插件生成该文件，两者输入不同。Mihomo、原控制器、yq、Zashboard 等原组件继续从仓库现有 `tproxy-yq.zip` 保留；本项目未取得原控制器的完整源码，不能声称它也由 Go 源码重建。
+`build_helper.py` 和 `build_gist_sync.py` 共用完整构建流程。先准备 `tproxy-yq.zip`，再按架构各编译一次合并程序，最后一次写回 ZIP。包内 `Tools/kano-f50-helper` 转发到同目录的 `kano-gist-sync`，两个文件须一起安装。`build_helper.py` 另保留 `dist/kano-f50-helper-linux-arm64`，传入 `--skip-package` 时仅构建这个可独立执行的文件。使用该文件时保留原文件名或命名为 `kano-f50-helper`。
+
+`refresh_package_service.py` 负责把已刷新的独立 Service 文件写回 ZIP，`refresh_package_service.js` 从主插件生成该文件。完整构建移除 `Scripts/clashctl_armv7`，沿用基础包中的 `Scripts/clashctl_arm64`、Mihomo、yq、Zashboard 和订阅转换器。旧安装的 ARMv7 清理与恢复分支仍保留。
 
 `tests/gist-sync/expected-contracts.json` 固定新增功能造成的 Shell 输出变化；未变输出仍逐字比较历史基线。`snapshot_gist_contracts.js` 是维护者审查变更时手动使用的更新工具，验证流程不会自动刷新预期值。网络、文件事务及 UI 行为另有执行测试，快照不能代替这些测试。
 

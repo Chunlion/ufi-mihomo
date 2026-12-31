@@ -1,20 +1,21 @@
 'use strict';
 
 const test = require('node:test');
-const { fs, assert, slice, readSourceSection, run, shell, shellApi, source, original, plain, quote, temp, write } = require('./optimization_harness');
+const { assignment, profileCode, controlledCode } = require('./plugin_source');
+const { readDelimitedRange } = require('../../scripts/source_sections');
+const { fs, assert, code, readSourceSection, run, shell, shellApi, source, original, plain, quote, temp, write } = require('./optimization_harness');
 const contracts=require('../gist-sync/expected-contracts.json');
 const hash=value=>require('node:crypto').createHash('sha256').update(value).digest('hex');
 const api = shellApi(), baseline = shellApi(original);
 function privateApi(text) {
-  return run(slice('const F50_ZASHBOARD_UI_URL', 'const F50_ORIGINAL_MANAGED_KEYS', text)
-    // 受控键常量已从闭包提到顶层，配置整形的切片必须带上它们。
-    + slice('const F50_ORIGINAL_MANAGED_KEYS', 'function buildF50EmergencyScript', text)
-    + slice('function createPrivateRouteLogic()', '// SPDX-License-Identifier: AGPL-3.0-or-later', text)
+  return run(profileCode(text) + controlledCode(text) + code('createPrivateRouteLogic', text)
     + 'createPrivateRouteLogic()');
 }
 const current = privateApi(source), previous = privateApi(original);
-const deviceNoteHelpers = slice('const normalizeMac', 'const ensurePolicyToolsScript')
-  + slice('const normalizeIpLike', 'const normalizeDomainRuleText');
+const deviceNoteHelpers = code(`
+  normalizeMac normalizeIpLike normalizeIpv6SuffixLike extractIpv6SuffixCandidate isBypassableIpv6Address
+  deviceNoteText parseDeviceBypassLine readDeviceBypassNotes normalizeDeviceBypassText saveDeviceNotes
+`);
 const deviceNoteContext = { KPR: current, CLASH_DEVICE_NOTES_FILE: '/clash/Tools/device_notes.json',
   CLASH_POLICY_OPTIONS_FILE: '/clash/Policy/options.conf', CLASH_DEVICE_BYPASS_FILE: '/clash/Policy/device_bypass.txt',
   CLASH_DIRECT_DOMAIN_FILE: '/clash/Policy/direct_domain.list', CLASH_DIRECT_IP_FILE: '/clash/Policy/direct_ip.list',
@@ -26,7 +27,7 @@ for (const [bypass, saved, expected] of [
   ['', { '192.168.0.2': 'retained' }, { '192.168.0.2': 'retained' }],
   ['192.168.0.2 # old note', { '192.168.0.2': '' }, { '192.168.0.2': '' }],
 ]) test('device notes survive migration, bypass removal and clearing / ' + JSON.stringify([bypass, saved]), async () => {
-  const read = run(deviceNoteHelpers + slice('const readPolicyState', 'const updateModeBadge') + 'readPolicyState', {
+  const read = run(deviceNoteHelpers + code('readPolicyState') + 'readPolicyState', {
     ...deviceNoteContext, runShellWithRoot: async () => ({ success: true, content:
       `KANO_POLICY_deviceBypass=${bypass}\n` + (saved === null ? '' : 'KANO_POLICY_deviceNotes=' + JSON.stringify(saved)) }),
   });
@@ -36,7 +37,7 @@ for (const [bypass, saved, expected] of [
 });
 
 test('a corrupted notes file degrades to empty instead of blocking the panel', async () => {
-  const read = run(deviceNoteHelpers + slice('const readPolicyState', 'const updateModeBadge') + 'readPolicyState', {
+  const read = run(deviceNoteHelpers + code('readPolicyState') + 'readPolicyState', {
     ...deviceNoteContext, runShellWithRoot: async () => ({ success: true, content:
       'KANO_POLICY_deviceBypass=192.168.0.2 # legacy\nKANO_POLICY_deviceNotes={"broken":' }),
   });
@@ -50,8 +51,7 @@ test('editing and clearing notes leave bypass membership unchanged; adding an ad
   const textarea = { value: '', disabled: false }, state = {}, saved = [];
   let answer = 'phone';
   const edit = run(deviceNoteHelpers
-    + slice('const appendDeviceBypassValue', "get('#mm_policy_scan_clients').onclick")
-    + slice('const editDeviceNote =', 'const appendIpRow =')
+    + code('appendDeviceBypassValue editDeviceNote')
     + '({edit:editDeviceNote,add:appendDeviceBypassValue})', {
     ...deviceNoteContext, state, deviceNotes: {}, get: () => textarea, escapeHtml: String, syncNotes() {},
     askText: async () => answer, runCriticalButtonOperation: async (label, button, busy, action) => action(),
@@ -79,7 +79,7 @@ test('editing and clearing notes leave bypass membership unchanged; adding an ad
 test('two open device editors preserve each other\'s notes and cleared values', async () => {
   let stored = {};
   const editor = answer => run(deviceNoteHelpers
-    + slice('const editDeviceNote =', 'const appendIpRow =') + 'editDeviceNote', {
+    + code('editDeviceNote') + 'editDeviceNote', {
     ...deviceNoteContext, state: {}, deviceNotes: {}, escapeHtml: String, syncNotes() {},
     askText: async () => answer, runCriticalButtonOperation: async (label, button, busy, action) => action(),
     readPolicyState: async () => ({ deviceNotes: { ...stored } }),
@@ -102,8 +102,8 @@ test('saving an old network dialog preserves newer notes and merges inline edits
     return elements.get(id);
   };
   get('#mm_policy_device').value = '192.168.0.4 # inline note';
-  const handler = slice("get('#mm_policy_save_apply').onclick", '\n  };');
-  run(deviceNoteHelpers + slice('const runCriticalButtonOperation', 'let advancedAccessCache') + handler, {
+  const handler = assignment(source, '#mm_policy_save_apply.onclick');
+  run(deviceNoteHelpers + code('runCriticalButtonOperation') + handler, {
     ...deviceNoteContext, F50_PORTS: { dns: 1053 }, get, state: { options: {} },
     deviceNotes: { '192.168.0.2': 'stale note' },
     readPolicyState: async () => ({ deviceNotes: { ...stored } }),
@@ -124,7 +124,7 @@ test('firewall/process ownership functions are unchanged', () => {
     'save', 'firewall_plan', 'ip_snapshot', 'drop_detached_tun_rules', 'disable_unsupported_ipv6_dns_hijack',
     'routes_plan', 'network_snapshot', 'execute_plan', 'clean_environment', 'artifact_paths', 'runtime_guard',
     'remove_artifacts', 'final_probe']) {
-    const extract = text => slice('f50_' + name + '() {', '\n}\n', text);
+    const extract = text => readDelimitedRange(text, 'f50_' + name + '() {', '\n}\n', 'maintenance shell');
     const extension=contracts.network[name];
     if(extension){assert.equal(hash(extract(baseline.maintenance())),extension.before);assert.equal(hash(extract(api.maintenance())),extension.after);}
     else assert.equal(extract(api.maintenance()), extract(baseline.maintenance()), name);
@@ -349,7 +349,7 @@ test('UI controls and event entry points retain their IDs and handler counts', (
 for (const outcome of ['success', 'error', 'cancel']) {
   test('shared button action releases lock and restores button on ' + outcome, async () => {
     const calls = [], button = {};
-    const action = run(slice('const runCriticalButtonOperation', 'let advancedAccessCache') + 'runCriticalButtonOperation', {
+    const action = run(code('runCriticalButtonOperation') + 'runCriticalButtonOperation', {
       acquireCriticalOperation: () => { calls.push('acquire'); return {}; },
       releaseCriticalOperation: () => calls.push('release'),
       setButtonBusy: (b, busy) => { assert.equal(b, button); calls.push(busy ? 'busy' : 'ready'); },
@@ -373,8 +373,8 @@ test('network dialog validates bypass list before saving notes and retains input
   };
   get('#mm_policy_traffic_mode').value = 'tun';
   get('#mm_policy_device').value = 'not-an-ip-or-mac';
-  const handler = slice("get('#mm_policy_save_apply').onclick", '\n  };');
-  run(deviceNoteHelpers + slice('const runCriticalButtonOperation', 'let advancedAccessCache') + handler, {
+  const handler = assignment(source, '#mm_policy_save_apply.onclick');
+  run(deviceNoteHelpers + code('runCriticalButtonOperation') + handler, {
     ...deviceNoteContext, F50_PORTS: { dns: 1053 }, get,
     state: { options: { traffic_mode: 'tproxy', ipv6: 'off', tun_stack: 'auto', quic_block: 'off', dns_hijack: 'on', private_route_enabled: 'off', private_route_cidrs: '', private_route_policy: '' }, deviceBypass: '' },
     deviceNotes: {}, readPolicyState: async () => ({ deviceNotes: {} }),
@@ -410,7 +410,7 @@ test('device bypass parser rejects non-bypassable special IPv6 addresses', () =>
 });
 
 test('neighbor scan distinguishes USB routers and Wi-Fi within the same bridge', () => {
-  const parse = run(deviceNoteHelpers + slice('const isLinkLocalAddress =', 'const showPolicyStatus =') + 'readClientDevices', deviceNoteContext);
+  const parse = run(deviceNoteHelpers + code('isLinkLocalAddress readClientDevices') + 'readClientDevices', deviceNoteContext);
   const { devices } = plain(parse([
     'PORT br0 usb0 0x1',
     'PORT br0 wlan0 0x2',
@@ -436,7 +436,7 @@ test('neighbor scan distinguishes USB routers and Wi-Fi within the same bridge',
 });
 
 test('known SNAT aliases stay out of neighbors even when the bridge FDB entry expired', () => {
-  const parse = run(deviceNoteHelpers + slice('const isLinkLocalAddress =', 'const showPolicyStatus =') + 'readClientDevices', deviceNoteContext);
+  const parse = run(deviceNoteHelpers + code('isLinkLocalAddress readClientDevices') + 'readClientDevices', deviceNoteContext);
   const inventory = [
     'SNAT br0|aa:bb:cc:dd:ee:01|::249|手机 IPv6',
     'PREFIX br0 2408:1111::1/64',
@@ -466,7 +466,7 @@ test('known SNAT aliases stay out of neighbors even when the bridge FDB entry ex
 
 test('ensurePolicyToolsScript ensures both compat backend and original service script', async () => {
   const calls = [];
-  const fn = run(slice('const ensurePolicyToolsScript =', 'const readPolicyState =') + 'ensurePolicyToolsScript', {
+  const fn = run(code('ensurePolicyToolsScript') + 'ensurePolicyToolsScript', {
     ensureCompatBackend: async () => { calls.push('compat'); return true; },
     ensureOriginalSubscriptionService: async () => { calls.push('service'); return true; },
   });

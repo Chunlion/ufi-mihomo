@@ -15,6 +15,16 @@
     "binary_sha256": "eb7dd1b518f0a307c99cd97782623c5321da049154b04acd2d98d21aa7bc9b2c",
     "keygen_sha256": "0a0009db842259d6717f7eeb30acb6b90d2a2eb924c6acd0a0db0ca1f1537899"
   },
+  "geodata": {
+    "Country.mmdb": {
+      "source": "https://raw.githubusercontent.com/maxmind/MaxMind-DB/1b0113ab55f0428c00fe30b9709742ac52f4e9cc/test-data/GeoIP2-Country-Test.mmdb",
+      "sha256": "fc12d6470b35b70bd3e4534dd433d3e262a6c73f7682f85c344e832d4190f02b"
+    },
+    "ASN.mmdb": {
+      "source": "https://raw.githubusercontent.com/maxmind/MaxMind-DB/1b0113ab55f0428c00fe30b9709742ac52f4e9cc/test-data/GeoLite2-ASN-Test.mmdb",
+      "sha256": "a0f9e8614ad582ba1af3eeb18ead666f73ad6e4cbd5280f80d5d4d95bbe6c3f1"
+    }
+  },
   "qemu": {
     "version": "10.0.13",
     "source": "https://deb.debian.org/debian/pool/main/q/qemu/qemu-user_10.0.13+ds-0+deb13u1_amd64.deb",

@@ -7,16 +7,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { readSourceBlock, readSourceRange, readSourceSection } = require('../../scripts/source_sections');
+const { declarations, assignment } = require('./plugin_source');
 const source = fs.readFileSync(path.resolve(__dirname, '../..', '猫猫TProxy.js'), 'utf8');
 
-function handler(marker) {
-  return readSourceBlock(source, 'all_plugin', marker);
-}
-
-function run(marker, mocks) {
+function run(button, mocks) {
   const toasts = [];
   const sandbox = {
+    [button]: { disabled: false, dataset: {} },
     createToast: (...args) => toasts.push(args),
     safeTextToHtml: (value) => String(value),
     escapeHtml: (value) => String(value),
@@ -26,14 +23,14 @@ function run(marker, mocks) {
     console: { error() {} },
     ...mocks,
   };
-  const fn = vm.runInNewContext('(async () => ' + handler(marker) + ')', sandbox);
-  return { toasts, promise: fn() };
+  vm.runInNewContext(assignment(source, button + '.onclick'), sandbox);
+  return { toasts, promise: sandbox[button].onclick() };
 }
 
 const fail = (message) => async () => { throw new Error(message); };
 
 test('状态与日志: 诊断抛错时给出提示而不是静默失败', async () => {
-  const { toasts, promise } = run('showLogBtn.onclick = async () => {', {
+  const { toasts, promise } = run('showLogBtn', {
     ensureAdvanced: async () => true,
     showStatusDiagnostic: fail('status failed'),
     showLogBtn: { dataset: {}, disabled: false, textContent: '状态与日志' },
@@ -45,7 +42,7 @@ test('状态与日志: 诊断抛错时给出提示而不是静默失败', async 
 });
 
 test('订阅 User-Agent: 权限校验抛错时给出提示', async () => {
-  const { toasts, promise } = run('userAgentBtn.onclick = async () => {', {
+  const { toasts, promise } = run('userAgentBtn', {
     ensureReady: fail('ready failed'),
   });
   await promise;
@@ -55,7 +52,7 @@ test('订阅 User-Agent: 权限校验抛错时给出提示', async () => {
 });
 
 test('订阅 User-Agent: 读取抛错时给出提示', async () => {
-  const { toasts, promise } = run('userAgentBtn.onclick = async () => {', {
+  const { toasts, promise } = run('userAgentBtn', {
     ensureReady: async () => true,
     loadProviderUserAgent: fail('ua failed'),
   });
@@ -66,7 +63,7 @@ test('订阅 User-Agent: 读取抛错时给出提示', async () => {
 });
 
 test('配置与规则: 读取抛错时给出提示', async () => {
-  const { toasts, promise } = run('templateOverrideBtn.onclick = async () => {', {
+  const { toasts, promise } = run('templateOverrideBtn', {
     ensureReady: async () => true,
     readRuleOverrideConfig: fail('override failed'),
     hasSavedJsOverride: async () => false,
@@ -77,7 +74,7 @@ test('配置与规则: 读取抛错时给出提示', async () => {
 });
 
 test('网络设置: 权限校验抛错时给出提示', async () => {
-  const { toasts, promise } = run('policyToolsBtn.onclick = async () => {', {
+  const { toasts, promise } = run('policyToolsBtn', {
     ensureReady: fail('ready failed'),
   });
   await promise;
@@ -86,7 +83,7 @@ test('网络设置: 权限校验抛错时给出提示', async () => {
 });
 
 test('配置文件: 权限校验抛错时给出提示', async () => {
-  const { toasts, promise } = run('editBtn.onclick = async () => {', {
+  const { toasts, promise } = run('editBtn', {
     ensureReady: fail('ready failed'),
   });
   await promise;
@@ -95,7 +92,7 @@ test('配置文件: 权限校验抛错时给出提示', async () => {
 });
 
 test('权限校验失败时不弹错误提示, 保持原有静默返回', async () => {
-  const { toasts, promise } = run('policyToolsBtn.onclick = async () => {', {
+  const { toasts, promise } = run('policyToolsBtn', {
     ensureReady: async () => false,
   });
   await promise;
@@ -105,7 +102,7 @@ test('权限校验失败时不弹错误提示, 保持原有静默返回', async 
 for (const outcome of ['clean', 'failed', 'release_failed']) test('卸载后刷新自启状态，释放操作锁后才提示成功 / ' + outcome, async () => {
   const ok = outcome !== 'failed';
   let refreshes = 0;
-  const { promise, toasts } = run('btn_disabled.onclick = async () => {', {
+  const { promise, toasts } = run('btn_disabled', {
     confirmF50OperationNotInFlight: () => true, window: { confirm: () => true },
     acquireCriticalOperation: () => ({}), markF50OperationInFlight() {}, clearF50OperationInFlight() {},
     btn_disabled: {}, templateFlowTimer: null, templateFlowMessages: [],
@@ -125,7 +122,7 @@ for (const outcome of ['clean', 'failed', 'release_failed']) test('卸载后刷�
 
 for (const ok of [true, false]) test('安装后只在确认完成时重新读取自启状态 / ' + ok, async () => {
   let refreshes = 0, requests = 0;
-  const code = readSourceSection(source, 'install_at_device');
+  const code = declarations(source, 'installF50PackageAtDevicePath');
   const install = vm.runInNewContext(code + '\ninstallF50PackageAtDevicePath', {
     operationStage() {}, buildF50InspectScript: () => 'inspect', buildF50InstallScript: () => 'install',
     runShellWithRoot: async () => ++requests === 1 ? { success: true, content: 'F50_INSPECT_OK=1' }
@@ -144,10 +141,8 @@ for (const ok of [true, false]) test('安装后只在确认完成时重新读取
 for (const state of ['direct', 'disabled']) test('自启按钮解除忙碌时保留新状态文案 / ' + state, () => {
   const button = { textContent: '处理中…', disabled: true, style: {},
     dataset: { kanoBusy: '1', rawText: state === 'direct' ? '开机自启' : '已开启自启', rawDisabled: '0' } };
-  const applyCode = readSourceRange(source, 'all_plugin', 'const applyBootButtonState =', "boot_on.addEventListener('click'");
-  const busyCode = readSourceRange(source, 'all_plugin', 'const setButtonBusy =', 'let activeCriticalOperation');
   const api = vm.runInNewContext(
-    applyCode + busyCode
+    declarations(source, 'applyBootButtonState setButtonBusy')
     + '\n({apply:applyBootButtonState,busy:setButtonBusy})', { boot_on: button });
   api.apply({ state });
   api.busy(button, false);

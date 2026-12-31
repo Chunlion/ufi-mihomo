@@ -195,9 +195,7 @@ function loadPlugin(sandbox, { rootExpected = true } = {}) {
   };
   context.globalThis = context;
   vm.createContext(context);
-  const src = fs.readFileSync(PLUGIN, 'utf8')
-    .replace(/^\/\/<script>\s*/, '')
-    .replace(/\/\/<\/script>\s*$/, '');
+  const src = fs.readFileSync(PLUGIN, 'utf8');
   vm.runInContext(src, context, { filename: 'plugin.js' });
 
   const click = async (name) => {

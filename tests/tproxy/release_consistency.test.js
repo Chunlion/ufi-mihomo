@@ -7,21 +7,46 @@ const path = require('node:path');
 const os = require('node:os');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
+const { declarations, serviceCode, shellCode } = require('./plugin_source');
 const root = path.resolve(__dirname, '../..');
 const source = fs.readFileSync(path.join(root, '猫猫TProxy.js'), 'utf8').replace(/\r\n/g, '\n');
-const { readSourceRange } = require('../../scripts/source_sections');
 const shellPath = value => value.replace(/\\/g, '/').replace(/^([A-Za-z]):\//, (_, drive) => `/${drive.toLowerCase()}/`);
 const quote = value => `'${shellPath(value).replace(/'/g, `'"'"'`)}'`;
 const yq = process.env.F50_TEST_YQ;
-function slice(start, end) {
-  return readSourceRange(source, 'all_plugin', start, end);
-}
 function unpack(name) {
   const result = spawnSync('tar', ['-xOf', path.join(root, 'tproxy-yq.zip'), name], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.replace(/\r\n/g, '\n');
 }
 const service = unpack('Scripts/Clash.Service');
+
+test('packaged helper forwards commands, paths and exit codes to the combined executable', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f50 helper '));
+  try {
+    const entry = path.join(dir, 'kano-f50-helper');
+    const binary = path.join(dir, 'kano-gist-sync');
+    fs.writeFileSync(entry, unpack('Tools/kano-f50-helper'), { mode: 0o755 });
+    fs.copyFileSync(path.join(root, 'build/gist-sync/bin/kano-gist-sync-linux-amd64'), binary);
+    fs.chmodSync(binary, 0o755);
+    const invoke = (...args) => spawnSync('sh', [entry, ...args], { encoding: 'utf8' });
+    const gist = spawnSync(binary, ['version'], { encoding: 'utf8' });
+    assert.equal(gist.status, 0, gist.stderr);
+    assert.equal(JSON.parse(gist.stdout).protocol, 1);
+    const helper = invoke('version');
+    assert.equal(helper.status, 0, helper.stderr);
+    assert.deepEqual(JSON.parse(helper.stdout).commands,
+      ['version', 'snapshot', 'clients', 'network-status', 'policy-read', 'convert-subscription']);
+    const input = path.join(dir, 'provider input.yaml'), output = path.join(dir, 'provider output.yaml');
+    fs.writeFileSync(input, 'proxies:\n  - {name: local-test, type: http, server: 127.0.0.1, port: 8080}\n');
+    const converted = invoke('convert-subscription', '--input', input, '--output', output);
+    assert.equal(converted.status, 0, converted.stderr);
+    assert.equal(JSON.parse(converted.stdout).proxyCount, 1);
+    assert.match(fs.readFileSync(output, 'utf8'), /local-test/);
+    const invalid = invoke('not a command');
+    assert.equal(invalid.status, 1);
+    assert.equal(JSON.parse(invalid.stdout).error, 'unknown command: not a command');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
 
 test('regression core version matches the packaged core', () => {
   const spec = JSON.parse(fs.readFileSync(path.join(root, 'gist-sync/test-tools.json'), 'utf8'));
@@ -98,7 +123,7 @@ test('the plugin release retains the bundled controller and wrapper protocol', a
   assert.match(service, /^# KANO_SERVICE_WRAPPER_VERSION=8\.0\.0-compat\.2\.3$/m);
   for (const [version, expected] of [['8.0.0-compat.2.3', true], ['9.0.0', true]]) {
     let calls = 0;
-    const ensure = vm.runInNewContext(source.match(/let f50BackendReady = false;[\s\S]*?\n}\n/)[0] + '\nensureCompatBackend', {
+    const ensure = vm.runInNewContext(declarations(source, 'f50BackendReady ensureCompatBackend') + '\nensureCompatBackend', {
       buildF50HttpSubscriptionPatchScript: () => 'true', createToast() {},
       runShellWithRoot: async script => {
         calls++;
@@ -116,9 +141,9 @@ test('legacy sources migrate once; saved and custom configurations bypass migrat
   for (const configSource of ['template.yaml', 'uploaded_config', 'subscription_original']) {
     let saved = '', migrations = 0, legacyReads = 0;
     const sources = [{ name: 'Test', url: 'https://example.com/nodes.yaml' }];
-    const read = vm.runInNewContext(slice('  const subFileCmd =', '  const readSavedSubConvertMode =')
-      + slice('    const migrateLegacySubscriptionSources =', '    const inspectConfigNodeSource =')
-      + slice('    const readCurrentSubSources =', '    const saveSubSources =') + '\nreadCurrentSubSources', {
+    const read = vm.runInNewContext(declarations(source, 'subFileCmd')
+      + declarations(source, 'migrateLegacySubscriptionSources')
+      + declarations(source, 'readCurrentSubSources readSubscriptionFile migrateSubConfig') + '\nreadCurrentSubSources', {
       CLASH_SUB_URLS: '/subscriptions', CLASH_CONFIG: '/config', SUB_RULE_MODE_TEMPLATE: 'template',
       shellQuote: quote, normalizeSubSourceList: items => items,
       createToast() {}, appendTemplateFlowDebug() {},
@@ -166,11 +191,8 @@ for (const scenario of ['stopped upgrade', 'invalid wrapper', 'lock cleanup fail
         shellQuote: quote, F50_FILES_DIR: shellPath(dir), KANO_INSTALL_TOOLBOX_BIN: shellPath(dir),
         F50_ZASHBOARD_UI_URL: 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip',
       };
-      const api = vm.runInNewContext(slice('const F50_PORTS', 'const F50_COMPAT_VERSION')
-        + slice('const F50_ORIGINAL_MANAGED_KEYS', 'let f50BackendReady')
-        + slice('const rotateClashLogCmd', 'async function installF50PackageAtDevicePath')
-          .replace('const rotateClashLogCmd =', 'let rotateClashLogCmd =')
-          .replace('const dataSpaceGuardCmd =', 'let dataSpaceGuardCmd =')
+      const api = vm.runInNewContext(serviceCode(source)
+        + shellCode(source)
         + '\nrotateClashLogCmd = () => ""; dataSpaceGuardCmd = () => ""; buildF50HttpSubscriptionPatchScript = () => "true";'
         + '\n({install:buildF50InstallScript, locator:buildF50CurlLocator})', context);
       const legacyService = service.replace(api.locator(), '')

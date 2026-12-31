@@ -5,9 +5,10 @@ const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { readSourceRange, readSourceSection } = require('../../scripts/source_sections');
+const { declarations } = require('./plugin_source');
+const { readSourceSection, readDelimitedRange } = require('../../scripts/source_sections');
 const source = fs.readFileSync(path.resolve(__dirname, '../..', '猫猫TProxy.js'), 'utf8');
-const constants = source.match(/  const CLASH_PACKAGE_(?:URL|PRIMARY_URL|REPO_URL) = [^\r\n]+/g).join('\n');
+const constants = declarations(source, 'CLASH_PACKAGE_URL CLASH_PACKAGE_PRIMARY_URL CLASH_PACKAGE_REPO_URL');
 const downloadArchiveSource = readSourceSection(source, 'download_archive');
 
 function downloader(responses, logs = []) {
@@ -223,10 +224,13 @@ function installers(overrides = {}, realEntry = false) {
   const storage = new Map();
   const prior = { ok: false, summary: 'previous install', details: 'F50_INSTALL_WARNING=uploaded_package_cleanup_failed' };
   const api = vm.runInNewContext('let lastInstallDiagnostic = prior, f50PackageInput = null;\n'
-    + readSourceRange(source, 'all_plugin', 'const F50_OPERATION_MARK =', 'async function installF50PackageAtDevicePath')
-    + (realEntry ? readSourceRange(source, 'all_plugin', 'const acquireCriticalOperation =', 'const runCriticalButtonOperation =') : '')
-    + readSourceRange(source, 'all_plugin', 'async function recoverF50IdleLease(', 'async function f50Command(')
-    + readSourceRange(source, 'all_plugin', 'async function ensureF50InstallLease()', '  // KPR: dual-stack')
+    + declarations(source, `F50_OPERATION_MARK F50_OPERATION_MARK_TTL markF50OperationInFlight
+      clearF50OperationInFlight readF50OperationInFlight activeUiConfirm confirmWithDialog
+      confirmF50OperationNotInFlight`)
+    + (realEntry ? declarations(source, 'acquireCriticalOperation releaseCriticalOperation runCriticalOperation') : '')
+    + declarations(source, 'recoverF50IdleLease')
+    + declarations(source, `ensureF50InstallLease F50_UPLOAD_MARK cleanupF50UploadedPackage offerCachedArchive
+      installF50PackageFromNetwork chooseF50Package`)
     + '\n({network:installF50PackageFromNetwork,choose:chooseF50Package,diagnostic:()=>lastInstallDiagnostic,run:runCriticalOperation,state:()=>deviceTaskUncertain,operation:()=>activeCriticalOperation})', {
     prior, document: { createElement: () => input, body: { appendChild() {} } },
     localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
@@ -284,9 +288,9 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive:
 });
 
 test('only a clean first installation may defer activation after losing connectivity', () => {
-  const { shellApi, shell, slice } = require('./optimization_harness');
+  const { shellApi, shell } = require('./optimization_harness');
   const generated = shellApi().install('/data/fixture.zip');
-  const activate = slice('if [ "$HAD_OLD:$OLD_LATCH:$OLD_RUNNING"', '[ "$status" = installed_running ] ||', generated);
+  const activate = readDelimitedRange(generated, 'if [ "$HAD_OLD:$OLD_LATCH:$OLD_RUNNING"', '[ "$status" = installed_running ] ||', 'installation shell');
   const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'f50-offline-'));
   try {
     fs.mkdirSync(path.join(dir, 'Policy'));

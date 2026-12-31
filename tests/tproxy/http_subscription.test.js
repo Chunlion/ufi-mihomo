@@ -12,10 +12,19 @@ const root = path.resolve(__dirname, '../..');
 const source = fs.readFileSync(path.join(root, '猫猫TProxy.js'), 'utf8');
 const quote = value => `'${String(value).replace(/\\/g, '/').replace(/'/g, `'"'"'`)}'`;
 const api = vm.runInNewContext(readSourceSection(source, 'http_controller_patches') + '\n({specs:Object.values(F50_HTTP_CONTROLLER_PATCHES[F50_COMPAT_VERSION])[0],script:buildF50HttpSubscriptionPatchScript})', { shellQuote: quote, F50_COMPAT_VERSION: '8.0.0-compat.2.3' });
-const extracted = spawnSync('tar', ['-xOf', path.join(root, 'tproxy-yq.zip'), 'Scripts/clashctl_arm64'], { maxBuffer: 16 * 1024 * 1024 });
+const archive = path.join(root, 'tproxy-yq.zip');
+const extracted = spawnSync('tar', ['-xOf', archive, 'Scripts/clashctl_arm64'], { maxBuffer: 16 * 1024 * 1024 });
 assert.equal(extracted.status, 0, String(extracted.stderr));
 const original = extracted.stdout;
 const { generatePatches } = require('../../scripts/patch_controller_http');
+
+test('the current package contains the ARM64 controller without the legacy ARMv7 payload', () => {
+  const members = spawnSync('tar', ['-tf', archive], { encoding: 'utf8' });
+  assert.equal(members.status, 0, members.stderr);
+  const names = members.stdout.split(/\r?\n/);
+  assert.ok(names.includes('Scripts/clashctl_arm64'));
+  assert.ok(!names.some(name => path.posix.basename(name) === 'clashctl_armv7'));
+});
 
 test('retained ARM64 patch source reproduces the embedded byte ranges', () => {
   assert.deepEqual(generatePatches(original), JSON.parse(JSON.stringify(api.specs)));
@@ -97,11 +106,15 @@ test('a compatible unknown controller does not need a matching help command', ()
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('the bundled ARMv7 payload does not block the ARM64 patch', () => {
+test('a legacy package ARMv7 payload does not block the ARM64 patch', () => {
   const { dir, binary } = fixture();
   try {
-    const extracted = spawnSync('tar', ['-xOf', path.join(root, 'tproxy-yq.zip'), 'Scripts/clashctl_armv7'], { maxBuffer: 16 * 1024 * 1024 });
+    // The historical package supplies the real ARMv7 controller for upgrades of existing installations.
+    const extracted = spawnSync('sh', ['-c',
+      'git show 83655d6a0221565102b10a6fc6421b26f15340eb:tproxy-yq.zip | tar -xOf - Scripts/clashctl_armv7',
+    ], { cwd: root, maxBuffer: 16 * 1024 * 1024 });
     assert.equal(extracted.status, 0, String(extracted.stderr));
+    assert.equal(extracted.stdout.readUInt16LE(18), 40, 'expected ELF machine EM_ARM');
     const second = path.join(dir, 'Scripts/clashctl_armv7');
     fs.writeFileSync(second, extracted.stdout);
     const result = patch(dir);

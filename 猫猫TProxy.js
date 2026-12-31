@@ -563,7 +563,13 @@ function buildF50GistFence(root = '/data/clash') { return 'GIST_TX=' + shellQuot
 fi
 `; }
 
-function buildF50YamlCommitBody(withBase = false) { return `${prepareYqRuntimeCmd()}
+function buildF50YamlCommitBody(withBase = false, gistCommit = false) {
+  const replaceStage = 'chmod 600 "$NORMALIZED" && mv -f "$NORMALIZED" "$STAGE" || exit 1';
+  // Validate Gist rollback snapshots with yq, but commit the original bytes.
+  const afterValidation = gistCommit ? `if [ "$STAGE" != "$ROOT/Tools/gist-sync/activation/restore.yaml" ] || [ "$PROTECT_SECRET" != 0 ]; then
+  ${replaceStage}
+fi` : replaceStage;
+  return `${prepareYqRuntimeCmd()}
 ${buildF50ConfigTransactionFunctions()}
 f50_config_tx_recover "$TARGET" "$SOURCE_FILE" || exit 1
 TX="$TARGET.kano_tx"
@@ -588,7 +594,7 @@ ${yqExecutableCheckCmd()}
 YAML_MERGE_FLAG=
 if "$YQ" --help 2>/dev/null | grep -q -- '--yaml-fix-merge-anchor-to-spec'; then YAML_MERGE_FLAG=--yaml-fix-merge-anchor-to-spec; fi
 "$YQ" e $YAML_MERGE_FLAG -e -P 'select(tag == "!!map") | select([.. | select(tag == "!!map") | keys | select(length != (unique | length))] | length == 0) | explode(.)' "$STAGE" > "$NORMALIZED" 2>"$PARSE_OUT" || { echo F50_ERROR=yaml_stage_parse_failed; exit 1; }
-chmod 600 "$NORMALIZED" && mv -f "$NORMALIZED" "$STAGE" || exit 1
+${afterValidation}
 if [ "$PROTECT_SECRET" = 1 ]; then
   old_secret=
   if [ -s "$TARGET" ]; then old_secret=$("$YQ" e -r '.secret // ""' "$TARGET" 2>"$PARSE_OUT") || { echo F50_ERROR=live_secret_read_failed; exit 1; }; fi
@@ -602,7 +608,7 @@ if [ "$PROTECT_SECRET" = 1 ]; then
     unset F50_FIXED_SECRET
   fi
   unset old_secret
-  chmod 600 "$NORMALIZED" && mv -f "$NORMALIZED" "$STAGE" || exit 1
+  ${replaceStage}
 fi
 hash_file() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
 command -v sha256sum >/dev/null 2>&1 || { echo F50_ERROR=yaml_hash_tool_missing; exit 1; }

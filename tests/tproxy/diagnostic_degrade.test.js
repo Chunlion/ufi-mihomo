@@ -7,22 +7,17 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.resolve(__dirname, '../..', '猫猫TProxy.js'), 'utf8');
-const { readSourceRange } = require('../../scripts/source_sections');
-const serviceFeatureMinVersion = Number(source.match(/KANO_IPV6_DNS_SPLIT_DIAGNOSTIC:\s*(\d+)/)[1]);
-
-function slice(start, end) {
-  return readSourceRange(source, 'all_plugin', start, end);
-}
+const { declarations } = require('./plugin_source');
 
 test('every emitted installation failure has a Chinese diagnostic', () => {
-  const labels = vm.runInNewContext(slice('const F50_DIAGNOSTIC_LABELS =', 'function f50Diagnostic') + '\nF50_DIAGNOSTIC_LABELS');
+  const labels = vm.runInNewContext(declarations(source, 'F50_DIAGNOSTIC_LABELS') + 'F50_DIAGNOSTIC_LABELS');
   const codes = new Set(Array.from(source.matchAll(/\bf50_install_fail\s+([a-z][a-z0-9_]*)/g), match => match[1]));
   for (const match of source.matchAll(/\bF50_INSTALL_CODE=([a-z][a-z0-9_]*)/g)) codes.add(match[1]);
   assert.ok(codes.size >= 52);
   for (const code of codes) assert.match(labels[code] || '', /[\u4e00-\u9fff]/, code);
 });
 
-const installReport = vm.runInNewContext(slice('const F50_DIAGNOSTIC_LABELS =', 'function f50StartResult')
+const installReport = vm.runInNewContext(declarations(source, 'F50_DIAGNOSTIC_LABELS F50_CURL_ERRORS f50Diagnostic f50Error f50InstallReport')
   + '\n(input, phase) => f50InstallReport(f50Diagnostic(input), phase)', { sanitizeSubscriptionSecrets: String });
 
 for (const [input, phase, stage, reason, action] of [
@@ -97,10 +92,9 @@ function harness(overrides = {}, realShell = false) {
       CMDLINE: '/data/clash/Proxy/Clash.Core -d /data/clash/Proxy',
     }),
     F50_PORTS: { http: 7890, socks: 7891, mixed: 7892, tproxy: 7895, dns: 1053, controller: 7788 },
-    F50_SERVICE_FEATURE_MIN_VERSION: { KANO_IPV6_DNS_SPLIT_DIAGNOSTIC: serviceFeatureMinVersion },
     shellQuote: (value) => `'${value}'`,
     buildF50ShellBase: () => '',
-    buildF50NatProbe: vm.runInNewContext(slice('function buildF50TableProbe()', 'function buildF50InspectHelpers()') + 'buildF50NatProbe'),
+    buildF50NatProbe: vm.runInNewContext(declarations(source, 'buildF50TableProbe buildF50NatProbe') + 'buildF50NatProbe'),
     buildF50PanelHelpers: () => '',
     lastInstallDiagnostic: null,
     CLASH_CONFIG: '/data/clash/Proxy/config.yaml',
@@ -112,14 +106,14 @@ function harness(overrides = {}, realShell = false) {
   // 诊断只读探测走独立通道（不拿租约、不产生任务收据）；未单独注入时沿用同一个桩，
   // 既有用例仍可按脚本内容分流。
   if (!overrides.probeShell) base.probeShell = (script, timeout) => base.runShellWithRoot(script, timeout);
-  const shellCode = realShell ? [
-    'let activeCriticalOperation = null; let taskCommandSequence = 0;',
-    slice('    let transientShellOperation =', '  const shellQuote ='),
-    slice('  const parseRuntimePreflightResult =', '  const downloadCoreArchive ='),
-    slice('  let runtimePreflightCache =', '  const ensureInstalled ='),
-    slice('  const readPolicyState =', '  const updateModeBadge ='),
-  ].join('\n') : '';
-  const code = shellCode + slice('  const showStatusDiagnostic = async', '  const sanitizeConfigForTProxy =');
+  const shellCode = realShell ? declarations(source, [
+    'activeCriticalOperation taskCommandSequence transientShellOperation deviceTaskUncertain',
+    'f50ShellReply f50TaskTag f50UnknownCompletion f50ReleaseLease runShellWithRoot probeShell',
+    'parseRuntimePreflightResult classifyMihomoApiError deriveRuntimeState runtimePreflight',
+    'parseBootIntegrationResult inspectBootIntegration readPolicyState',
+    'runtimePreflightCache runtimePreflightCacheExpiresAt runtimePreflightLoadPromise checkInstallState',
+  ].join(' ')) : '';
+  const code = shellCode + declarations(source, 'F50_SERVICE_FEATURE_MIN_VERSION showStatusDiagnostic');
   const exports = realShell
     ? '({run: showStatusDiagnostic, write: runShellWithRoot, uncertain: () => deviceTaskUncertain})'
     : '({run: showStatusDiagnostic})';
@@ -220,7 +214,8 @@ test('optional snapshot failure falls back to the config file probe', async () =
 test('config diagnostics reuse Service metadata and only probe older components once', async () => {
   let status = { configExists: true, configSize: 2048 }, calls = 0;
   const read = vm.runInNewContext(
-    slice('  let binarySnapshotCache =', '  const providerNameFor =') + 'readBinarySnapshot', {
+    declarations(source, 'binarySnapshotCache parseBinaryHelperJsonOutput runBinaryHelperJson readBinarySnapshot invalidateBinarySnapshot')
+      + 'readBinarySnapshot', {
       readStatusSnapshot: async () => status, shellQuote: JSON.stringify, KANO_HELPER_PATH: '/fixture/helper',
       CLASH_CONFIG: '/fixture/config', CLASH_POLICY_OPTIONS_FILE: '/fixture/options',
       runShellWithRoot: async () => { calls++; throw new Error('missing helper'); },
@@ -237,7 +232,7 @@ test('config diagnostics reuse Service metadata and only probe older components 
 
 test('a throwing helper probe reads as unavailable, so the negative cache still applies', async () => {
   const api = vm.runInNewContext(
-    slice('  const runBinaryHelperJson =', '  const readBinarySnapshot =') + '\n({run: runBinaryHelperJson})',
+    declarations(source, 'runBinaryHelperJson') + '\n({run: runBinaryHelperJson})',
     { shellQuote: value => `'${value}'`, KANO_HELPER_PATH: '/data/clash/Tools/f50-helper', parseBinaryHelperJsonOutput: () => ({ ok: true }) },
   );
   assert.equal(await api.run('snapshot', [], 1000, async () => { throw new Error('probe failed'); }), null);
@@ -358,7 +353,7 @@ test('provider anomalies reach the summary even when the request succeeds', asyn
 
 test('f50HealthLayers classifies provider snapshots into problems', () => {
   const { layers } = vm.runInNewContext(
-    slice('function f50HealthLayers(', 'const F50_TRUSTED_SERVICE_HASHES') + '\n({layers: f50HealthLayers})', {});
+    declarations(source, 'f50HealthLayers') + '\n({layers: f50HealthLayers})', {});
   // 数组来自另一个 VM realm，比较前先复制到本 realm。
   const problems = (input) => [...(layers(input).providerProblems || [])];
   assert.deepEqual(problems({ provider: { success: false } }), ['节点来源读取失败']);

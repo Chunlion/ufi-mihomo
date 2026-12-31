@@ -6,10 +6,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.resolve(__dirname, '../..', '猫猫TProxy.js'), 'utf8');
-const { readSourceRange } = require('../../scripts/source_sections');
-function slice(start, end) {
-  return readSourceRange(source, 'all_plugin', start, end);
-}
+const { declarations, assignment } = require('./plugin_source');
+const snapshotState = declarations(source,
+  'statusSnapshotCache statusSnapshotPromise statusSnapshotGeneration zashboardPanelUrl panelLoadPromise invalidateStatusSnapshot');
+
 function deferred() {
   let resolve;
   const promise = new Promise(done => { resolve = done; });
@@ -24,7 +24,7 @@ test('dialog sizing expands the host wrapper and respects a narrow parent', () =
   ]) {
     const el = { style: {}, parentElement: { clientWidth: parentWidth } };
     const target = { nodeType: 1, style: {}, classList: { add() {} } };
-    const fit = vm.runInNewContext(slice('  const fitDialogWidth =', '  const askConfirm =') + '\nfitDialogWidth', {
+    const fit = vm.runInNewContext(declarations(source, 'fitDialogWidth') + 'fitDialogWidth', {
       document: { documentElement: { clientWidth: viewport } },
     });
     fit(el, target, maximum);
@@ -36,7 +36,7 @@ test('dialog sizing expands the host wrapper and respects a narrow parent', () =
 test('UFI toast sizing uses the page width instead of its shrinking toast container', () => {
   const el = { style: {}, parentElement: { id: 'toastContainer', clientWidth: 40, parentElement: { clientWidth: 1280 } } };
   const target = { nodeType: 1, style: {}, classList: { add() {} } };
-  const fit = vm.runInNewContext(slice('  const fitDialogWidth =', '  const askConfirm =') + '\nfitDialogWidth', {
+  const fit = vm.runInNewContext(declarations(source, 'fitDialogWidth') + 'fitDialogWidth', {
     document: { documentElement: { clientWidth: 1280 } },
   });
   fit(el, target, 960);
@@ -47,8 +47,8 @@ test('panel settings open without subscription backend checks and retain access 
   for (const allowed of [true, false]) {
     let accessChecks = 0, opened = 0;
     const button = { classList: { add() {} } };
-    const click = vm.runInNewContext(slice('  const createActionButton =', '  const btn_enabled =')
-      + slice('    const controllerSettingsBtn =', '    const boot_on =')
+    const click = vm.runInNewContext(declarations(source, 'createActionButton controllerSettingsBtn')
+      + assignment(source, 'controllerSettingsBtn.onclick')
       + '\ncontrollerSettingsBtn.onclick', {
       document: { createElement: () => button },
       ensureAdvanced: async () => { accessChecks++; return allowed; },
@@ -67,7 +67,7 @@ test('read-only settings retain access checks without requiring the subscription
     for (const backendReady of [true, false]) {
       for (const readOnly of [true, false]) {
         let accessChecks = 0, backendChecks = 0;
-        const ready = vm.runInNewContext(slice('  const ensureInstalled =', '  const buildOwnedCoreFunctions =')
+        const ready = vm.runInNewContext(declarations(source, 'ensureInstalled ensureReady')
           + '\nensureReady', {
           ensureAdvanced: async () => { accessChecks++; return allowed; },
           ensureCompatBackend: async () => { backendChecks++; return backendReady; },
@@ -81,7 +81,7 @@ test('read-only settings retain access checks without requiring the subscription
 });
 
 test('dashboard defaults preserve custom fields and explicit false values', () => {
-  const apply = vm.runInNewContext(slice('  const applyManagedDashboardFields =', '  const applyRequiredF50Fields =') + 'applyManagedDashboardFields', {
+  const apply = vm.runInNewContext(declarations(source, 'applyManagedDashboardFields') + 'applyManagedDashboardFields', {
     assertYamlRootMap() {}, ZASHBOARD_UI_DIR: 'WebUI/zashboard', ZASHBOARD_UI_URL: 'https://example.test/default.zip',
   });
   const custom = { 'external-ui': 'WebUI/custom', 'external-ui-url': 'https://example.test/custom.zip', 'unified-delay': false };
@@ -99,7 +99,7 @@ test('opening a custom dashboard skips Zashboard file repair', async () => {
     { 'external-ui': 'WebUI/custom', 'external-ui-url': 'https://example.test/custom.zip' },
     { 'external-ui': 'WebUI/zashboard', 'external-ui-url': 'https://example.test/custom.zip' },
   ]) {
-    const ready = vm.runInNewContext(slice('  let zashboardGuardPromise =', '  const buildProviderUpdateResult =') + 'ensureZashboardPanelReady', {
+    const ready = vm.runInNewContext(declarations(source, 'zashboardGuardPromise ensureZashboardPanelReady') + 'ensureZashboardPanelReady', {
       probeZashboardGuard: async () => false,
       readYamlObject: async () => ({ ok: true, value: config }),
       cloneJsonValue: value => JSON.parse(JSON.stringify(value)),
@@ -119,11 +119,9 @@ function harness({ guard = async () => ({ ok: true }), info = async () => ({ por
   const windows = [], toasts = [];
   let checks = 0, clock = 0;
   const open = {};
-  const api = vm.runInNewContext(slice('  let statusSnapshotCache =', '  function shouldShowOperationProgress(')
-    + slice('  function invalidateStatusSnapshot()', '  // One read-only device request')
-    + source.match(/  const invalidateControllerInfo = \(\) => \{[\s\S]*?\n  \};/)[0]
-    + slice('  const buildPanelUrl =', '  function renderRuntimeStatus(')
-    + slice('    open.onclick = async () => {', '    const controllerSettingsBtn =')
+  const api = vm.runInNewContext(snapshotState
+    + declarations(source, 'invalidateControllerInfo buildPanelUrl')
+    + assignment(source, 'open.onclick')
     + '\n({build:buildPanelUrl, open:open.onclick, statusChanged:invalidateStatusSnapshot, controllerChanged:invalidateControllerInfo, cached:()=>zashboardPanelUrl})', {
       open, F50_PORTS: { controller: 7788 }, Date: { now: () => ++clock },
       console: { error() {} }, safeTextToHtml: String,
@@ -265,8 +263,7 @@ test('read-only panel checks remain available after a mutation was cancelled', a
     },
     runShellWithRoot: async () => { throw new Error('mutation cancelled'); },
   };
-  const api = vm.runInNewContext(slice('  const callMihomoApi =', '  const flushMihomoRuntimeCaches =')
-    + slice('  const probeZashboardGuard =', '  let zashboardGuardPromise =')
+  const api = vm.runInNewContext(declarations(source, 'callMihomoApi probeZashboardGuard')
     + '\n({probe:probeZashboardGuard,call:callMihomoApi})', sandbox);
   assert.equal(await api.probe(), true);
   assert.equal(reads, 2);
@@ -289,9 +286,7 @@ test('status snapshot generation churn is bounded', async () => {
   let bump = null;
   let calls = 0;
   const api = vm.runInNewContext(
-    slice('  let statusSnapshotCache =', '  function shouldShowOperationProgress(')
-      + slice('  function invalidateStatusSnapshot()', '  // One read-only device request')
-      + slice('  async function readStatusSnapshot', '  function validateSubscriptionMode')
+    snapshotState + declarations(source, 'readStatusSnapshot')
       + '\n({read:readStatusSnapshot,bump:invalidateStatusSnapshot})',
     {
       buildStatusSnapshotCommand: () => 'snapshot',

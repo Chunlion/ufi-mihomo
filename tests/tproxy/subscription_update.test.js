@@ -9,15 +9,10 @@ const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 
 const source = fs.readFileSync(path.resolve(__dirname, '..', '..', process.env.F50_PLUGIN || '猫猫TProxy.js'), 'utf8');
-const { readSourceRange, readDelimitedRange } = require('../../scripts/source_sections');
-const slice = (start, end, text = source) => {
-  return text.includes('// @f50-section:start all_plugin')
-    ? readSourceRange(text, 'all_plugin', start, end)
-    : readDelimitedRange(text, start, end, 'fixture');
-};
-const updateFunction = slice('const updateSubProviders = async', 'const readCurrentSubSources = async');
-const clickHandler = slice('const runCriticalButtonOperation', 'let advancedAccessCache')
-  + slice('updateSubBtn.onclick = async', 'const applySavedOverrides = async');
+const { declarations, assignment, serviceCode } = require('./plugin_source');
+const updateFunction = declarations(source, 'updateSubProviders');
+const clickHandler = declarations(source, 'runCriticalButtonOperation')
+  + assignment(source, 'updateSubBtn.onclick');
 
 for (const configSource of ['uploaded_config', 'subscription_original']) {
   for (const saved of [true, false]) {
@@ -87,9 +82,8 @@ test('uploaded config in template mode only refreshes its providers', async () =
   assert.equal(refreshed, true);
 });
 
-const configApi = vm.runInNewContext(`${slice('const F50_PORTS', 'const F50_ORIGINAL_MANAGED_KEYS')}
-  ${slice('const F50_ORIGINAL_MANAGED_KEYS', 'let f50BackendReady')}
-  ${slice('function createPrivateRouteLogic()', '// SPDX-License-Identifier: AGPL-3.0-or-later')}
+const configApi = vm.runInNewContext(`${serviceCode(source)}
+  ${declarations(source, 'createPrivateRouteLogic')}
   ({ runtime: createPrivateRouteLogic().runtime, profiles: F50_FIXED_PROFILES, delta: PROFILE_DELTA,
      functions: buildF50OriginalConfigFunctions, install: ensureOriginalSubscriptionService,
      panelCheck: typeof buildF50PanelConfigCheck === 'function' ? buildF50PanelConfigCheck() : null })`, {
@@ -131,7 +125,7 @@ function airportApi(overrides = {}) {
     createToast() {}, safeTextToHtml: value => value,
     ...overrides,
   };
-  return vm.runInNewContext(slice('const updateAirportDnsTemplate =', 'const readRuleOverrideConfig =') +
+  return vm.runInNewContext(declarations(source, 'updateAirportDnsTemplate readAirportDnsTemplate saveAirportDnsPolicy extractAirportDnsPolicy parseAirportDnsText') +
     '\n({update:updateAirportDnsTemplate,extract:extractAirportDnsPolicy,save:saveAirportDnsPolicy,parse:parseAirportDnsText,read:readAirportDnsTemplate})', context);
 }
 const airportPolicy = {
@@ -154,7 +148,7 @@ function airportDialogHarness(initialPolicy = {}, runtimePolicy = airportPolicy)
   });
   const element = () => ({ value: '', textContent: '', style: {}, children: [],
     append(...items) { this.children.push(...items); }, appendChild(item) { this.children.push(item); } });
-  const open = vm.runInNewContext(slice('const showAirportDnsDialog = async', 'const templateOverrideBtn =') + '\nshowAirportDnsDialog', {
+  const open = vm.runInNewContext(declarations(source, 'showAirportDnsDialog') + '\nshowAirportDnsDialog', {
     CLASH_CONFIG: '/data/clash/Proxy/config.yaml', readAirportDnsTemplate: api.read, readYamlObject: read,
     isPlainYamlObject: value => value !== null && typeof value === 'object' && !Array.isArray(value),
     updateAirportDnsTemplate: api.update, extractAirportDnsPolicy: api.extract, saveAirportDnsPolicy: api.save,
@@ -307,7 +301,7 @@ for (const [statusCode, detail, expected] of [
   [0, 'dial tcp: i/o timeout', /下载超时/],
 ]) test(`local subscription failure ${statusCode} has a readable message and cleans its request`, async () => {
   const cleaned = [];
-  const download = vm.runInNewContext(slice('const formatSubscriptionDownloadError =', 'const mergeLocalConversionReloadResult =') + 'convertSubscriptionsLocally', {
+  const download = vm.runInNewContext(declarations(source, 'formatSubscriptionDownloadError convertSubscriptionsLocally') + 'convertSubscriptionsLocally', {
     normalizeSubSourceList: value => value, validateLocalSubscriptionUrl: () => ({ ok: true }),
     ensureCompatBackend: async () => true, loadProviderUserAgent: async () => 'clash.meta',
     loadSubscriptionPreferences: async () => null,
@@ -327,7 +321,7 @@ for (const [statusCode, detail, expected] of [
 });
 test('local subscription transport exceptions report an unconfirmed result', async () => {
   let cleaned = false;
-  const download = vm.runInNewContext(slice('const formatSubscriptionDownloadError =', 'const mergeLocalConversionReloadResult =') + 'convertSubscriptionsLocally', {
+  const download = vm.runInNewContext(declarations(source, 'formatSubscriptionDownloadError convertSubscriptionsLocally') + 'convertSubscriptionsLocally', {
     normalizeSubSourceList: value => value, validateLocalSubscriptionUrl: () => ({ ok: true }),
     ensureCompatBackend: async () => true, loadProviderUserAgent: async () => 'clash.meta',
     loadSubscriptionPreferences: async () => null,
@@ -408,7 +402,7 @@ test('policy reapplication synchronizes core mode and stops on API failure', asy
       sanitizeSubscriptionSecrets: (value) => value, safeTextToHtml: (value) => value,
       createToast() {},
     };
-    const apply = vm.runInNewContext(`${slice('const reapplyPolicyRulesSilent = async', 'const readClientListText = async')} reapplyPolicyRulesSilent`, sandbox);
+    const apply = vm.runInNewContext(`${declarations(source, 'reapplyPolicyRulesSilent')} reapplyPolicyRulesSilent`, sandbox);
     assert.equal(await apply(), success);
     const patch = ['/configs', 'PATCH', { mode: String(configuredMode || 'rule').toLowerCase() }];
     assert.deepEqual(calls, success ? [patch, 'policy'] : [patch]);
@@ -418,7 +412,7 @@ test('policy reapplication synchronizes core mode and stops on API failure', asy
 
 test('policy reapplication stops when the saved mode cannot be read', async () => {
   const operation = {};
-  const apply = vm.runInNewContext(`${slice('const reapplyPolicyRulesSilent = async', 'const readClientListText = async')} reapplyPolicyRulesSilent`, {
+  const apply = vm.runInNewContext(`${declarations(source, 'reapplyPolicyRulesSilent')} reapplyPolicyRulesSilent`, {
     ensurePolicyToolsScript: async () => true, CLASH_CONFIG: 'config.yaml',
     readYamlObject: async () => ({ ok: false, message: 'config unreadable' }),
     callMihomoApi: async () => assert.fail('must not change mode without config'),
@@ -434,7 +428,7 @@ test('config save reports corrected capture keys only after a successful write',
   for (const writeOK of [true, false]) {
     const toasts = [];
     const config = { dns: { listen: '127.0.0.1:5353' }, mode: 'global' };
-    const sanitize = vm.runInNewContext(`${slice('  const sanitizeConfigForTProxy = async', '  const btn_enabled =')} sanitizeConfigForTProxy`, {
+    const sanitize = vm.runInNewContext(`${declarations(source, 'sanitizeConfigForTProxy createActionButton')} sanitizeConfigForTProxy`, {
       kprReadOptions: async () => ({ traffic_mode: 'tproxy', ipv6: 'off' }),
       runShellWithRoot: async () => ({ success: true, content: 'config_source=uploaded_config' }),
       CLASH_CONFIG_SOURCE_FILE: 'source.conf', CLASH_CONFIG: 'config.yaml', F50_PORTS: { tproxy: 7895 },
@@ -475,7 +469,7 @@ test('panel guard detects runtime delay settings that differ from the saved conf
         return { success: true, responseText: JSON.stringify({ 'unified-delay': live }) };
       },
     };
-    const probe = vm.runInNewContext(`${slice('const probeZashboardGuard = async', 'let zashboardGuardPromise')} probeZashboardGuard`, sandbox);
+    const probe = vm.runInNewContext(`${declarations(source, 'probeZashboardGuard')} probeZashboardGuard`, sandbox);
     assert.equal(await probe(), expected);
   }
 });
@@ -509,7 +503,7 @@ test('first original config write and later network changes select preservation'
     CLASH_CONFIG: 'config.yaml',
     kprBaseWriteYamlObjectAtomic: async (target, value) => ({ ok: true, value }),
   };
-  vm.runInNewContext(`${slice('async function kprShapeRuntimeConfig', 'async function kprVerifySelection')}
+  vm.runInNewContext(`${declarations(source, 'kprShapeRuntimeConfig writeYamlObjectAtomic')}
     this.write = writeYamlObjectAtomic; this.shape = kprShapeRuntimeConfig;`, sandbox);
   await sandbox.write('config.yaml', originalConfig, { configSource: 'subscription_original' });
   const options = { traffic_mode: 'tun', tun_stack: 'auto' };
@@ -530,7 +524,7 @@ test('YAML validation rejects duplicate mapping keys', { skip: !yq }, () => {
   }
 });
 test('restored config validation failures include the core reason in diagnostics', () => {
-  const diagnostic = vm.runInNewContext(`${slice('const F50_DIAGNOSTIC_LABELS', 'function f50Error')}\nf50Diagnostic`, {
+  const diagnostic = vm.runInNewContext(`${declarations(source, 'F50_DIAGNOSTIC_LABELS F50_CURL_ERRORS f50Diagnostic')}\nf50Diagnostic`, {
     sanitizeSubscriptionSecrets: (value) => String(value),
   });
   const markers = 'F50_ERROR=original_config_invalid\nSTART_SERVICE_RC=0\nF50_START_CODE=service_failed\nF50_START_OK=0';
@@ -570,9 +564,8 @@ test('service preserves original YAML after controller preparation and reloads i
       .replace('  "$yq" eval -P -o=yaml -I=2 ', '  "$yq" eval ')
       .replace(/    \(select\(strenv\(F50_CONFIG_SOURCE\).*\n/, '    ."unified-delay" = true |\n');
     const service = write('Scripts/Clash.Service', originalWrapper);
-    const installer = vm.runInNewContext(`${slice('const F50_PORTS', 'const F50_ORIGINAL_MANAGED_KEYS')}
-      ${slice('const F50_ORIGINAL_MANAGED_KEYS', 'let f50BackendReady')}
-      ${slice('function buildF50NetworkCompatHelpers()', 'function buildF50InspectHelpers()')}
+    const installer = vm.runInNewContext(`${serviceCode(source)}
+      ${declarations(source, 'buildF50NetworkCompatHelpers buildF50Tun6CompatFunctions buildF50Ipv6DnsCompatFunctions buildF50TableProbe buildF50NatProbe')}
       ensureOriginalSubscriptionService`, {
       PROFILE_DELTA: configApi.delta,
       F50_MIPS_MIN_VERSION: '1.19.31',

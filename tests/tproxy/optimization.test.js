@@ -1,7 +1,8 @@
 'use strict';
 
 const test = require('node:test');
-const { fs, path, vm, assert, source, original, slice, run, shell, syntax, shellApi,
+const { profileCode } = require('./plugin_source');
+const { fs, path, vm, assert, source, original, code, run, shell, syntax, shellApi,
   subscriptionApi, plain, quote, temp, write } = require('./optimization_harness');
 const api = shellApi();
 const baseline = shellApi(original);
@@ -21,7 +22,7 @@ test('single-file JS and generated operation scripts are syntactically valid', (
 
 for (const profile of ['tproxy4', 'tproxy6', 'tun4', 'tun6', 'off4', 'off6']) {
   test(`${profile}: complete configuration equals original`, () => {
-    const profiles = text => run(slice('const F50_ZASHBOARD_UI_URL', 'const F50_COMPAT_VERSION', text) + 'F50_FIXED_PROFILES');
+    const profiles = text => run(profileCode(text) + 'F50_FIXED_PROFILES');
     assert.deepEqual(plain(profiles(source)[profile]), plain(profiles(original)[profile]));
   });
 }
@@ -59,7 +60,7 @@ printf '%s\\n' "$F50_START_DETAIL"
 }
 
 test('mode normalization, provider names, User-Agent and disabled sources retain their data', () => {
-  const sub = subscriptionApi(slice('const buildManagedProxyProviders', 'const buildManagedRuleProviders')
+  const sub = subscriptionApi(code('buildManagedProxyProviders')
     + '({normalizeSubConvertModeValue,parseSubConvertModeFromText,buildSubUrlsFileText,parseStoredSubSourcesFromText,buildManagedProxyProviders})',
     { currentProviderUserAgent: 'custom-agent' });
   for (const mode of ['provider', 'local', ' PROVIDER ', ' LOCAL ', '', 'invalid'])
@@ -131,8 +132,8 @@ test('curl selection falls back when a bundled executable cannot run', () => {
     const broken = write(files, 'curl', '#!/bin/sh\nexit 126\n');
     const fallback = write(bin, 'curl', '#!/bin/sh\necho "curl compatible"\n');
     fs.chmodSync(broken, 0o755); fs.chmodSync(fallback, 0o755);
-    const locator = run(slice('function buildF50CurlLocator()', 'function buildF50ServiceCurlPatchScript') + 'buildF50CurlLocator');
-    const command = run(slice('const getCurlBinCmd', 'const getCorePid') + 'getCurlBinCmd', {
+    const locator = run(code('buildF50CurlLocator') + 'buildF50CurlLocator');
+    const command = run(code('getCurlBinCmd') + 'getCurlBinCmd', {
       shellQuote: quote, F50_FILES_DIR: files, KANO_INSTALL_TOOLBOX_BIN: tools,
       buildF50CurlLocator: () => locator().replace('/data/data/com.minikano.f50_sms/files/curl', quote(broken))
         .replace('/data/kano_tproxy_tools/bin/curl', quote(path.join(tools, 'curl'))),
@@ -172,7 +173,7 @@ test('YAML reads check parsing and detect replaced, missing or invalid component
     const bin = write(dir, 'Tools/yq_linux_arm64', script);
     fs.chmodSync(bin, 0o755);
     let calls = 0;
-    const read = run(slice('const yqExecutableCheckCmd', 'const yamlHasGeneratedMarker') + 'readYamlObject', {
+    const read = run(code('yqExecutableCheckCmd yqMergeAnchorFlag yqMergeAnchorFlagCmd readYamlObject') + 'readYamlObject', {
       CLASH_DIR: dir.replace(/\\/g, '/'), YAML_BRIDGE_MAX_BYTES: 32, shellQuote: quote,
       ensureCompatBackend: async () => true, prepareYqRuntimeCmd: () => `KANO_YQ_TMP=${quote(dir)}`,
       buildF50ShellBase: api.base,

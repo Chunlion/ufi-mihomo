@@ -2,7 +2,8 @@
 
 const test = require('node:test');
 const { File } = require('node:buffer');
-const { fs, path, assert, slice, run, shell, shellApi, quote, temp, write, plain } = require('./optimization_harness');
+const { profileCode, controlledCode, providerCode, yamlCode, yamlReaderCode, managedCode } = require('./plugin_source');
+const { fs, path, assert, code, source, run, shell, shellApi, quote, temp, write, plain } = require('./optimization_harness');
 const yq = process.env.F50_TEST_YQ;
 const templates = process.env.F50_TEMPLATE_REPO;
 
@@ -23,18 +24,15 @@ test('real template persists through preparation, repeated saves, source changes
     return { success: result.status === 0, content: result.stdout + result.stderr };
   };
   const api = run(
-    slice('const F50_ZASHBOARD_UI_URL', 'function buildF50EmergencyScript')
-    + slice('function buildF50ConfigTransactionFunctions', 'function f50HealthLayers')
-    + slice('function createPrivateRouteLogic()', '// SPDX-License-Identifier: AGPL-3.0-or-later')
+    profileCode(source) + controlledCode(source)
+    + code('buildF50ConfigTransactionFunctions buildF50GistFence buildF50YamlCommitBody f50AssertSafeJsonNumbers createPrivateRouteLogic')
     + '\nconst KPR = createPrivateRouteLogic();\n'
-    + slice('async function kprShapeRuntimeConfig', 'async function kprVerifySelection')
-    + slice('const providerNameFor', 'const normalizeSubRuleModeValue')
-    + slice('const readConfigSource', 'const normalizeSubConvertModeValue')
-    + slice('const yamlScalar =', 'const ensurePolicyStorage')
-    + slice('const buildManagedProxyProviders', 'const updateAirportDnsTemplate')
-    + slice('const ensureTemplateForF50', 'const RULE_OVERRIDE_TYPES')
-    + slice('const prepareTemplateFromBase', 'const applyJsOverrideToTemplate')
-    + slice('const writeRuntimeConfigFromTemplate', 'const inspectTemplateNodeSources')
+    + code('kprShapeRuntimeConfig writeYamlObjectAtomic')
+    + providerCode(source) + code('readConfigSource')
+    + yamlCode(source) + yamlReaderCode(source)
+    + code('yamlHasGeneratedMarker stageTextBesideTarget commitStagedYaml kprBaseWriteYamlObjectAtomic')
+    + managedCode(source)
+    + code('buildF50TemplateObject ensureTemplateForF50 prepareTemplateFromBase writeRuntimeConfigFromTemplate')
     + '\n({ read:readYamlObject, prepare:prepareTemplateFromBase, apply:writeRuntimeConfigFromTemplate, write:writeYamlObjectAtomic, dump:dumpConfigYaml })', {
       File, TextEncoder, console, CLASH_DIR: dir, CLASH_CONFIG: config, CLASH_TEMPLATE: template,
       CLASH_TEMPLATE_BASE: base, CLASH_CONFIG_SOURCE_FILE: sourceFile,

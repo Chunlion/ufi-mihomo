@@ -8,4 +8,6 @@
 ## 功能索引与发行
 
 - 开发与 AI 审查先读 [docs/FUNCTION_INDEX.md](docs/FUNCTION_INDEX.md)，定位可读源码；功能入口、持久状态或定向测试改变时更新索引。
-- 主插件改动以可读的 `猫猫TProxy.js` 为准，用 `node scripts/compact_plugin.js --release` 生成压缩发行文件，经回归检查后发布为 `TProxy.js`；不提交 `dist/` 或以压缩文件覆盖源码。
+- 编辑 `src/plugin/`，装配顺序见 `src/plugin/index.js`。Gist 片段直接维护在 `gist-sync/plugin-gist.js` 和 `gist-sync/ui-gist.js`。
+- 运行 `node scripts/build_plugin.js` 生成根目录可读合并版 `猫猫TProxy.js`，随源码一同提交。`node scripts/build_plugin.js --check` 只检查两者是否一致。
+- 用 `node scripts/compact_plugin.js --release` 生成压缩发行文件，回归通过后发布为 `TProxy.js`。不提交 `dist/`，不用压缩文件覆盖源码。

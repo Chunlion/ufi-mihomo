@@ -11,10 +11,10 @@
 
   // @include shell/transaction.js
 
-  // @include core-legacy.js#health
+  // @include core/diagnostics.js#health
 
   // @include shell/service-patch.js
-  // @include core-legacy.js#diagnostics
+  // @include core/diagnostics.js#diagnostics
   // @include shell/install.js#start
   // @include shell/recovery.js#uninstall
 
@@ -28,16 +28,16 @@
   // @include ui/install.js
 
 
-  // @include core-legacy.js#routing
+  // @include core/private-route.js
 
 
 
 
   // @include ui/progress.js
 
-  // @include core-legacy.js#subscription-mode
+  // @include core/subscription-sources.js#mode
   // @include shell/recovery.js#stages
-  // @include core-legacy.js#paths
+  // @include core/device.js#paths
 
   // @f50-section:start gist_plugin_core
   // @include ../../gist-sync/plugin-gist.js
@@ -45,13 +45,41 @@
 // @f50-section:end gist_plugin_core
   // @include shell/lease.js#receipts
 
-  // @include core-legacy.js#file-helpers
+  // @include core/files.js
 
 
   // @include shell/boot.js
 
   // @include shell/preflight.js#download
-  // @include core-legacy.js#config
+  // @include core/operations.js#commands
+
+  // @include core/subscription-sources.js#user-agent
+
+  // @include core/device.js#helpers
+
+  // @include core/subscription-sources.js#sources
+
+  // @include core/file-transaction.js
+
+  
+
+  // @include core/template.js#sources
+
+  // @include core/overrides.js#rules
+
+
+  // @include core/yaml.js
+
+
+  // @include core/template.js#managed
+
+
+  // @include core/overrides.js#dns-and-script
+
+  // @include core/runtime-config.js#template
+
+
+  // @include core/device.js#controller
 
   // @include ui/controller.js
 
@@ -60,7 +88,7 @@
 
 
 
-  // @include core-legacy.js#providers
+  // @include core/provider-updates.js
 
   // @include ui/panel.js#status
 
@@ -77,13 +105,17 @@
 
   // @include shell/recovery.js#rescue
 
-  // @include core-legacy.js#rollback
+  // @include core/rollback.js
 
   // @include ui/settings-diagnostics.js
 
 
 
-  // @include core-legacy.js#runtime
+  // @include core/runtime-config.js#sanitize
+
+
+
+  // @include core/operations.js#install
 
 
   // @include ui/policy-helpers.js
@@ -91,14 +123,16 @@
   // @include ui/policy-dialog.js
 
 
-  // @include core-legacy.js#backup
+  // @include core/operations.js#service
+
+  // @include core/backup.js
 
   (async () => {
     // @include ui/panel-bootstrap.js
 
     // @include ui/maintenance.js
 
-    // @include core-legacy.js#legacy-sources
+    // @include core/legacy-sources.js
 
     // @include ui/subscription-check.js
 

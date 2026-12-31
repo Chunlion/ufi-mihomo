@@ -13,7 +13,11 @@
 | [shell/network.js](../src/plugin/shell/network.js)、[service-patch.js](../src/plugin/shell/service-patch.js)、[tun6.js](../src/plugin/shell/tun6.js)、[ipv6-dns.js](../src/plugin/shell/ipv6-dns.js) | 网络归属清理、Service 与 curl 补丁、TUN 回程和 DNS 监控 |
 | [ui/](../src/plugin/ui/) | `panel-bootstrap` 的样式与面板挂载，`panel`、`dialogs`、`settings-diagnostics` 的状态和交互，`policy-dialog` 的网络设置，`settings` 的订阅保存，`subscriptions` 的订阅编辑 |
 | [Gist 逻辑](../gist-sync/plugin-gist.js) 和 [Gist 界面](../gist-sync/ui-gist.js) | 装配器与独立 Gist 测试直接读取同一份源码 |
-| [core-legacy.js](../src/plugin/core-legacy.js) | 私网路由、配置和模板处理、Provider、备份与回滚 |
+| [core/](../src/plugin/core/) | `device` 的设备路径和控制器访问，`diagnostics` 的健康检查与诊断，`operations` 的安装和服务操作，`files` 的文件管理 |
+| [private-route.js](../src/plugin/core/private-route.js) | 私网路由配置、应用和恢复 |
+| [template.js](../src/plugin/core/template.js)、[yaml.js](../src/plugin/core/yaml.js)、[overrides.js](../src/plugin/core/overrides.js)、[runtime-config.js](../src/plugin/core/runtime-config.js) | 模板构造、YAML 处理、规则与 DNS 覆写、运行配置生成和清理 |
+| [subscription-sources.js](../src/plugin/core/subscription-sources.js)、[provider-updates.js](../src/plugin/core/provider-updates.js)、[legacy-sources.js](../src/plugin/core/legacy-sources.js) | 订阅模式、请求头和来源管理，Provider 更新与旧订阅来源迁移 |
+| [file-transaction.js](../src/plugin/core/file-transaction.js)、[rollback.js](../src/plugin/core/rollback.js)、[backup.js](../src/plugin/core/backup.js) | 文件快照与事务、配置回滚、备份包导入和导出 |
 
 定向测试位于 [tests/tproxy](../tests/tproxy)。
 

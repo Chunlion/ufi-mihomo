@@ -140,13 +140,13 @@ def sync(site, source):
 
     if gitcode and current:
         # One-time recovery for v1: two same-name PUTs left the old asset unchanged.
-        previous = 'sha256:9953119c47b5b25e68de2709c6320da22fbbc7d0790d0eaadf4238ec1570e7c1'
-        if (expected != 'sha256:7624410ab181d4642af8311a0d5c506deb8ca350fd838b2a6e02683dd0dcdbde'
-                or current['id'] != 490998 or current.get('digest') != previous
+        previous = 'sha256:7624410ab181d4642af8311a0d5c506deb8ca350fd838b2a6e02683dd0dcdbde'
+        if (expected != 'sha256:0534585bb97bc0527fb2807dcbe3dab60a2d089f3bdbe714ca176d0517f81389'
+                or current['id'] != 518753 or current.get('digest') != previous
                 or digest(old) != previous or sum(a['name'] == NAME for a in assets) != 1):
             raise RuntimeError('unexpected GitCode attachment or backup; nothing removed')
         try:
-            request('remove verified previous ZIP', 'DELETE', files + '/490998', params=auth)
+            request('remove verified previous ZIP', 'DELETE', files + '/518753', params=auth)
             sync_gitcode(api, files, auth, None, data, expected)
         except Exception:
             state = request('check GitCode before restoring', 'GET', api + '/tags/v1', params=auth).json()

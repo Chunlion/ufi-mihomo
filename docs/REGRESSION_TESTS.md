@@ -13,8 +13,11 @@
 
 ```text
 node tests/tproxy/run_tests.js
+node --test tests/tproxy/plugin_source.test.js
 node --test --test-concurrency=1 tests/tproxy/<相关文件>.test.js
 ```
+
+VM 回归使用仓库开发依赖 Acorn。新增用例优先运行完整脚本或复用已有注释哨兵。需要隔离初始化逻辑时，用 [plugin_source.js](../tests/tproxy/plugin_source.js) 的 `declarations(source, '函数名 常量名')` 或 `assignment(source, '按钮名.onclick')` 提取完整语句。符号缺失或重名会报错。旧版对照测试传入原始基线文本，避免误用当前实现。Gist 界面另可运行 `node tests/gist-sync/rc3-ui.js` 和 `node tests/gist-sync/ui-logic.js`。
 
 `<相关文件>` 是待替换的测试文件名，不是可直接执行的路径。汇总回归入口是：
 

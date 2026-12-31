@@ -1,11 +1,11 @@
 'use strict';
 const test = require('node:test');
-const { vm, assert, source, slice, subscriptionApi } = require('./optimization_harness');
+const { vm, assert, code, subscriptionApi } = require('./optimization_harness');
 
 test('all four action groups retain independent open and closed states', () => {
   const storage = new Map();
   const document = { createElement: () => ({ open: false, classList: { add() {} }, appendChild() {}, addEventListener(name, fn) { this[name] = fn; } }) };
-  const create = () => vm.runInNewContext(slice('const appendActionGroup =', "appendActionGroup('核心与面板'") + 'appendActionGroup', {
+  const create = () => vm.runInNewContext(code('appendActionGroup hasSavedGroupState') + 'appendActionGroup', {
     document, mmBox: { appendChild() {} }, localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
   });
   const titles = ['核心与面板', '订阅与配置', '网络与诊断', '组件与维护'];
@@ -16,7 +16,7 @@ test('all four action groups retain independent open and closed states', () => {
 });
 
 test('unavailable browser storage does not block action groups', () => {
-  const append = vm.runInNewContext(slice('const appendActionGroup =', "appendActionGroup('核心与面板'") + 'appendActionGroup', {
+  const append = vm.runInNewContext(code('appendActionGroup hasSavedGroupState') + 'appendActionGroup', {
     document: { createElement: () => ({ classList: { add() {} }, appendChild() {}, addEventListener() {} }) },
     mmBox: { appendChild() {} }, localStorage: { getItem() { throw Error('blocked'); } },
   });
@@ -24,7 +24,7 @@ test('unavailable browser storage does not block action groups', () => {
 });
 
 test('configured intervals and disabled automatic updates reach generated HTTP providers', () => {
-  const build = auto => subscriptionApi(slice('const buildManagedProxyProviders', 'const buildManagedRuleProviders')
+  const build = auto => subscriptionApi(code('buildManagedProxyProviders')
     + `subscriptionPreferences={configured:true,auto:${auto},intervalHours:6};buildManagedProxyProviders`, { currentProviderUserAgent: 'test' });
   assert.equal(build(true)([{ url: 'https://example.com/sub' }]).Provider1.interval, 21600);
   assert.equal(build(false)([{ url: 'https://example.com/sub' }]).Provider1.interval, 0);
@@ -74,8 +74,7 @@ test('missing subscription caches return an empty node list and unreadable confi
 
 test('rescue local downloads use the device lease and preserve the fetch result contract', async () => {
   const calls = [], toasts = [];
-  const convert = subscriptionApi(slice('const buildProviderUpdateResult', 'const mapWithConcurrency')
-    + slice('const formatSubscriptionDownloadError', 'const mergeLocalConversionReloadResult') + 'convertSubscriptionsLocally', {
+  const convert = subscriptionApi(code('buildProviderUpdateResult formatSubscriptionDownloadError convertSubscriptionsLocally') + 'convertSubscriptionsLocally', {
     validateLocalSubscriptionUrl: () => ({ ok: true }), ensureCompatBackend: async () => true,
     createRandomString: () => 'fixture', stageTextBesideTarget: async () => ({ ok: true, stagePath: '/staged/request.json' }),
     loadProviderUserAgent: async () => 'FixtureAgent', createToast: (message, color) => toasts.push([message, color]),

@@ -8,7 +8,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { readSourceRange, readSourceSection } = require('../../scripts/source_sections');
+const { readSourceSection } = require('../../scripts/source_sections');
+const { shellFunction } = require('./plugin_source');
 const source = fs.readFileSync(path.resolve(__dirname, '../..', '猫猫TProxy.js'), 'utf8');
 
 const canRunSh = (() => {
@@ -22,10 +23,10 @@ const canRunSh = (() => {
 
 const copyBackupFile = () => {
   const block = readSourceSection(source, 'export_config_package');
-  const match = block.match(/        copy_backup_file\(\) \{[\s\S]*?        \$\{copyBackupFilesCmd\}/);
-  assert.ok(match, 'missing copy_backup_file markers');
+  const copy = shellFunction(block, 'copy_backup_file');
+  assert.ok(block.indexOf('${copyBackupFilesCmd}') > block.indexOf(copy), 'missing copy_backup_file markers');
   // 模板里的 JS 插值在设备端才求值，这里换成 no-op，只跑分支逻辑。
-  return match[0].split('\n')
+  return copy.split('\n')
     .map(line => (/\$\{shellQuote\(/.test(line) ? '            :' : line.replaceAll('\\\\', '\\'))).join('\n');
 };
 
@@ -94,7 +95,9 @@ test('fixed IPv6 SNAT mappings are copied when present, omitted when absent, and
   assert.equal(files.find(x => x.label === 'ipv6_snat_mappings.txt').optional, true);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f50-mappings-restore-'));
   try {
-    const functions = readSourceRange(source, 'restore_config_package', '        stage_restore_file() {', '        export F50_LIVE_CONFIG=').replaceAll('\\\\', '\\');
+    const restore = readSourceSection(source, 'restore_config_package');
+    const functions = ['stage_restore_file', 'commit_restore_file']
+      .map(name => shellFunction(restore, name)).join('\n').replaceAll('\\\\', '\\');
     const out = execFileSync('sh', ['-s'], {encoding: 'utf8', env: {...process.env, ROOT: dir}, input: `set -e
 STAGE="$ROOT/stage"; ROLLBACK_DIR="$ROOT/rollback"; mkdir -p "$STAGE" "$ROLLBACK_DIR"; dst="$ROOT/ipv6_snat_mappings.txt"
 printf old > "$dst"

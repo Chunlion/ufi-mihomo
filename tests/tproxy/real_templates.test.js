@@ -8,13 +8,13 @@ const os = require('node:os');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
+const { managedCode, yamlCode, yamlReaderCode, declarations, providerCode, serviceCode } = require('./plugin_source');
 
 const upstreamCommit = '982bf8104b123c4b9cb9f36431bd4acdb33191da';
 const repository = process.env.F50_TEMPLATE_REPO;
 const yq = process.env.F50_TEST_YQ;
 const pluginRoot = path.resolve(__dirname, '../..');
 const source = fs.readFileSync(path.resolve(pluginRoot, process.env.F50_PLUGIN || '猫猫TProxy.js'), 'utf8');
-const { readSourceRange } = require('../../scripts/source_sections');
 const quote = value => `'${String(value).replace(/'/g, `'"'"'`)}'`;
 const clone = value => JSON.parse(JSON.stringify(value));
 const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
@@ -44,9 +44,6 @@ const controlledTop = ['bind-address', 'allow-lan', 'external-controller', 'tpro
 const controlledTun = ['enable', 'device', 'auto-route', 'auto-redirect', 'strict-route', 'dns-hijack', 'stack'];
 const removedTop = ['external-ui-name', 'external-controller-tls', 'external-controller-unix', 'external-controller-pipe', 'interface-name', 'routing-mark'];
 
-function slice(start, end) {
-  return readSourceRange(source, 'all_plugin', start, end);
-}
 
 function differences(before, after, at = []) {
   if (equal(before, after)) return [];
@@ -89,12 +86,12 @@ function loadApi(directory) {
     return { success: result.status === 0, content: result.stdout + result.stderr };
   };
   return vm.runInNewContext(
-    slice('const F50_ZASHBOARD_UI_URL', 'let f50BackendReady')
-    + slice('function buildF50ShellBase()', 'function buildF50ProcessHelpers(')
-    + slice('function createPrivateRouteLogic()', '// SPDX-License-Identifier: AGPL-3.0-or-later')
-    + slice('const providerNameFor', 'const readConfigSource')
-    + slice('const yamlScalar', 'const stageTextBesideTarget')
-    + slice('const buildManagedProxyProviders', 'const buildF50TemplateObject')
+    serviceCode(source)
+    + declarations(source, 'buildF50ShellBase')
+    + declarations(source, 'createPrivateRouteLogic')
+    + providerCode(source) + declarations(source, 'normalizeSubRuleModeValue readCurrentSubRuleMode parseSubRuleModeFromText')
+    + yamlCode(source) + yamlReaderCode(source) + declarations(source, 'yamlHasGeneratedMarker')
+    + managedCode(source)
     + '\n({ read:readYamlObject, dump:dumpConfigYaml, shape:assertTemplateShapeForWrite, normalize:normalizeManagedTemplateObject, required:applyRequiredF50Fields,'
     + ' runtime:createPrivateRouteLogic().runtime, merge:f50DeepMerge, profiles:F50_FIXED_PROFILES, service:buildF50OriginalConfigFunctions })', {
       CLASH_DIR: directory,

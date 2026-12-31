@@ -1,10 +1,10 @@
 'use strict';
 const test=require('node:test');
-const {fs,assert,vm,slice,run,subscriptionApi,plain}=require('./optimization_harness');
+const {fs,assert,code,run,subscriptionApi,plain}=require('./optimization_harness');
 
 test('Gist refresh updates the airport links before the Gist link content',async()=>{
  const gist={settings:{revision:7}},calls=[];
- const fn=subscriptionApi(slice('const updateSubProviders = async','const readCurrentSubSources = async')+'updateSubProviders',{
+ const fn=subscriptionApi(code('updateSubProviders')+'updateSubProviders',{
   ensureCompatBackend:async()=>true,readConfigSource:async()=> 'uploaded_config',
   f50GistManaged:async()=>gist,
   f50GistUpdateSources:async(st,sources)=>{calls.push('gist');assert.equal(st,gist);
@@ -21,7 +21,7 @@ test('Gist refresh updates the airport links before the Gist link content',async
 
 for(const managed of [true,false]) test('inline-only config requires only a managed Gist refresh / '+managed,async()=>{
  const calls=[],config={proxies:[{name:'Inline'}],'x-f50-gist-sync':managed};
- const fn=subscriptionApi(slice('const updateSubProviders = async','const readCurrentSubSources = async')+'updateSubProviders',{
+ const fn=subscriptionApi(code('updateSubProviders')+'updateSubProviders',{
   ensureCompatBackend:async()=>true,readConfigSource:async()=> 'uploaded_config',
   readYamlObject:async()=>({ok:true,value:config}),readCurrentSubSources:async()=>[],
   forceUpdateProvidersFromConfig:async()=>{calls.push('load');return {failed:1};},
@@ -34,7 +34,7 @@ for(const managed of [true,false]) test('inline-only config requires only a mana
 
 for(const synced of [true,false]) test('a failed local download still attempts Gist without reporting full success / '+synced,async()=>{
  const calls=[],toasts=[],finished=[];
- const fn=subscriptionApi(slice('const updateSubProviders = async','const readCurrentSubSources = async')+'updateSubProviders',{
+ const fn=subscriptionApi(code('updateSubProviders')+'updateSubProviders',{
   ensureCompatBackend:async()=>true,readConfigSource:async()=> 'uploaded_config',
   readYamlObject:async()=>({ok:true,value:{'proxy-providers':{Provider1:{type:'file',path:'./proxies/Provider1.yaml'}}}}),
   readCurrentSubSources:async()=>[{name:'Provider1',url:'https://fixture.example/sub'}],
@@ -51,7 +51,7 @@ for(const synced of [true,false]) test('a failed local download still attempts G
 
 test('Gist detection failure cannot turn a provider-only success into full success',async()=>{
  const calls=[],toasts=[];
- const fn=subscriptionApi(slice('const updateSubProviders = async','const readCurrentSubSources = async')+'updateSubProviders',{
+ const fn=subscriptionApi(code('updateSubProviders')+'updateSubProviders',{
   ensureCompatBackend:async()=>true,readConfigSource:async()=> 'uploaded_config',
   readYamlObject:async()=>({ok:true,value:{'x-f50-gist-sync':true,'proxy-providers':{Remote:{type:'http'}}}}),
   readCurrentSubSources:async()=>[],
@@ -68,7 +68,7 @@ test('Gist detection failure cannot turn a provider-only success into full succe
 test('Gist source saves, disabled-only and empty removal all use native merge',async()=>{
  for(const input of [[],[{url:'https://example.test/sub',enabled:false}],[{url:'https://example.test/sub',enabled:true}]]) {
   let merged;const gist={settings:{revision:7}};
-  const fn=subscriptionApi(slice('function validateSubscriptionMode','function buildF50CleanupScript')+slice('const saveSubSources = async','const overwriteConfigByTemplate')+'saveSubSources',{
+  const fn=subscriptionApi(code('validateSubscriptionMode saveSubSources')+'saveSubSources',{
    validateLocalSubscriptionUrl:()=>({ok:true}),
    readConfigSource:async()=> 'uploaded_config',f50GistManaged:async()=>gist,
    f50GistUpdateSources:async(st,sources)=>{assert.equal(st,gist);merged=plain(sources);return true;},
@@ -82,7 +82,7 @@ test('Gist source saves, disabled-only and empty removal all use native merge',a
 
 function glueApi(extra={}) {
  const glue=fs.readFileSync('gist-sync/plugin-gist.js','utf8');
- return run(glue.slice(glue.indexOf('  const F50_GIST_MESSAGES'),glue.indexOf('  const f50GistCleanUrl'))+'\n({managed:f50GistManaged,update:f50GistUpdateSources})',{
+ return run(code('F50_GIST_MESSAGES f50GistMessage f50GistLeave f50GistManaged f50GistUpdateSources',glue)+'\n({managed:f50GistManaged,update:f50GistUpdateSources})',{
   activeCriticalOperation:null,CLASH_CONFIG:'fixture',Date,Promise,setTimeout,window:{confirm:()=>false},
   normalizeStoredSubSourceList:s=>s,createToast(){},safeTextToHtml:String,operationFinish(){},invalidateStatusSnapshot(){},...extra
  });

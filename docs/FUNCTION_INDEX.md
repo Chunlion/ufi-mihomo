@@ -19,7 +19,7 @@
 | [subscription-sources.js](../src/plugin/core/subscription-sources.js)、[provider-updates.js](../src/plugin/core/provider-updates.js)、[legacy-sources.js](../src/plugin/core/legacy-sources.js) | 订阅模式、请求头和来源管理，Provider 更新与旧订阅来源迁移 |
 | [file-transaction.js](../src/plugin/core/file-transaction.js)、[rollback.js](../src/plugin/core/rollback.js)、[backup.js](../src/plugin/core/backup.js) | 文件快照与事务、配置回滚、备份包导入和导出 |
 
-定向测试位于 [tests/tproxy](../tests/tproxy)。
+定向测试位于 [tests/tproxy](../tests/tproxy)。[plugin_source.js](../tests/tproxy/plugin_source.js) 用 Acorn 按声明名、赋值目标和事件绑定提取 VM 所需语句，整段代码复用已有的 `@f50-section` 哨兵。[optimization_harness.js](../tests/tproxy/optimization_harness.js) 的 `code` 支持当前插件和历史基线。提取规则的定向测试见 [plugin_source.test.js](../tests/tproxy/plugin_source.test.js)。
 
 | 功能 | 搜索符号 | 输入、状态或输出 | 定向测试 |
 | --- | --- | --- | --- |

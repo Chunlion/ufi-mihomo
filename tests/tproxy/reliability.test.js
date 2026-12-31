@@ -3,13 +3,23 @@
 const test = require('node:test');
 const { spawnSync } = require('node:child_process');
 const { Worker: NodeWorker } = require('node:worker_threads');
-const { fs, path, assert, slice, run, shell, shellApi, source, plain, quote, temp, write } = require('./optimization_harness');
+const { assignment } = require('./plugin_source');
+const { readDelimitedRange } = require('../../scripts/source_sections');
+const { fs, path, assert, code: pluginCode, run, shell, shellApi, source, plain, quote, temp, write } = require('./optimization_harness');
 const api = shellApi(), yq = process.env.F50_TEST_YQ;
-const shellReply = run(slice('const f50ShellReply =', 'const f50TaskTag') + 'f50ShellReply');
-const productionQuote = run(slice('const shellQuote =', 'const templateFlowMessages') + 'shellQuote');
+const shellReply = run(pluginCode('f50ShellReply') + 'f50ShellReply');
+const productionQuote = run(pluginCode('shellQuote') + 'shellQuote');
+const deviceTaskCode = pluginCode(`
+  transientShellOperation deviceTaskUncertain f50ShellReply f50TaskTag
+  f50UnknownCompletion f50ReleaseLease runShellWithRoot probeShell
+`);
+const uninstallCode = pluginCode('performF50Uninstall recoverF50IdleLease');
 
 test('append overrides precede the first fallback and remain removable', () => {
-  const apply = run(slice('const RULE_OVERRIDE_TYPES', 'const yamlScalar') + 'applyUiRuleOverridesToConfig');
+  const apply = run(pluginCode(`
+    RULE_OVERRIDE_TYPES defaultRuleOverrideConfig normalizeRuleOverrideRule normalizeRuleOverrideConfig
+    hasActiveRuleOverride formatRuleOverrideRule collectRuleOverrideTexts applyUiRuleOverridesToConfig
+  `) + 'applyUiRuleOverridesToConfig');
   const first = { content: 'first.test' }, last = { content: 'last.test', position: 'append' };
   const config = { rules: [last, first, last, { ...last, content: 'end.test' }] };
   for (const tail of [[], ['MATCH,DIRECT'], [' final ,Proxy', 'MATCH,DIRECT']]) {
@@ -23,9 +33,9 @@ test('append overrides precede the first fallback and remain removable', () => {
 });
 
 test('shell and JS redact sensitive keys and share links', () => {
-  const shared = slice('const F50_SENSITIVE_KEYS', '// 深合并');
-  const sanitize = run(shared + slice('const maskSubscriptionUrl', 'const safeTextToHtml') + 'sanitizeSubscriptionSecrets', { URL });
-  const redact = run(shared + slice('function buildF50RedactFunction', 'function buildF50PanelConfigCheck') + 'buildF50RedactFunction()');
+  const shared = pluginCode('F50_SENSITIVE_KEYS');
+  const sanitize = run(shared + pluginCode('maskSubscriptionUrl sanitizeSubscriptionSecrets') + 'sanitizeSubscriptionSecrets', { URL });
+  const redact = run(shared + pluginCode('buildF50RedactFunction') + 'buildF50RedactFunction()');
   const samples = ['password="fixture with spaces"', 'uuid: fixture-value', 'private-key: fixture-value', 'auth-str=fixture-value', 'psk=fixture-value', 'access-token=fixture-value', 'Bearer fixture-value',
     ...['https', 'vmess', 'vless', 'trojan', 'ss', 'ssr', 'hy2', 'hysteria2', 'tuic'].map(scheme => `${scheme}://host.example/fixture-value`)];
   for (const sample of samples) {
@@ -37,7 +47,7 @@ test('shell and JS redact sensitive keys and share links', () => {
 });
 
 test('subscription IPv6 validation covers embedded private IPv4 and canonical spellings', () => {
-  const validate = run(slice('const isPrivateOrReservedIpv4', 'const getUploadedPath') + 'validateLocalSubscriptionUrl', { URL });
+  const validate = run(pluginCode('isPrivateOrReservedIpv4 isPrivateOrReservedIpv6 validateLocalSubscriptionUrl') + 'validateLocalSubscriptionUrl', { URL });
   for (const host of ['::ffff:127.0.0.1', '::ffff:7f00:1', '0:0:0:0:0:ffff:c0a8:1', '64:ff9b::a00:1', '0064:ff9b::7f00:1', '64:ff9b:1::1', '2002:7f00:1::', '100::1', '::2', '0:0:0:0:0:0:0:1', 'fc00::1', 'fe80::1']) {
     assert.equal(validate(`https://[${host}]/sub`).ok, false, host);
   }
@@ -58,14 +68,14 @@ f50_execute_plan "$PLAN"
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
-for (const [name, end, content] of [
-  ['loadProviderUserAgent', 'const persistProviderUserAgent', 'fixture-agent'],
-  ['readCurrentSubRuleMode', 'const parseSubRuleModeFromText', 'template'],
-  ['readConfigSource', 'const normalizeSubConvertModeValue', 'uploaded_config'],
+for (const [name, content] of [
+  ['loadProviderUserAgent', 'fixture-agent'],
+  ['readCurrentSubRuleMode', 'template'],
+  ['readConfigSource', 'uploaded_config'],
 ]) test('ordinary settings read does not acquire a device lease / ' + name, async () => {
   let calls = 0;
   const read = run('let providerUserAgentLoaded=false,currentProviderUserAgent="";\n'
-    + slice('const ' + name + ' =', end) + '\n' + name, {
+    + pluginCode(name) + name, {
     shellQuote: quote, f50ShellReply: shellReply, CLASH_SUB_USER_AGENT_FILE: '/fixture/agent',
     CLASH_SUB_URLS: '/fixture/sources', CLASH_CONFIG_SOURCE_FILE: '/fixture/source',
     KANO_PROVIDER_USER_AGENT: 'default-agent', parseStoredProviderUserAgent: String, parseSubRuleModeFromText: String,
@@ -209,7 +219,7 @@ test('API curl keeps sensitive values off argv and preserves request bytes', asy
   try {
     const curl = write(dir, 'curl', '#!/bin/sh\nprintf "%s\\n" "$@" > "$ARGV_FILE"\nexec /usr/bin/curl "$@"\n');
     fs.chmodSync(curl, 0o755);
-    const build = run(slice('const buildApiCurl =', 'const callMihomoApi =') + 'buildApiCurl', { shellQuote: productionQuote });
+    const build = run(pluginCode('buildApiCurl') + 'buildApiCurl', { shellQuote: productionQuote });
     const command = build('/configs', 'PUT', body, { apiBase: `http://127.0.0.1:${server.address().port}`, secret: 'fixture-"\\secret' });
     const { stdout } = await promisify(execFile)('sh', ['-c', 'CURL_BIN=' + productionQuote(curl) + '\n' + command], { env: { ...process.env, ARGV_FILE: path.join(dir, 'argv') } });
     assert.equal(stdout, 'ok');
@@ -219,7 +229,10 @@ test('API curl keeps sensitive values off argv and preserves request bytes', asy
 });
 
 test('YAML omits undefined object values and rejects nonfinite numbers', () => {
-  const dump = run(slice('const yamlScalar =', '// ===== Compatibility-first YAML JSON bridge') + 'dumpConfigYaml');
+  const dump = run(pluginCode(`
+    yamlScalar yamlKey isPlainYamlObject TEMPLATE_ARRAY_KEYS TEMPLATE_MAPPING_KEYS
+    assertTemplateShapeForWrite dumpYamlValue dumpConfigYaml
+  `) + 'dumpConfigYaml');
   assert.equal(dump({ keep: true, omit: undefined, nested: { omit: undefined }, list: [undefined] }), 'keep: true\nnested: {}\nlist:\n  - null\n');
   for (const value of [NaN, Infinity, -Infinity]) assert.throws(() => dump({ value }), /NaN|Infinity/);
 });
@@ -228,7 +241,7 @@ test('cancelled upload removes the returned file before reporting cancellation',
   const dir = temp(), uploaded = write(dir, 'uploaded.yaml', 'fixture');
   try {
     const operation = { token: { cancelled: false } };
-    const upload = run(slice('const uploadFileToDevice =', '// ===== File and boot helpers') + 'uploadFileToDevice', {
+    const upload = run(pluginCode('uploadFileToDevice') + 'uploadFileToDevice', {
       activeCriticalOperation: operation, FormData: class { append() {} }, KANO_baseURL: '', common_headers: {},
       fetch: async () => { operation.token.cancelled = true; return { ok: true, json: async () => ({ url: 'uploaded.yaml' }) }; },
       getUploadedPath: () => uploaded, shellQuote: productionQuote, operationCancelled: () => Error('cancelled'),
@@ -243,7 +256,7 @@ test('service command quotes each argument without executing path contents', asy
   const dir = temp();
   try {
     const service = write(dir, 'Service file', '#!/bin/sh\nprintf "%s\\n" "$@"\n');
-    const command = run(slice('async function f50Command(', 'let f50PackageInput') + 'f50Command', {
+    const command = run(pluginCode('f50Command') + 'f50Command', {
       CLASH_SERVICE: service, shellQuote: productionQuote, ensureCompatBackend: async () => true,
       runShellWithRoot: async script => { const r = shell(script); return { success: r.status === 0, content: r.stdout }; },
     });
@@ -259,7 +272,7 @@ test('editor failure removes an upload without changing the destination', async 
   const dir = temp(), uploaded = write(dir, 'upload.txt', 'new'), target = write(dir, 'list.txt', 'old');
   try {
     const allowed = { path: target, label: 'list.txt', allowEmpty: true };
-    const save = run(slice('const writeEditableLocalFile =', 'const showEditableLocalFilesDialog =') + 'writeEditableLocalFile', {
+    const save = run(pluginCode('writeEditableLocalFile') + 'writeEditableLocalFile', {
       findEditableLocalFile: () => allowed, CLASH_CONFIG: '/config', CLASH_TEMPLATE: '/template', CLASH_TEMPLATE_BASE: '/base',
       CLASH_OVERRIDE_JS: '/override', CLASH_SUB_URLS: '/sub', CLASH_RULE_OVERRIDE_JSON: '/rules', CLASH_RULE_OVERRIDE_APPLIED_JSON: '/applied',
       uploadEditorContent: async () => uploaded, shellQuote: productionQuote, createToast() {}, escapeHtml: String, safeTextToHtml: String,
@@ -278,7 +291,7 @@ test('backup pruning handles spaces and matching source sidecars', () => {
     for (const [name, seconds] of [['old backup', 1], ['new backup', 2]]) {
       for (const suffix of ['', '.source']) { const p = write(dir, 'config.yaml.before_' + name + suffix, name); fs.utimesSync(p, seconds, seconds); }
     }
-    const prune = run(slice('const pruneKanoBackupsCmd =', 'const addBootLinesCmd') + 'pruneKanoBackupsCmd', {
+    const prune = run(pluginCode('pruneKanoBackupsCmd') + 'pruneKanoBackupsCmd', {
       shellQuote: productionQuote, CLASH_CONFIG: config, CLASH_TEMPLATE: path.join(dir, 'template'), CLASH_TEMPLATE_BASE: path.join(dir, 'base'),
     });
     assert.equal(shell(prune(1)).status, 0);
@@ -289,7 +302,7 @@ test('backup pruning handles spaces and matching source sidecars', () => {
 test('failed template validation removes the original upload', async () => {
   const dir = temp(), uploaded = write(dir, 'uploaded.yaml', 'fixture');
   try {
-    const save = run(slice('const saveTemplate =', 'const showInfoDialog =') + 'saveTemplate', {
+    const save = run(pluginCode('saveTemplate') + 'saveTemplate', {
       createRandomString: () => 'fixture', readConfigSource: async () => 'template.yaml', uploadFileToDevice: async () => uploaded,
       shellQuote: productionQuote, runShellWithRoot: async () => ({ success: false, content: '0' }),
       hostRunShellWithRoot: async command => { const r = shell(command.replaceAll('/data/', dir + '/data/')); return { success: r.status === 0 }; },
@@ -305,9 +318,8 @@ test('export cleanup runs on the device after the browser handler has returned',
   let script = '';
   try {
     const config = write(dir, 'config.yaml', 'secret: fixture\n');
-    await run(slice('const runCriticalButtonOperation', 'let advancedAccessCache')
-      + slice('const packageOutputValues =', 'const restoreConfigPackageFromFile =')
-      + slice('backupBtn.onclick =', '\n  (async () => {') + 'backupBtn.onclick', {
+    await run(pluginCode('runCriticalButtonOperation packageOutputValues exportConfigPackage')
+      + assignment(source, 'backupBtn.onclick') + 'backupBtn.onclick', {
       backupBtn, crypto: require('node:crypto').webcrypto, ensureReady: async () => true,
       acquireCriticalOperation: () => ({}), releaseCriticalOperation: async () => {}, setButtonBusy() {}, createToast() {}, safeTextToHtml: String,
       configPackageBackupFiles: () => [{ label: 'config.yaml', path: config }], buildDefaultOverrideJs: () => '', defaultRuleOverrideConfig: () => ({}),
@@ -342,7 +354,7 @@ for (const name of ['../escape', '..', '/absolute', 'dir/../escape', 'dir\\escap
   test('configuration restore validates fallback ZIP listings before extraction / ' + name, async () => {
     const dir = temp(); let script = '';
     try {
-      const restore = run(slice('const packageOutputValues =', 'const packageUploadEl =') + 'restoreConfigPackageFromFile', {
+      const restore = run(pluginCode('packageOutputValues restoreConfigPackageFromFile') + 'restoreConfigPackageFromFile', {
         createRandomString: () => 'fixture', configPackageBackupFiles: () => [{ label: 'config.yaml', path: path.join(dir, 'config.yaml') }],
         askConfirm: async () => true, textToHtml: String, safeTextToHtml: String, createToast() {},
         getCorePid: async () => '', buildControllerInfo: async () => ({}),
@@ -452,7 +464,7 @@ test('Service version 20 migrates before restoring the selected Gist TUN stack',
     const runtime = write(dir, 'runtime.yaml', 'tun: {enable: true, stack: mixed}\n');
     const core = write(dir, 'Proxy/Clash.Core', '#!/bin/sh\nexit 0\n');
     fs.chmodSync(core, 0o755);
-    const helpers = slice('# KANO_ORIGINAL_CONFIG_PRESERVATION=27', '\nF50_OPERATION_LOCK=', migrated);
+    const helpers = readDelimitedRange(migrated, '# KANO_ORIGINAL_CONFIG_PRESERVATION=27', '\nF50_OPERATION_LOCK=', 'migrated Service');
     const restored = shell(helpers + `\nf50_save_original_config start || exit 1
 cp ${quote(runtime)} "$CLASH_ROOT/Proxy/config.yaml" || exit 1
 f50_restore_original_config || exit 1
@@ -469,7 +481,7 @@ test('packaged Service migration installs executable DNS address validation', ()
     const patched = shell(shellApi(source, '', { shellQuote: productionQuote }).patch(productionQuote(file)));
     assert.equal(patched.status, 0, patched.stdout + patched.stderr);
     const text = fs.readFileSync(file, 'utf8');
-    const validator = slice('f50_dns4_address() {', 'f50_dns4_rule() {', text);
+    const validator = readDelimitedRange(text, 'f50_dns4_address() {', 'f50_dns4_rule() {', 'Service DNS validator');
     const result = shell(validator + "\nf50_dns4_address '192.168.0.0/24' || exit 1\nif f50_dns4_address '192.168.0.0/24 -j ACCEPT'; then exit 2; fi\n");
     assert.equal(result.status, 0, result.stdout + result.stderr);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
@@ -490,8 +502,7 @@ for (const [html,asset,accepted] of [
 });
 
 function yamlCommit(context = {}, prefix = '') {
-  return run(slice('const yqExecutableCheckCmd', 'const readYamlObject')
-    + slice('const commitStagedYaml', 'const kprBaseWriteYamlObjectAtomic') + 'commitStagedYaml', {
+  return run(pluginCode('yqExecutableCheckCmd yqMergeAnchorFlag yqMergeAnchorFlagCmd commitStagedYaml') + 'commitStagedYaml', {
       shellQuote: quote, F50_DEFAULT_SECRET: '123456', prepareYqRuntimeCmd: () => ':',
       buildF50ConfigTransactionFunctions: api.transaction, invalidateStatusSnapshot() {},
       runShellWithRoot: async script => { const result = shell(prefix + script); return { success: result.status === 0, content: result.stdout + result.stderr }; },
@@ -521,7 +532,7 @@ for (const failure of ['', 'normalize', 'override', 'commit']) test('template re
     const template = write(dir, 'Tools/template.yaml', '{"old":"template"}'), base = write(dir, 'Tools/template.base.yaml', '{"old":"base"}');
     const config = write(dir, 'Proxy/config.yaml', 'old runtime');
     let overrideCalls = 0;
-    const prepare = run(slice('const prepareTemplateFromBase', 'const applyJsOverrideToTemplate') + 'prepareTemplateFromBase', {
+    const prepare = run(pluginCode('prepareTemplateFromBase') + 'prepareTemplateFromBase', {
       CLASH_DIR: dir, CLASH_TEMPLATE: template, CLASH_TEMPLATE_BASE: base, shellQuote: quote,
       normalizeSubSourceList: items => items, createRandomString: () => 'fixture', createToast() {}, safeTextToHtml: String,
       runShellWithRoot: async script => { const r = shell(script); return { success: r.status === 0, content: r.stdout + r.stderr }; },
@@ -551,9 +562,7 @@ function overrideApi() {
     terminate() { this.worker.terminate(); }
   }
   const URL = { createObjectURL(blob) { const key = String(++sequence); blobs.set(key, blob.text); return key; }, revokeObjectURL(url) { blobs.delete(url); } };
-  return run(slice('const utf8ByteLength', 'const yqExecutableCheckCmd')
-    + slice('const normalizeOverrideJs', 'const readJsOverrideText')
-    + slice('const runJsOverrideOnConfig', 'const prepareTemplateFromBase')
+  return run(pluginCode('utf8ByteLength normalizeOverrideJs OVERRIDE_JS_MAX_BYTES validateOverrideJsSafety runJsOverrideOnConfig')
     + '({validate:validateOverrideJsSafety,apply:runJsOverrideOnConfig})', { Blob, Worker, URL, setTimeout, clearTimeout });
 }
 for (const code of [
@@ -787,7 +796,7 @@ for (const preempt of [false, true]) for (const owner of ['worker', 'manager']) 
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-for (const owner of ['exited', 'running', 'legacy', 'initializing', 'self']) test('manual install lock cleanup handles extra files without deleting active locks / ' + owner, () => {
+for (const owner of ['exited', 'running', 'legacy', 'initializing', 'self']) test('manual install lock cleanup handles extra files without deleting active locks / ' + owner, async () => {
   const dir = temp(), proc = path.join(dir, 'proc'), lock = path.join(dir, 'clash.install.lock.d');
   try {
     fs.mkdirSync(proc); write(lock, 'extra', 'residue');
@@ -797,12 +806,24 @@ for (const owner of ['exited', 'running', 'legacy', 'initializing', 'self']) tes
       write(dir, 'tasks/mm_install.1', 'F50_TASK_V2 mm_install mm_install.1 333 31 444 41 running 0\n');
       write(proc, '333/stat', `333 (sh) S ${Array(18).fill('0').join(' ')} 31\n`);
     }
-    const handler = slice("get('#mm_policy_clear_install_lock').onclick", 'const panel = el.querySelector');
-    const command = handler.slice(handler.indexOf('lock="$F50_DATA'), handler.indexOf('`, 10000)'));
+    const button = {};
+    let result;
     const selfRecord = owner === 'self' ? 'mkdir -p "$F50_TASK_DIR"; printf "F50_TASK_V2 mm_clear mm_clear.1 %s 1 444 41 running 0\\n" "$$" > "$F50_TASK_DIR/mm_clear.1"\n' : '';
-    const result = shell(api.maintenance('cleanup') + selfRecord + command, {
-      F50_ROOT: path.join(dir, 'clash'), F50_PROC: proc, F50_TASK_DIR: path.join(dir, 'tasks'),
+    run(pluginCode('F50_MANAGED_COMMS buildF50ProcessHelpers f50InstallLockSummary')
+      + assignment(source, '#mm_policy_clear_install_lock.onclick'), {
+      get: () => button, askConfirm: async () => true, buildF50ShellBase: api.base,
+      setButtonBusy: (btn, busy) => { btn.disabled = busy; },
+      createToast: message => { button.feedback = message; },
+      runShellWithRoot: command => {
+        result = shell(selfRecord + command, {
+          F50_ROOT: path.join(dir, 'clash'), F50_PROC: proc, F50_TASK_DIR: path.join(dir, 'tasks'),
+        });
+        return { success: result.status === 0, content: result.stdout + result.stderr };
+      },
     });
+    await button.onclick();
+    assert.equal(button.disabled, false);
+    assert.ok(button.feedback);
     const cleared = owner === 'exited' || owner === 'self';
     assert.equal(result.status, cleared ? 0 : 1, result.stdout + result.stderr);
     assert.equal(fs.existsSync(lock), !cleared);
@@ -862,7 +883,7 @@ for (const outcome of ['idle', 'active', 'retry_busy', 'recovery_timeout', 'owne
           : { success: true, content: 'F50_LEASE_RELEASED=1' };
       },
     };
-    const uninstall = run(slice('async function performF50Uninstall()', 'async function f50Command') + 'performF50Uninstall', sandbox);
+    const uninstall = run(uninstallCode + 'performF50Uninstall', sandbox);
     if (outcome === 'recovery_timeout') {
       await assert.rejects(uninstall(), { name: 'OperationCancelled' });
       assert.equal(op.uncertain, true);
@@ -920,7 +941,7 @@ for (const outcome of ['completed', 'cancelled_before', 'cancelled_during', 'mis
           : outcome === 'host_footer' ? 'payload\nF50_TASK_FINISHED=mm_fixture.1:0 \t\r\nhost: completed\n' : 'payload\nF50_TASK_FINISHED=mm_fixture.1:0\n' });
       },
     };
-    const execute = run(slice('let transientShellOperation', 'const shellQuote') + 'runShellWithRoot', sandbox);
+    const execute = run(deviceTaskCode + 'runShellWithRoot', sandbox);
     if (['completed', 'response_lost', 'response_truncated', 'failed_response_lost', 'heartbeat_lost', 'acquire_lost', 'host_footer', 'nested_reply', 'string_reply'].includes(outcome)) {
       const result = await execute('printf payload');
       assert.equal(result.deviceCompleted, true);
@@ -953,8 +974,8 @@ for (const outcome of ['clean', 'busy', 'delete_failed', 'probe_failed']) test('
     const uploaded = write(dir, 'uploads/old package.zip', 'partial');
     const other = write(dir, 'uploads/other.zip', 'keep');
     const storage = new Map([['kano_f50_uploaded_package', uploaded]]);
-    const uninstall = run(slice('const F50_UPLOAD_MARK =', 'async function offerCachedArchive')
-      + slice('function f50UninstallVerdict(', 'async function f50Command') + 'performF50Uninstall', {
+    const uninstall = run(pluginCode('F50_UPLOAD_MARK cleanupF50UploadedPackage f50UninstallVerdict')
+      + uninstallCode + 'performF50Uninstall', {
       F50_FILES_DIR: dir, shellQuote: productionQuote, f50ShellReply: shellReply,
       localStorage: { getItem: key => storage.get(key), removeItem: key => storage.delete(key) },
       activeCriticalOperation: null, deviceTaskUncertain: false, operationStage() {}, f50Diagnostic: details => ({ details }),
@@ -990,7 +1011,7 @@ for (const failure of ['stop', 'stop_throw', 'boot']) test('uninstall stops afte
       return { success: script !== failure, content: script === failure ? 'F50_CLEAN_ERROR=fixture_failure' : 'done' };
     },
   };
-  const uninstall = run(slice('async function performF50Uninstall()', 'async function f50Command') + 'performF50Uninstall', sandbox);
+  const uninstall = run(uninstallCode + 'performF50Uninstall', sandbox);
   const result = await uninstall();
   assert.equal(result.ok, false); assert.match(result.summary, new RegExp('卸载失败：' + (failure === 'boot' ? 'boot' : 'stop') + '失败'));
   assert.deepEqual(stages, failure === 'boot' ? ['stop', 'boot'] : ['stop']);
@@ -1007,7 +1028,7 @@ for (const idle of [false, true]) test('uninstall recovers a prior failed operat
     runShellWithRoot: async command => { assert.equal(handlers.uncertain(), false); stages.push(command); return { success: true, content: 'done' }; },
     hostRunShellWithRoot: async command => ({ success: command === 'FINAL' || idle, content: command === 'FINAL' ? 'UNINSTALL_VERIFIED' : idle ? 'F50_LEASE_RELEASED=1' : 'F50_RECOVERY_ELIGIBLE=0' }),
   };
-  const handlers = run(slice('async function performF50Uninstall()', 'async function f50Command') + '({uninstall:performF50Uninstall,uncertain:()=>deviceTaskUncertain})', sandbox);
+  const handlers = run(uninstallCode + '({uninstall:performF50Uninstall,uncertain:()=>deviceTaskUncertain})', sandbox);
   const result = await handlers.uninstall();
   assert.equal(result.ok, idle); assert.equal(handlers.uncertain(), !idle);
   assert.deepEqual(stages, idle ? ['stop', 'boot', 'delete'] : []);
@@ -1107,7 +1128,7 @@ test('uninstall artifact cleanup preserves its own task registry', () => {
     const receipt = write(dev, 'kano_tproxy_tasks/mm_fixture.1', 'running task');
     const log = write(data, 'kano_clash_start.log', 'old log');
     write(dev, 'kano_boot_write.lock/pid', '2147483647\n');
-    const removePluginOwnedArtifactsCmd = run(slice('const removePluginOwnedArtifactsCmd =', 'const networkRescue =') + 'removePluginOwnedArtifactsCmd');
+    const removePluginOwnedArtifactsCmd = run(pluginCode('removePluginOwnedArtifactsCmd') + 'removePluginOwnedArtifactsCmd');
     const script = shellApi(source, '', { removePluginOwnedArtifactsCmd }).uninstall()[2].script
       .replaceAll('/dev/', dev + '/')
       .replace('f50_runtime_guard || exit 1', 'f50_runtime_guard() { return 0; }\nf50_runtime_guard || exit 1');
@@ -1119,7 +1140,7 @@ test('uninstall artifact cleanup preserves its own task registry', () => {
 });
 
 test('boot autostart probe ignores lines that are only commented leftovers', () => {
-  const mark = run(slice('const F50_BOOT_MARK_AWK', 'function f50TunStack') + 'F50_BOOT_MARK_AWK');
+  const mark = run(pluginCode('F50_BOOT_MARK_AWK') + 'F50_BOOT_MARK_AWK');
   const dir = temp();
   try {
     const commented = write(dir, 'commented.sh', '# 曾使用 /data/clash/Scripts/Clash.Service start\n  # /data/f50_boot_fix/clash_boot.sh >/dev/null 2>&1 &\n');
@@ -1213,7 +1234,7 @@ for (const mode of ['normal', 'uninstall', 'malformed']) test('boot cleanup pres
     const binary = write(data, 'clash/Tools/kano-gist-sync', '#!/bin/sh\ntouch ' + quote(marker) + '\nexit 126\n'); fs.chmodSync(binary, 0o755);
     const names = ['BOOT_ASYNC_LINE', 'BOOT_CLEANUP_LINE', 'LEGACY_BOOT_SERVICE_LINE', 'BOOT_SERVICE_LINE', 'LEGACY_BOOT_FIX_WRAPPER_LINE', 'LEGACY_BOOT_INOTIFY_LINE', 'BOOT_INOTIFY_LINE', 'LEGACY_BOOT_POLICY_TOOLS_LINE', 'BOOT_POLICY_TOOLS_LINE', 'LEGACY_BOOT_MAC_BYPASS_LINE'];
     const constants = Object.fromEntries(names.map(name => [name, 'unused ' + name]));
-    const editor = run(slice('const removeBootLinesCmd =', '// 策略脚本') + 'removeBootLinesCmd', { ...constants, BOOT_FILE: boot, shellQuote: quote });
+    const editor = run(pluginCode('removeBootLinesCmd') + 'removeBootLinesCmd', { ...constants, BOOT_FILE: boot, shellQuote: quote });
     const script = (mode === 'normal' ? editor() : shellApi(source, '', { BOOT_FILE: boot, removeBootLinesCmd: editor }).uninstall()[1].script)
       .replaceAll('/dev/kano_boot_write.lock', path.join(dir, 'boot.lock')).replaceAll('/data/', data + '/');
     const result = shell(script);
@@ -1244,7 +1265,7 @@ for (const outcome of ['released_response_lost', 'still_owned', 'release_unknown
         return { success: true, content: outcome === 'still_owned' ? 'F50_LEASE_OWNED=1' : 'F50_LEASE_RELEASED=1' };
       },
     };
-    const handlers = run(slice('let transientShellOperation', 'const shellQuote') + '({release:f50ReleaseLease,unknown:f50UnknownCompletion,state:()=>deviceTaskUncertain})', sandbox);
+    const handlers = run(deviceTaskCode + '({release:f50ReleaseLease,unknown:f50UnknownCompletion,state:()=>deviceTaskUncertain})', sandbox);
     await handlers.release(op);
     assert.equal(handlers.state(), outcome === 'release_unknown');
     if (outcome.startsWith('recovered')) {
@@ -1264,7 +1285,7 @@ for (const [responseLost, exitCode, format] of [[false, 0], [true, 0], [false, 7
   try {
     const sandbox = {
       activeCriticalOperation: op, taskCommandSequence: 0, KANO_INSTALL_TOOLBOX_BIN: path.join(dir, 'bin'),
-      buildF50LeaseFunctions: api.lease, shellQuote: run(slice('const shellQuote =', 'const templateFlowMessages') + 'shellQuote'), setInterval: () => 1, clearInterval() {},
+      buildF50LeaseFunctions: api.lease, shellQuote: productionQuote, setInterval: () => 1, clearInterval() {},
       operationCancelled: () => Object.assign(new Error('cancelled'), { name: 'OperationCancelled' }),
       f50Diagnostic: () => ({}), createToast() {}, safeTextToHtml: String, syncCriticalOperationStatus() {},
       hostRunShellWithRoot: async command => {
@@ -1277,7 +1298,7 @@ for (const [responseLost, exitCode, format] of [[false, 0], [true, 0], [false, 7
           : format === 'string' ? result.stdout : { success: result.status === 0, content: result.stdout };
       },
     };
-    const handlers = run(slice('let transientShellOperation', 'const shellQuote') + '({execute:runShellWithRoot,release:f50ReleaseLease})', sandbox);
+    const handlers = run(deviceTaskCode + '({execute:runShellWithRoot,release:f50ReleaseLease})', sandbox);
     const result = await handlers.execute("printf 'first\\nsecond'; printf 'error\\n' >&2; exit " + exitCode);
     assert.equal(result.deviceCompleted, true); assert.equal(result.deviceExitCode, exitCode);
     assert.equal(result.success, exitCode === 0); assert.equal(result.content, 'first\nseconderror\n');
@@ -1298,7 +1319,7 @@ for (const uninstall of [false, true]) test('pending Gist activation blocks ordi
     const activation = write(root, 'Tools/gist-sync/activation/id', 'fixture-activation\n');
     const sandbox = {
       activeCriticalOperation: op, taskCommandSequence: 0, KANO_INSTALL_TOOLBOX_BIN: path.join(dir, 'bin'),
-      buildF50LeaseFunctions: api.lease, shellQuote: run(slice('const shellQuote =', 'const templateFlowMessages') + 'shellQuote'),
+      buildF50LeaseFunctions: api.lease, shellQuote: productionQuote,
       setInterval: () => 1, clearInterval() {}, syncCriticalOperationStatus() {},
       operationCancelled: () => Object.assign(new Error('cancelled'), { name: 'OperationCancelled' }),
       f50Diagnostic: () => ({}), createToast() {}, safeTextToHtml: String,
@@ -1307,7 +1328,7 @@ for (const uninstall of [false, true]) test('pending Gist activation blocks ordi
         return { success: result.status === 0, content: result.stdout };
       },
     };
-    const handlers = run(slice('let transientShellOperation', 'const shellQuote') + '({execute:runShellWithRoot,release:f50ReleaseLease})', sandbox);
+    const handlers = run(deviceTaskCode + '({execute:runShellWithRoot,release:f50ReleaseLease})', sandbox);
     const result = await handlers.execute('echo BODY_RAN');
     assert.equal(result.success, uninstall); assert.equal(result.deviceCompleted, true);
     assert.match(result.content, uninstall ? /BODY_RAN/ : /F50_ERROR=gist_transaction_pending/);
@@ -1369,8 +1390,8 @@ for (const outcome of ['precheck_lost', 'precheck_blocked', 'response_lost', 'pa
           : outcome === 'partial' ? 'F50_RECOVERY_PARTIAL=1' : 'Load failed' };
       },
     };
-    const handlers = run(slice('let transientShellOperation', 'const shellQuote')
-      + slice('const networkRescue =', 'const startClashServiceClean =')
+    const handlers = run(deviceTaskCode
+      + pluginCode('networkRescue')
       + '({rescue:networkRescue,unknown:f50UnknownCompletion,state:()=>deviceTaskUncertain})', sandbox);
     assert.equal(await handlers.rescue({ preempt: true }), ['recovered', 'backup_retained'].includes(outcome));
     assert.equal(calls, outcome.startsWith('precheck') ? 1 : 2);
@@ -1389,7 +1410,7 @@ for (const outcome of ['precheck_lost', 'precheck_blocked', 'response_lost', 'pa
 
 test('saveTemplate commits paired templates via commitStagedYaml with backup:false on preparation', async () => {
   const calls = [];
-  const save = run(slice('const saveTemplate =', 'const showInfoDialog =') + 'saveTemplate', {
+  const save = run(pluginCode('saveTemplate') + 'saveTemplate', {
     CLASH_DIR: '/data/clash', CLASH_TEMPLATE: '/data/clash/Tools/template.yaml', CLASH_TEMPLATE_BASE: '/data/clash/Tools/template.base.yaml',
     CLASH_SUB_URLS: '/data/clash/Proxy/subscription_urls.txt', SUB_RULE_MODE_TEMPLATE: 'template',
     createRandomString: () => 'fixture', readConfigSource: async () => 'template.yaml',
@@ -1422,7 +1443,7 @@ test('writeEditableLocalFile rejects symlink targets and invalidates status snap
   try {
     fs.writeFileSync(target, 'old=1\n');
     fs.symlinkSync(target, link);
-    const save = run(slice('const writeEditableLocalFile =', 'const showEditableLocalFilesDialog =') + 'writeEditableLocalFile', {
+    const save = run(pluginCode('writeEditableLocalFile') + 'writeEditableLocalFile', {
       findEditableLocalFile: p => ({ path: p, label: path.basename(p), allowEmpty: true }),
       CLASH_CONFIG: '/config', CLASH_TEMPLATE: '/template', CLASH_TEMPLATE_BASE: '/base',
       CLASH_OVERRIDE_JS: '/override', CLASH_SUB_URLS: '/sub', CLASH_RULE_OVERRIDE_JSON: '/rules', CLASH_RULE_OVERRIDE_APPLIED_JSON: '/applied',
@@ -1434,7 +1455,7 @@ test('writeEditableLocalFile rejects symlink targets and invalidates status snap
     assert.equal(await save({ path: link, label: 'link.conf', allowEmpty: true }, 'a=1\n'), false);
     assert.equal(invalidated, 0);
     const up2 = write(dir, 'up2.conf', 'a=2\n');
-    const saveOk = run(slice('const writeEditableLocalFile =', 'const showEditableLocalFilesDialog =') + 'writeEditableLocalFile', {
+    const saveOk = run(pluginCode('writeEditableLocalFile') + 'writeEditableLocalFile', {
       findEditableLocalFile: p => ({ path: p, label: path.basename(p), allowEmpty: true }),
       CLASH_CONFIG: '/config', CLASH_TEMPLATE: '/template', CLASH_TEMPLATE_BASE: '/base',
       CLASH_OVERRIDE_JS: '/override', CLASH_SUB_URLS: '/sub', CLASH_RULE_OVERRIDE_JSON: '/rules', CLASH_RULE_OVERRIDE_APPLIED_JSON: '/applied',
@@ -1451,7 +1472,7 @@ test('writeEditableLocalFile rejects symlink targets and invalidates status snap
 
 test('editing the generated template commits only that file', async () => {
   const commits = [];
-  const save = run(slice('const writeEditableLocalFile =', 'const showEditableLocalFilesDialog =') + 'writeEditableLocalFile', {
+  const save = run(pluginCode('writeEditableLocalFile') + 'writeEditableLocalFile', {
     findEditableLocalFile: path => ({ path, label: 'template.yaml', allowEmpty: false }),
     CLASH_CONFIG: '/config', CLASH_TEMPLATE: '/template', CLASH_TEMPLATE_BASE: '/base',
     createToast() {}, safeTextToHtml: String,
@@ -1468,8 +1489,7 @@ test('editing the generated template commits only that file', async () => {
 
 test('override readers distinguish empty files, invalid JSON and failed reads', async () => {
   let reply = { success: true, content: '' };
-  const read = run(slice('const readRuleOverrideConfig', 'const saveOverrideText')
-    + slice('const readJsOverrideText', 'const saveJsOverrideText')
+  const read = run(pluginCode('readRuleOverrideConfig readJsOverrideText')
     + '({ rules:readRuleOverrideConfig, js:readJsOverrideText })', {
       runShellWithRoot: async () => reply, shellQuote: quote, CLASH_RULE_OVERRIDE_JSON: '/rules', CLASH_OVERRIDE_JS: '/override',
       defaultRuleOverrideConfig: () => ({ rules: [] }), isPlainYamlObject: value => value && typeof value === 'object' && !Array.isArray(value),
@@ -1484,8 +1504,7 @@ test('override readers distinguish empty files, invalid JSON and failed reads', 
 });
 
 test('UTF-8 override limit preserves Chinese scripts that were valid under the prior editor limit', () => {
-  const validate = run(slice('const utf8ByteLength', 'const yqExecutableCheckCmd')
-    + slice('const normalizeOverrideJs', 'const readJsOverrideText') + 'validateOverrideJsSafety');
+  const validate = run(pluginCode('utf8ByteLength normalizeOverrideJs OVERRIDE_JS_MAX_BYTES validateOverrideJsSafety') + 'validateOverrideJsSafety');
   const code = '// ' + '字'.repeat(19000);
   assert.ok(Buffer.byteLength(code, 'utf8') > 20000);
   assert.equal(validate(code), code);
@@ -1497,7 +1516,7 @@ test('IPv6 bypass suffixes wait for a LAN /64 instead of using an uplink', () =>
   const previous = '192.0.2.10\n2001:db8:1::248 # kano-v6-suffix\n';
   const bypass = write(dir, 'Policy/device_bypass.txt', previous);
   write(dir, 'Policy/ipv6_bypass_suffixes.txt', '::248\n');
-  const helpers = run(slice('function buildF50Ipv6DnsCompatFunctions', 'function buildF50InspectHelpers')
+  const helpers = run(pluginCode('buildF50Ipv6DnsCompatFunctions buildF50TableProbe buildF50NatProbe')
     + 'buildF50Ipv6DnsCompatFunctions()', { F50_ROOT_FALLBACK: dir });
   try {
     const sysNet = path.join(dir, 'sys/net');
@@ -1523,7 +1542,7 @@ test('IPv6 bypass suffixes wait for a LAN /64 instead of using an uplink', () =>
 test('config-package cleanup removes neighbor stages even if commit never started', async () => {
   const dir = temp(), target = write(dir, 'config.yaml', 'original'), input = write(dir, 'upload.zip', 'archive');
   let script = '';
-  const restore = run(slice('const packageOutputValues =', 'const packageUploadEl =')
+  const restore = run(pluginCode('packageOutputValues restoreConfigPackageFromFile')
     + 'restoreConfigPackageFromFile', {
     createRandomString: () => 'fixture',
     configPackageBackupFiles: () => [{ label: 'config.yaml', path: target }],

@@ -7,27 +7,21 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
+const { declarations, serviceCode } = require('./plugin_source');
 
 const root = path.resolve(__dirname, '../..');
 const source = fs.readFileSync(path.resolve(root, process.env.F50_PLUGIN || '猫猫TProxy.js'), 'utf8');
-const { readSourceRange } = require('../../scripts/source_sections');
 const yq = process.env.F50_TEST_YQ;
 const quote = value => `'${String(value).replace(/'/g, `'"'"'`)}'`;
 const plain = value => JSON.parse(JSON.stringify(value));
-const servicePatchVersions = Object.fromEntries([...source.matchAll(/^\s+(KANO_[A-Z0-9_]+):\s*(\d+),?$/gm)]
-  .map((match) => [match[1], Number(match[2])]));
-const servicePatchMarker = (name) => `# ${name}=${servicePatchVersions[name]}`;
-function slice(start, end) {
-  return readSourceRange(source, 'all_plugin', start, end);
-}
-const shared = slice('const F50_PORTS', 'let f50BackendReady');
+const shared = serviceCode(source);
 const api = vm.runInNewContext(shared
-  + slice('function buildF50NetworkCompatHelpers()', 'function buildF50InspectHelpers()')
-  + slice('function createPrivateRouteLogic()', '// SPDX-License-Identifier: AGPL-3.0-or-later')
+  + declarations(source, `buildF50NetworkCompatHelpers buildF50Tun6CompatFunctions buildF50Ipv6DnsCompatFunctions
+    buildF50TableProbe buildF50NatProbe`)
+  + declarations(source, 'createPrivateRouteLogic')
   + '\n({functions:buildF50OriginalConfigFunctions, patch:buildF50OriginalServicePatchScript, tun:buildF50Tun6CompatFunctions, runtime:createPrivateRouteLogic().runtime})', {
   F50_ZASHBOARD_UI_URL: 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip',
   shellQuote: quote,
-  f50ServicePatchMarker: servicePatchMarker,
 });
 const helpers = api.functions().split('\numask 077\nF50_OPERATION_LOCK=')[0];
 
@@ -273,7 +267,7 @@ for (const [oldSecret, incoming, expected] of [
   const target = write(f.dir, 'Proxy/config.yaml', JSON.stringify({ secret: oldSecret }));
   const stage = write(f.dir, 'Proxy/stage.yaml', JSON.stringify({ secret: incoming, rules: ['MATCH,DIRECT'] }));
   const commit = vm.runInNewContext(shared
-    + slice('const commitStagedYaml =', 'const kprBaseWriteYamlObjectAtomic =')
+    + declarations(source, 'commitStagedYaml')
     + '\ncommitStagedYaml', {
     F50_ZASHBOARD_UI_URL: 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip',
     shellQuote: quote, CLASH_DIR: f.dir, CLASH_CONFIG: target,
@@ -539,7 +533,7 @@ x-review:
   const expected = read(stage);
   expected.secret = 'existing-secret';
   const commit = vm.runInNewContext(shared
-    + slice('const commitStagedYaml =', 'const kprBaseWriteYamlObjectAtomic =')
+    + declarations(source, 'commitStagedYaml')
     + '\ncommitStagedYaml', {
     F50_ZASHBOARD_UI_URL: 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip',
     shellQuote: quote, CLASH_DIR: f.dir, CLASH_CONFIG: target,

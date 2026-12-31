@@ -7,19 +7,16 @@ const path = require('node:path');
 const os = require('node:os');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
+const { yamlReaderCode, yamlCode, declarations, profileCode, controlledCode, managedCode, providerCode } = require('./plugin_source');
 
 const source = fs.readFileSync(path.resolve(__dirname, '../..', process.env.F50_PLUGIN || '猫猫TProxy.js'), 'utf8');
-const { readSourceRange } = require('../../scripts/source_sections');
-function slice(start, end) {
-  return readSourceRange(source, 'all_plugin', start, end);
-}
 const plain = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
 const api = vm.runInNewContext(
-  slice('const F50_ZASHBOARD_UI_URL', 'function buildF50EmergencyScript')
-  + slice('function createPrivateRouteLogic()', '// SPDX-License-Identifier: AGPL-3.0-or-later')
-  + slice('const yamlScalar =', '// yq is an advanced-feature dependency')
-  + slice('const providerNameFor', 'const readConfigSource')
-  + slice('const buildManagedProxyProviders', 'const buildF50TemplateObject')
+  profileCode(source) + controlledCode(source)
+  + declarations(source, 'createPrivateRouteLogic')
+  + yamlCode(source)
+  + providerCode(source) + declarations(source, 'normalizeSubRuleModeValue readCurrentSubRuleMode parseSubRuleModeFromText')
+  + managedCode(source)
   + '\n({ runtime:createPrivateRouteLogic().runtime, merge:f50DeepMerge, profiles:F50_FIXED_PROFILES, normalize:normalizeManagedTemplateObject, dump:dumpConfigYaml, shape:assertTemplateShapeForWrite })', {
     ZASHBOARD_UI_DIR: 'WebUI/zashboard', ZASHBOARD_UI_URL: 'https://example.test/dashboard.zip',
     currentProviderUserAgent: 'test-agent', isHttpUrl: value => /^https?:\/\//.test(value),
@@ -40,12 +37,12 @@ function yamlBridge(t) {
   fs.mkdirSync(path.join(dir, 'Tools'));
   fs.writeFileSync(path.join(dir, 'Tools/yq_linux_arm64'), `#!/bin/sh\nexec ${quote(process.env.F50_TEST_YQ)} "$@"\n`, { mode: 0o755 });
   const read = vm.runInNewContext(
-    slice('const F50_ZASHBOARD_UI_URL', 'function buildF50EmergencyScript')
-    + slice('function f50AssertSafeJsonNumbers', 'function f50HealthLayers')
-    + slice('function buildF50RedactFunction()', 'function buildF50PanelConfigCheck()')
-    + slice('function buildF50ShellBase()', 'function buildF50ProcessHelpers(')
-    + slice('const yamlScalar =', '// yq is an advanced-feature dependency')
-    + slice('const yqExecutableCheckCmd', 'const yamlHasGeneratedMarker')
+    profileCode(source) + controlledCode(source)
+    + declarations(source, 'f50AssertSafeJsonNumbers')
+    + declarations(source, 'buildF50RedactFunction')
+    + declarations(source, 'buildF50ShellBase')
+    + yamlCode(source)
+    + yamlReaderCode(source)
     + '\nreadYamlObject', {
       CLASH_DIR: dir, shellQuote: quote, prepareYqRuntimeCmd: () => `KANO_YQ_TMP=${quote(dir)}`,
       runShellWithRoot: async script => {

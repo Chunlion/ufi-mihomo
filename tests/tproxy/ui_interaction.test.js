@@ -7,11 +7,13 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.resolve(__dirname, '../..', '猫猫TProxy.js'), 'utf8');
-const { readSourceRange } = require('../../scripts/source_sections');
-
-function slice(start, end) {
-  return readSourceRange(source, 'all_plugin', start, end);
-}
+const { declarations, forEachUsing } = require('./plugin_source');
+const diagnosticCode = declarations(source, 'F50_SERVICE_FEATURE_MIN_VERSION showStatusDiagnostic');
+const policyReader = declarations(source, [
+  'normalizeMac normalizeIpLike normalizeIpv6SuffixLike extractIpv6SuffixCandidate isBypassableIpv6Address',
+  'deviceNoteText parseDeviceBypassLine readDeviceBypassNotes normalizeDeviceBypassText readPolicyState',
+].join(' '));
+const ipv6Preference = declarations(source, 'f50IsPlainObject f50DeepClone f50DeepMerge syncConfigIpv6Preference');
 
 function makeFakeElement(tag, ownerDoc) {
   const attrs = new Map();
@@ -213,7 +215,8 @@ test('bindDialogKeyboard adds ARIA dialog semantics, normalizes button types, tr
 
   let closed = 0;
   const api = vm.runInNewContext(
-    slice('  const fitDialogWidth =', '  const askConfirm =') + '\n({ bindDialogKeyboard, keyboardDialogs })',
+    declarations(source, 'keyboardDialogs topKeyboardDialog ensureDialogButtonTypes getDialogFocusables onDialogKeydown bindDialogKeyboard')
+      + '\n({ bindDialogKeyboard, keyboardDialogs })',
     { document: doc, window: { innerWidth: 1280 }, MutationObserver: class { observe() {} disconnect() {} } },
   );
 
@@ -253,7 +256,7 @@ test('bindTextareaTabIndent indents and outdents without replacing selected text
   textarea.selectionEnd = 6;
 
   const { bindTextareaTabIndent } = vm.runInNewContext(
-    slice('  const bindTextareaTabIndent =', '  const askConfirm =') + '\n({ bindTextareaTabIndent })',
+    declarations(source, 'bindTextareaTabIndent') + '\n({ bindTextareaTabIndent })',
     { Event: class { constructor(type) { this.type = type; } } },
   );
   bindTextareaTabIndent(textarea);
@@ -292,7 +295,7 @@ test('bindTextareaTabIndent indents and outdents without replacing selected text
 test('createDirtyCloseGuard closes clean dialogs immediately and prompts when dirty', async () => {
   let dirty = false, closed = 0, prompts = 0, answer = false;
   const { createDirtyCloseGuard } = vm.runInNewContext(
-    slice('  const createDirtyCloseGuard =', '  // 单行文本输入框') + '\n({ createDirtyCloseGuard })',
+    declarations(source, 'createDirtyCloseGuard') + '\n({ createDirtyCloseGuard })',
     { askConfirm: async () => { prompts++; return answer; } },
   );
   const guard = createDirtyCloseGuard(() => { closed++; }, () => dirty, null);
@@ -321,7 +324,7 @@ test('confirmWithDialog prefers styled async confirm when activeUiConfirm is set
     readF50OperationInFlight: () => ({ label: '更新', at: 1700000000000 }),
   };
   const api = vm.runInNewContext(
-    slice('let activeUiConfirm = null;', 'async function installF50PackageAtDevicePath')
+    declarations(source, 'activeUiConfirm confirmWithDialog confirmF50OperationNotInFlight')
     + '\n({ confirm: confirmF50OperationNotInFlight, setUi: (fn) => { activeUiConfirm = fn; } })',
     ctx,
   );
@@ -358,7 +361,7 @@ test('updateDeviceBypassScope dims and disables IPv6, QUIC, and DNS hijack contr
     elements.set('#' + id, el);
   }
   const update = vm.runInNewContext(
-    slice('    const updateDeviceBypassScope =', "    get('#mm_policy_traffic_mode').addEventListener") + '\nupdateDeviceBypassScope',
+    declarations(source, 'updateDeviceBypassScope') + '\nupdateDeviceBypassScope',
     { get: (sel) => elements.get(sel), setText: (el, t) => { el.textContent = t; }, syncIpv6DnsHint() {} },
   );
 
@@ -387,7 +390,7 @@ test('showStatusDiagnostic refresh button re-runs probes cleanly in place', asyn
   const root = doc.createElement('div');
   let probeRuns = 0;
   const run = vm.runInNewContext(
-    slice('  const showStatusDiagnostic = async', '  const sanitizeConfigForTProxy =') + '\nshowStatusDiagnostic',
+    diagnosticCode + '\nshowStatusDiagnostic',
     {
       document: doc,
       showInfoDialog: (id, title, bodyHtml) => {
@@ -461,7 +464,7 @@ test('importSub supports multiline paste splitting and row reordering with dynam
   dialogEl.firstElementChild = dialogEl;
 
   await vm.runInNewContext(
-    slice('    const importSub = async', '    // 创建订阅链接按钮') + '\nimportSub()',
+    declarations(source, 'importSub') + '\nimportSub()',
     {
       document: doc,
       Event: class { constructor(type) { this.type = type; } },
@@ -581,8 +584,8 @@ test('updateRuntimeGuidance switches quick bar and web panel placeholder across 
   };
   const clicks = [];
   const { renderRuntimeStatus } = vm.runInNewContext(
-    slice('  let currentRuntimeUiState =', '  let runningStatusRequestId =')
-      + slice('    const runQuickAction = (action) => {', '    let colTimer = null;') + '\n({ renderRuntimeStatus })',
+    declarations(source, 'currentRuntimeUiState updateRuntimeGuidance renderRuntimeStatus runQuickAction')
+      + forEachUsing(source, 'runQuickAction') + '\nupdateRuntimeGuidance();\n({ renderRuntimeStatus })',
     {
       document: doc, setText: (el, t) => { el.textContent = t; }, resetChildren: (el) => { el.children.length = 0; },
       quickRunBtn: { click: () => clicks.push('quickRun') },
@@ -623,9 +626,7 @@ test('updateRuntimeGuidance switches quick bar and web panel placeholder across 
 
 test('syncConfigIpv6Preference syncs ipv6/dns.ipv6 on toggle or template mode and clears empty tun.inet6-address', () => {
   const { syncConfigIpv6Preference } = vm.runInNewContext(
-    slice('function f50IsPlainObject(', 'const PROFILE_BASE =')
-    + slice('function syncConfigIpv6Preference(', 'async function kprSaveNetworkState(')
-    + '\n({ syncConfigIpv6Preference })',
+    ipv6Preference + '\n({ syncConfigIpv6Preference })',
   );
 
   const cfg = { ipv6: false, dns: { enable: true, ipv6: false }, tun: { enable: true, 'inet6-address': [] } };
@@ -647,9 +648,8 @@ test('kprSaveNetworkState syncs config ipv6 and dns.ipv6 when toggling IPv6 even
   const shapedInputs = [];
   const restarts = [], writes = [];
   let running = false, restored = false;
-  const baseCode = slice('function f50IsPlainObject(', 'const PROFILE_BASE =')
-    + slice('const NETWORK_RUNTIME_FIELDS =', 'async function normalizeIpv6DnsCapability(')
-    + slice('function syncConfigIpv6Preference(', '  // Progress advances only at completed checkpoints');
+  const baseCode = ipv6Preference
+    + declarations(source, 'NETWORK_RUNTIME_FIELDS NETWORK_EXTRA_FIELDS NETWORK_LIST_FIELDS networkStateKey kprSaveNetworkState');
   const save = vm.runInNewContext(
     baseCode + '\nkprSaveNetworkState',
     {
@@ -712,7 +712,7 @@ test('showStatusDiagnostic surfaces IPv6 NAT downgrade and config.yaml ipv6:fals
   const doc = makeFakeDocument();
   let summaryHtml = '', detailHtml = '';
   const run = vm.runInNewContext(
-    slice('  const showStatusDiagnostic = async', '  const sanitizeConfigForTProxy =') + '\nshowStatusDiagnostic',
+    diagnosticCode + '\nshowStatusDiagnostic',
     {
       document: doc,
       showInfoDialog: () => {
@@ -760,10 +760,7 @@ test('showStatusDiagnostic surfaces IPv6 NAT downgrade and config.yaml ipv6:fals
 
 test('readPolicyState and kprReadOptions surface F50_OPERATION_BUSY instead of masking it', async () => {
   const { readPolicyState } = vm.runInNewContext(
-    slice('const normalizeMac', 'const ensurePolicyToolsScript')
-    + slice('const normalizeIpLike', 'const normalizeDomainRuleText')
-    + slice('  const readPolicyState =', '  const updateModeBadge =')
-    + '\n({ readPolicyState })',
+    policyReader + '\n({ readPolicyState })',
     {
       KPR: { cidr: () => ({ family: 0 }) },
       CLASH_POLICY_OPTIONS_FILE: '/clash/Policy/options.conf',
@@ -781,7 +778,7 @@ test('readPolicyState and kprReadOptions surface F50_OPERATION_BUSY instead of m
   await assert.rejects(readPolicyState(), /设备正忙：已有其他页面或操作正在占用设备锁/);
 
   const kprReadOptions = vm.runInNewContext(
-    slice('function readF50TproxyPortCmd()', 'async function kprReadConnected(') + '\nkprReadOptions',
+    declarations(source, 'readF50TproxyPortCmd kprReadOptions') + '\nkprReadOptions',
     {
       F50_PORTS: { tproxy: 7895, dns: 1053 },
       CLASH_POLICY_OPTIONS_FILE: '/clash/Policy/options.conf',
@@ -795,7 +792,7 @@ test('readPolicyState and kprReadOptions surface F50_OPERATION_BUSY instead of m
 
 test('IPv6 bypass suffix helpers normalize, extract, split on save, and merge cleanly on read', async () => {
   const kpr = vm.runInNewContext(
-    slice('function createPrivateRouteLogic()', '// SPDX-License-Identifier: AGPL-3.0-or-later') + '\ncreatePrivateRouteLogic()',
+    declarations(source, 'createPrivateRouteLogic') + '\ncreatePrivateRouteLogic()',
   );
   const scripts = [];
   const ctx = {
@@ -851,10 +848,8 @@ test('IPv6 bypass suffix helpers normalize, extract, split on save, and merge cl
     },
   };
   const api = vm.runInNewContext(
-    slice('const normalizeMac', 'const ensurePolicyToolsScript')
-    + slice('const normalizeIpLike', 'const normalizeDomainRuleText')
-    + slice('  const readPolicyState =', '  const updateModeBadge =')
-    + slice('const normalizeDomainRuleText =', 'const applyPolicyToolsRules =')
+    policyReader
+    + declarations(source, 'normalizeDomainRuleText normalizeIpRuleText normalizePolicyRules kprBaseSavePolicyState')
     + '\n({ normalizeIpv6SuffixLike, extractIpv6SuffixCandidate, normalizeDeviceBypassText, readPolicyState, kprBaseSavePolicyState })',
     ctx,
   );
@@ -904,7 +899,7 @@ test('local file editor protects its draft during saving and after a device-side
   shell.querySelector = id => controls[id];
   let isDirty, readCount = 0;
   const open = vm.runInNewContext(
-    slice('const showEditableLocalFilesDialog =', 'const editBtn =') + '\nshowEditableLocalFilesDialog',
+    declarations(source, 'showEditableLocalFilesDialog') + '\nshowEditableLocalFilesDialog',
     {
       editableLocalFiles: () => [file], findEditableLocalFile: value => value === file.path ? file : null,
       escapeHtml: String, createFixedToast: () => ({ el: shell, close() {} }),

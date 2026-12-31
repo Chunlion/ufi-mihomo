@@ -1,4 +1,5 @@
 const fs=require('fs'),vm=require('vm'),assert=require('assert'),cp=require('child_process'),os=require('os'),path=require('path');
+const {declarations}=require('../tproxy/plugin_source');
 const ctx={crypto:require('crypto').webcrypto,TextEncoder,Uint8Array,DataView,BigInt,CryptoJS:require('./vendor/crypto-js.js'),shellQuote:v=>"'"+String(v).replace(/'/g,"'\\''")+"'"};
 vm.createContext(ctx);vm.runInContext(fs.readFileSync('gist-sync/plugin-gist.js','utf8')+'\nthis.api={parse:f50GistParse,exec:f50GistExec,dispatch:f50GistDispatch};',ctx);
 const checks=[];function check(name,fn){fn();checks.push({name,result:'PASS'});}
@@ -72,17 +73,22 @@ printf '%s\\n' '{"ok":true}'
  assert.equal((await ctx.api.dispatch('disable')).ok,true);
  checks.push({name:'non-secret control needs no CryptoJS BigInt or transport key',result:'PASS'});
  const source=fs.readFileSync('猫猫TProxy.js','utf8');
- const install=source.slice(source.indexOf('async function installF50PackageAtDevicePath('),source.indexOf('async function installF50PackageFromNetwork('));
+ const install=declarations(source,'F50_OPERATION_MARK markF50OperationInFlight clearF50OperationInFlight')
+  +declarations(source,'refreshBootButtonState pluginArtifactsRemoved f50BackendReady runtimePreflightCache installF50PackageAtDevicePath');
  for(const scenario of ['status_unknown','scheduler_unknown','ready']){
   let calls=0,finished=null,color='';
+  const storage=new Map();
   const sandbox={lastInstallDiagnostic:null,buildF50InspectScript:()=>'',buildF50InstallScript:()=>'',
+   localStorage:{setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
    operationStage(){},invalidateStatusSnapshot(){},invalidateBinarySnapshot(){},
    runShellWithRoot:async()=>({success:true,deviceCompleted:true,deviceExitCode:0,content:++calls===1?'F50_INSPECT_OK=1':'F50_INSTALL_COMPONENTS_OK=1\nF50_INSTALL_TRANSACTION_STATE=complete\nKANO_INSTALL_OK=1\nF50_INSTALL_STATUS=installed_stopped'}),
    f50GistExec:async()=>{throw Error('generic installation must not probe Gist');},
    f50GistMessage:String,f50Diagnostic:()=>({}),safeTextToHtml:String,
    operationFinish:ok=>{finished=ok;},createToast:(message,kind)=>{color=kind;}};
-  vm.createContext(sandbox);vm.runInContext(install+'\nthis.install=installF50PackageAtDevicePath;',sandbox);
+  vm.createContext(sandbox);vm.runInContext(install+'\nmarkF50OperationInFlight("install");this.install=installF50PackageAtDevicePath;',sandbox);
+  assert.equal(storage.size,1);
   const result=await sandbox.install('/fixture.zip');
+  assert.equal(storage.size,0,'completed install clears the pending operation');
   assert.equal(result,true);assert.equal(finished,true);assert.equal(sandbox.lastInstallDiagnostic.ok,true);
   assert.equal(color,'green');
   checks.push({name:'post-install '+scenario+' never reports unconfirmed Gist success',result:'PASS'});

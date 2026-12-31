@@ -1,4 +1,5 @@
 const fs=require('fs'),vm=require('vm'),assert=require('assert');
+const {declarations}=require('../tproxy/plugin_source');
 let state={ok:true,settings:{revision:4,generation:'g1',url:'https://gist.githubusercontent.com/u/abcde/raw/one.age',auto:false,intervalHours:6},identitySet:true,ageReady:true,jobs:[]};
 const elements=new Map();function elem(){return {value:'',checked:false,disabled:false,placeholder:'',textContent:'',isConnected:true,classList:{add(){}}};}
 const root=elem();root.querySelector=selector=>{if(!elements.has(selector))elements.set(selector,elem());return elements.get(selector);};
@@ -15,7 +16,10 @@ const ctx={document:{body:{},createElement:elem},window:{confirm:()=>confirm},Mu
   return {ok:true};
  },f50GistDispatch:async (a,r)=>{action=a;requests.push([a,JSON.parse(JSON.stringify(r))]);if(a==='save'){state.settings.revision++;state.settings.url=r.url;state.settings.auto=r.auto;state.settings.intervalHours=r.intervalHours;}return {ok:true,job:'0123456789abcdef0123456789abcdef'};}
 };
-vm.createContext(ctx);const glue=fs.readFileSync('gist-sync/plugin-gist.js','utf8');vm.runInContext(glue.slice(glue.indexOf('  const f50GistCleanUrl'))+'\nthis.f50GistCleanUrl=f50GistCleanUrl;this.f50GistValidUrl=f50GistValidUrl;',ctx);vm.runInContext(fs.readFileSync('gist-sync/ui-gist.js','utf8')+'\nthis.button=gistSyncBtn;',ctx);
+vm.createContext(ctx);
+const glue=fs.readFileSync('gist-sync/plugin-gist.js','utf8');
+vm.runInContext(declarations(glue,'f50GistCleanUrl f50GistValidUrl')+'\nthis.f50GistCleanUrl=f50GistCleanUrl;this.f50GistValidUrl=f50GistValidUrl;',ctx);
+vm.runInContext(fs.readFileSync('gist-sync/ui-gist.js','utf8')+'\nthis.button=gistSyncBtn;',ctx);
 const checks=[];const check=(n,f)=>{f();checks.push({name:n,passed:true});};
 (async()=>{
  await ctx.button.onclick();

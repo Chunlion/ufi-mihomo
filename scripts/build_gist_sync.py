@@ -62,6 +62,9 @@ def main():
     wrapper=(ROOT/'binary-helper/kano-f50-helper').read_text(encoding='utf-8')
     (tools/'kano-f50-helper').write_text(wrapper,encoding='utf-8',newline='\n')
     age,license=age_files();(tools/'age').write_bytes(age);(tools/'age.LICENSE').write_bytes(license)
+    # QEMU runs the staged tools directly, before ZIP permissions take effect.
+    for name in ('age','kano-gist-sync','kano-f50-helper'):
+        (tools/name).chmod(0o755)
     names=sorted(OWNED-{'Tools/full-component-release.json','Tools/gist-sync-component.json'})
     manifest={'version':release['version'],'protocol':release['protocol'],'platform':'linux-arm64','age_included':True,'files':{n:sha((BUILD/'clash'/n).read_bytes()) for n in names}}
     (tools/'gist-sync-component.json').write_text(json.dumps(manifest,indent=2)+'\n',encoding='utf-8',newline='\n')

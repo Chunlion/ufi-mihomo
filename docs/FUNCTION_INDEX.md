@@ -33,7 +33,9 @@
 | Zashboard 面板 | `ensureZashboardPanelReady`、`buildPanelUrl`、`refreshPanel` | 本地控制 API、面板资源与地址缓存 | `panel_open.test.js` |
 | Gist 与加密同步 | `f50GistDispatch`、`f50GistManaged`、`f50GistUpdateSources` | 加密请求、Gist 设置、订阅状态；[原生实现](../gist-sync/native/) | `gist_sources.test.js`、原生 Go 测试 |
 
-Service 的兼容脚本由 `buildF50OriginalServicePatchScript` 等生成，[refresh_package_service.js](../scripts/refresh_package_service.js) 同步到包内 `Scripts/Clash.Service`；浏览器发起的操作和设备开机直接运行 Service 是两条入口。Controller（clashctl）完整源码不在仓库，[patch_controller_http.js](../scripts/patch_controller_http.js) 仅负责既有 HTTP 兼容补丁。[binary-helper](../binary-helper/) 是单独的辅助程序，Mihomo 是实际代理核心。
+Service 的兼容脚本由 `buildF50OriginalServicePatchScript` 等生成，[refresh_package_service.js](../scripts/refresh_package_service.js) 同步到包内 `Scripts/Clash.Service`。浏览器发起的操作和设备开机直接运行 Service 是两条入口。Controller（clashctl）完整源码不在仓库，[patch_controller_http.js](../scripts/patch_controller_http.js) 仅负责既有 HTTP 兼容补丁。Mihomo 是实际代理核心。
+
+[build_gist_sync.py](../scripts/build_gist_sync.py) 打包合并后的 Go 程序、[helper 转发脚本](../binary-helper/kano-f50-helper) 和 ARM64 控制器。[Go 入口](../gist-sync/native/main.go) 分发 GistSync 与 [辅助命令](../binary-helper/helper/helper.go)。分发、包成员及转发回归分别见 [multicall_test.go](../gist-sync/native/multicall_test.go)、[package-check.py](../tests/gist-sync/package-check.py) 和 [release_consistency.test.js](../tests/tproxy/release_consistency.test.js)。
 
 [开机自启修复.js](../开机自启修复.js)、[USB网络模式切换插件.js](../USB网络模式切换插件.js) 是独立插件，不属于主插件卸载范围。
 

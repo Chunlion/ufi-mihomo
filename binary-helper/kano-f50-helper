@@ -1,0 +1,2 @@
+#!/system/bin/sh
+KANO_F50_HELPER_ENTRY=1 exec "${0%/*}/kano-gist-sync" "$@"

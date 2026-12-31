@@ -1,5 +1,5 @@
 //go:build windows
 
-package main
+package helper
 
 func syncParentDirectory(string) error { return nil }

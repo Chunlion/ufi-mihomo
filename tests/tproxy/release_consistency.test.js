@@ -20,6 +20,34 @@ function unpack(name) {
 }
 const service = unpack('Scripts/Clash.Service');
 
+test('packaged helper forwards commands, paths and exit codes to the combined executable', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f50 helper '));
+  try {
+    const entry = path.join(dir, 'kano-f50-helper');
+    const binary = path.join(dir, 'kano-gist-sync');
+    fs.writeFileSync(entry, unpack('Tools/kano-f50-helper'), { mode: 0o755 });
+    fs.copyFileSync(path.join(root, 'build/gist-sync/bin/kano-gist-sync-linux-amd64'), binary);
+    fs.chmodSync(binary, 0o755);
+    const invoke = (...args) => spawnSync('sh', [entry, ...args], { encoding: 'utf8' });
+    const gist = spawnSync(binary, ['version'], { encoding: 'utf8' });
+    assert.equal(gist.status, 0, gist.stderr);
+    assert.equal(JSON.parse(gist.stdout).protocol, 1);
+    const helper = invoke('version');
+    assert.equal(helper.status, 0, helper.stderr);
+    assert.deepEqual(JSON.parse(helper.stdout).commands,
+      ['version', 'snapshot', 'clients', 'network-status', 'policy-read', 'convert-subscription']);
+    const input = path.join(dir, 'provider input.yaml'), output = path.join(dir, 'provider output.yaml');
+    fs.writeFileSync(input, 'proxies:\n  - {name: local-test, type: http, server: 127.0.0.1, port: 8080}\n');
+    const converted = invoke('convert-subscription', '--input', input, '--output', output);
+    assert.equal(converted.status, 0, converted.stderr);
+    assert.equal(JSON.parse(converted.stdout).proxyCount, 1);
+    assert.match(fs.readFileSync(output, 'utf8'), /local-test/);
+    const invalid = invoke('not a command');
+    assert.equal(invalid.status, 1);
+    assert.equal(JSON.parse(invalid.stdout).error, 'unknown command: not a command');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('regression core version matches the packaged core', () => {
   const spec = JSON.parse(fs.readFileSync(path.join(root, 'gist-sync/test-tools.json'), 'utf8'));
   const metadata = JSON.parse(unpack('Tools/components.json'));

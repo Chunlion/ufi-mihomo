@@ -8,10 +8,13 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
 	"time"
+
+	"kano-f50-helper-lite/helper"
 )
 
 func emit(v any) { e := json.NewEncoder(os.Stdout); e.SetEscapeHTML(false); _ = e.Encode(v) }
@@ -19,6 +22,19 @@ func emit(v any) { e := json.NewEncoder(os.Stdout); e.SetEscapeHTML(false); _ = 
 var makeApp = defaultApp
 
 func main() {
+	// The package wrapper cannot rely on exec -a in a POSIX shell.
+	helperEntry := os.Getenv("KANO_F50_HELPER_ENTRY") == "1"
+	if helperEntry {
+		os.Unsetenv("KANO_F50_HELPER_ENTRY")
+	}
+	switch filepath.Base(os.Args[0]) {
+	case "kano-f50-helper", "kano-f50-helper-linux-arm64", "kano-f50-helper-amd64":
+		helperEntry = true
+	}
+	if helperEntry {
+		helper.Main()
+		return
+	}
 	args := os.Args[1:]
 	if len(args) == 0 {
 		emit(map[string]any{"ok": false, "code": "missing_command"})

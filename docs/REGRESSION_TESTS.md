@@ -48,7 +48,9 @@ node scripts/verify_plugin.js
 | 压缩与兼容 | `compact.test.js`、`optimization.test.js` | 11 组生成 Shell 逐字节保持、raw string/反斜杠/正则保持、六种 profile 语义不变 |
 | 下载镜像 | `download_archive.test.js` | GitCode→Gitee→GitHub 顺序、首成功停止、全失败保留原因 |
 
-以上均位于 [tests/tproxy](../tests/tproxy)。Go 辅助程序的测试是 [binary-helper/main_test.go](../binary-helper/main_test.go)，在 `binary-helper` 目录运行 `go test ./...`；它不证明闭源 Controller 或 ARM64 设备行为。
+以上均位于 [tests/tproxy](../tests/tproxy)。`go -C binary-helper test ./...` 覆盖[辅助命令](../binary-helper/helper/helper_test.go)，`go -C gist-sync/native test ./...` 包含[合并入口分发测试](../gist-sync/native/multicall_test.go)。设置 `F50_TEST_SUB_HELPER` 时，使用构建出的 Linux/amd64 合并程序，文件名为 `kano-f50-helper-amd64`。
+
+完整构建后运行 `python3 tests/gist-sync/package-check.py` 核对 ZIP 成员、权限、清单和交付副本。`release_consistency.test.js` 在 Linux/amd64 上用包内转发脚本执行实际转换。`http_subscription.test.js` 检查新包不含 ARMv7 控制器，并从历史提交 `83655d6` 提取旧控制器验证升级兼容性，需保留该提交历史。`python3 tests/gist-sync/arm64-components.py` 在 QEMU 下验证两个 ARM64 入口。
 
 ## 独立插件
 

@@ -37,6 +37,22 @@ for (const [input, phase, stage, reason, action] of [
   assert.notEqual(report.reference, 'unknown');
 });
 
+test('install feedback identifies an unsupported proxy type without exposing provider details', () => {
+  const failure = 'F50_INSTALL_CODE=service_failed\nF50_INSTALL_CAUSE=provider private_fixture: node validation failed: time="test" level=info\n'
+    + 'level=error msg="proxy 3: unsupport proxy type: naive"\nSTART_SERVICE_RC=0\nF50_ROLLBACK=restored';
+  const report = installReport(failure);
+  assert.equal(report.stage, '启动并验证核心');
+  assert.match(report.reason, /Mihomo 核心不支持.*节点类型/);
+  assert.match(report.action, /兼容.*核心.*重试/);
+  assert.match(report.state, /已恢复/);
+  assert.match(report.reference, /service_failed.*退出码 0/);
+  assert.doesNotMatch(JSON.stringify(report), /private_fixture|naive|恢复网络|端口占用/);
+
+  const other = installReport(failure.replace('unsupport proxy type: naive', 'invalid port'));
+  assert.match(other.reason, /服务脚本执行失败/);
+  assert.match(other.action, /恢复网络/);
+});
+
 test('install screenshot excludes arbitrary device output while retaining verified rollback and exit code', () => {
   const report = installReport('F50_INSTALL_CODE=service_failed\nF50_ERROR=private_fixture\nhttps://example.invalid/private_fixture\nSTART_SERVICE_RC=8\nF50_ROLLBACK=restored');
   assert.match(report.state, /已恢复/);

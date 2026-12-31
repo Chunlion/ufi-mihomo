@@ -11,7 +11,8 @@ function installCase(options = {}) {
   const writePackage = (relative, text) => write(pkg, relative, text);
   writePackage('Scripts/clashctl_arm64', options.controller ?? '#!/bin/sh\necho F50_CONTROLLER=8.0.0-compat.2.3\n');
   writePackage('Tools/f50-controller.version', '8.0.0-compat.2.3\n');
-  writePackage('Proxy/Clash.Core', '#!/bin/sh\necho Mihomo-test\n');
+  const coreScript = version => `#!/bin/sh\n[ "$1" = -v ] || exit 1\necho "Mihomo Meta ${version} android arm64"\n`;
+  writePackage('Proxy/Clash.Core', options.packageVersion ? coreScript(options.packageVersion) : '#!/bin/sh\necho Mihomo-test\n');
   writePackage('Tools/yq_linux_arm64', `#!/bin/sh\nexec ${quote(yq)} "$@"\n`);
   writePackage('Proxy/config.yaml', options.invalidConfig ? 'rules: [\n' : options.config ?? config);
   writePackage('Tools/template.yaml', config);
@@ -34,6 +35,11 @@ exit ${options.startRc || 0}
   if (options.old) {
     write(root, 'Proxy/config.yaml', config + 'custom-old: retained\n');
     write(root, 'Proxy/Clash.Core', options.tightSpace ? Buffer.alloc(512 * 1024) : 'old core');
+    if (options.installedVersion) {
+      const live = write(root, 'Proxy/Clash.Core', coreScript(options.installedVersion));
+      fs.chmodSync(live, 0o755);
+      write(root, 'Tools/mihomo.version', options.packageVersion + '\n');
+    }
     if (options.largeProvider) write(root, 'Proxy/proxies/local.yaml', Buffer.alloc(512 * 1024));
     write(root, 'Scripts/Clash.Service', '#!/bin/sh\necho START_STATE=started_verified_process\n');
     if (options.stopped) write(root, 'Policy/stopped', 'explicit stop');
@@ -170,6 +176,24 @@ for (const [name, options, status] of [
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 }
+
+for (const [installedVersion, packageVersion, keep] of [
+  ['v1.19.36', 'v1.19.35', true],
+  ['v1.19.36', 'v1.19.9', true],
+  ['v1.19.35', 'v1.19.36', false],
+  ['v1.19.36', 'v1.19.36', false],
+  ['v1.20.0-alpha', 'v1.19.36', false],
+]) test(`component update / installed ${installedVersion}, package ${packageVersion}`, { skip: !yq }, () => {
+  const { dir, root, result } = installCase({ old: true, running: true, installedVersion, packageVersion });
+  try {
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.match(result.stdout, /^F50_INSTALL_STATUS=installed_running$/m);
+    assert.equal(/^F50_CORE_PRESERVED=newer_installed$/m.test(result.stdout), keep);
+    const actual = spawnSync(path.join(root, 'Proxy/Clash.Core'), ['-v'], { encoding: 'utf8' });
+    assert.equal(actual.status, 0, actual.stderr);
+    assert.equal(actual.stdout.trim(), 'Mihomo Meta ' + (keep ? installedVersion : packageVersion) + ' android arm64');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
 
 for (const [name, options, fits] of [
   ['full package replaces old core', {}, true],

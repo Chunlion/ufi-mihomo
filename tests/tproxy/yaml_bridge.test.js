@@ -115,6 +115,28 @@ printf 'SUCCESS=%s\\n' "$?"
   });
 }
 
+test('Android timeout that swallows failures falls back without holding output or leaving a timer', t => {
+  const dir = temp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const script = shellApi().base() + `
+timeout() { shift 3; "$@"; return 0; }
+sleep() { exec sh -c 'echo "$$" > "$TIMER"; exec sleep "$@"' sh "$@"; }
+out=$(f50_limit 10 sh -c '
+  for i in 1 2 3 4 5; do [ -s "$TIMER" ] && break; sleep 0.1; done
+  echo child
+  exit 7
+' 2>&1)
+echo "RESULT=$?:$out"
+read -r timer < "$TIMER" || exit 1
+if kill -0 "$timer" 2>/dev/null; then echo LEAKED_TIMER; exit 1; fi
+`;
+  const started = Date.now();
+  const result = shell(script, { TIMER: path.join(dir, 'timer.pid') });
+  assert.match(result.stdout, /^RESULT=7:child$/m);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.ok(Date.now() - started < 5000, 'timer held the command substitution open');
+});
+
 test('readYamlObject rejects missing generated marker instead of slicing JSON', async () => {
   const read = run(yamlReaderCode(source) + '\nreadYamlObject', {
     CLASH_DIR: '/clash', YAML_BRIDGE_MAX_BYTES: 8388608, shellQuote: quote,

@@ -15,7 +15,14 @@ with zipfile.ZipFile(ROOT/'tproxy-yq.zip') as current:
     assert entry in gist['files'] and (current.getinfo(entry).external_attr>>16)&0o111
     assert current.read(entry)==(ROOT/'binary-helper/kano-f50-helper').read_text(encoding='utf-8').encode()
     assert current.read(entry).startswith(b'#!/system/bin/sh\n')
-    assert json.loads(current.read('Tools/components.json'))['gist_sync']==gist
+    components=json.loads(current.read('Tools/components.json'))
+    assert components['gist_sync']==gist
+    spec=json.loads((ROOT/'gist-sync/test-tools.json').read_text(encoding='utf-8'))['mihomo']
+    core=current.read('Proxy/Clash.Core')
+    assert sha(core)==components['core']['core_sha256']==spec['android_arm64_v8']['binary_sha256']
+    assert len(core)==components['core']['core_bytes']
+    assert current.read('Tools/mihomo.version').decode().strip()==components['core']['version']==spec['version']
+    assert (current.getinfo('Proxy/Clash.Core').external_attr>>16)&0o111
     for name,expected in gist['files'].items():assert sha(current.read(name))==expected,name
     assert gist['age_included'] is True and gist['age_builtin'] is True
     assert 'Tools/age' not in gist['files'] and 'Tools/age' not in current.namelist()

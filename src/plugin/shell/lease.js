@@ -220,13 +220,25 @@ F50_TASK=\${KANO_TPROXY_TASK:-}
 umask 077
 f50_limit() {
   f50_seconds=$1; shift
-  if timeout -k 2 1 true >/dev/null 2>&1; then
+  # Some Android timeout builds accept -k but return zero on child failure.
+  f50_probe=0
+  timeout -k 2 1 sh -c 'exit 9' >/dev/null 2>&1 || f50_probe=$?
+  if [ "$f50_probe" = 9 ]; then
     timeout -k 2 "$f50_seconds" "$@"
   else
     "$@" & f50_child=$!
-    ( sleep "$f50_seconds"; kill -TERM "$f50_child" 2>/dev/null; sleep 2; kill -KILL "$f50_child" 2>/dev/null ) & f50_guard=$!
-    wait "$f50_child"; f50_rc=$?
-    kill "$f50_guard" 2>/dev/null; wait "$f50_guard" 2>/dev/null
+    (
+      # The timer can still have this shell's TERM handler before exec.
+      trap 'kill -KILL "$!"; wait "$!"; exit 0' TERM
+      sleep "$f50_seconds" & wait "$!" || exit 1
+      kill -TERM "$f50_child" || exit 1
+      sleep 2 & wait "$!" || exit 1
+      kill -KILL "$f50_child"
+    ) >/dev/null 2>&1 & f50_guard=$!
+    f50_rc=0
+    wait "$f50_child" || f50_rc=$?
+    kill "$f50_guard" 2>/dev/null || :
+    wait "$f50_guard" 2>/dev/null || :
     case "$f50_rc" in 143) return 124 ;; esac
     return "$f50_rc"
   fi

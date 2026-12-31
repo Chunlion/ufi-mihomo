@@ -1336,6 +1336,7 @@ const F50_DIAGNOSTIC_LABELS = {
   network_apply_failed: '网络接管规则应用失败；请查看具体的防火墙或路由错误。',
   service_finalize_failed: '核心已启动，但 Service 收尾失败；请查看面板重载诊断。',
   service_failed: '服务脚本执行失败；请查看“状态与日志”。',
+  unsupported_proxy_type: '当前 Mihomo 核心不支持配置中的节点类型。',
   start_timeout: '启动失败：等待核心启动超时；请查看“状态与日志”。',
   activation_unverified: '启动失败：服务未返回启动结果。',
   activation_failed: '新组件启动失败；请查看后端返回的具体原因。',
@@ -1357,6 +1358,8 @@ function f50Diagnostic(content, fallback = '操作失败') {
   const get = key => { const row = lines.find(s => s.startsWith(key + '=')); return row ? row.slice(key.length + 1).trim() : ''; };
   const code = get('F50_INSTALL_CODE') || get('F50_START_CODE') || get('F50_CLEAN_ERROR') || get('KANO_INSTALL_ERROR');
   const backend = get('F50_INSTALL_CAUSE') || get('F50_ERROR');
+  const unsupportedProxyType = code === 'service_failed' && /^provider .+: node validation failed:/.test(backend)
+    && /\bproxy \d+: unsupport(?:ed)? proxy type:/.test(safe);
   const cleanup = get('F50_CLEAN_ERROR');
   const cause = backend || cleanup || code;
   const labels = F50_DIAGNOSTIC_LABELS;
@@ -1376,6 +1379,7 @@ function f50Diagnostic(content, fallback = '操作失败') {
   }
   else if (/CONFIG_TEST_FAILED|configuration is not a YAML mapping|yq parse failed|rules must be a list/i.test(cause)) summary = '配置校验未通过；请检查配置格式与策略引用。';
   else if (/policy|iptables|ip6tables|route|downstream|network|TUN|listener/i.test(cause) && code === 'activation_failed') summary = '网络接管规则应用失败：' + cause;
+  else if (unsupportedProxyType) summary = labels.unsupported_proxy_type;
   else if (['activation_failed','service_failed','network_apply_failed'].includes(code) && backend) summary = '启动失败：' + backend;
   const serviceRc = (lines.filter(line => line.startsWith('START_SERVICE_RC=')).pop() || '').slice('START_SERVICE_RC='.length).trim();
   if (!backend && (serviceRc === '124' || serviceRc === '137')) summary = '启动失败：等待核心启动超时；请查看“状态与日志”。';
@@ -1393,7 +1397,8 @@ function f50Diagnostic(content, fallback = '操作失败') {
   }
   const keyLines = lines.filter(line => /^(F50_(?:INSTALL_[A-Z_]+|CONFIG_STATE|BACKUP_LEFT|ERROR|START_(?:CODE|OK)|ROLLBACK|RECOVERY_[A-Z_]+)|KANO_INSTALL_OK|START_SERVICE_RC|START_STATE)=/.test(line));
   const details = safe.length <= 6000 ? safe : keyLines.slice(0, 12).join('\n').slice(0, 2500) + '\n[OUTPUT_TRUNCATED]\n' + safe.slice(-3500);
-  return {code, summary: summary.slice(0, 280), details, serviceRc, rollback, componentsInstalled, transactionState, ok: false};
+  return {code, summary: summary.slice(0, 280), details, serviceRc, rollback, componentsInstalled, transactionState,
+    ...(unsupportedProxyType ? {unsupportedProxyType: true} : {}), ok: false};
 }
 function f50Error(content) { return f50Diagnostic(content).summary; }
 
@@ -1464,6 +1469,10 @@ function f50InstallReport(diagnostic, phase) {
   } else if (/^(invalid_config|invalid_subscription|config|secret_|panel_config|user_data_|preserve_|gist_)/.test(code)) {
     stage = '迁移和校验配置';
     action = code === 'invalid_subscription' ? '检查订阅地址，使用不含账号密码的 HTTP 或 HTTPS 链接。' : '备份现有配置，检查 YAML 格式及配置目录的读写权限后重试。';
+  } else if (diagnostic.unsupportedProxyType) {
+    stage = '启动并验证核心';
+    reason = F50_DIAGNOSTIC_LABELS.unsupported_proxy_type;
+    action = '请升级 Mihomo 核心，或使用包含兼容核心的组件包重试。';
   } else if (/^(network_apply|tun|service_failed|service_finalize|start_timeout|activation_)/.test(code)) {
     stage = code === 'network_apply_failed' ? '应用网络接管规则' : '启动并验证核心';
     const cause = details.match(/^F50_(?:INSTALL_CAUSE|ERROR)=(ip6?tables_apply_failed|policy_apply_failed|core_start_failed|curl_executable_unavailable)$/m)?.[1];
@@ -1662,13 +1671,25 @@ F50_TASK=\${KANO_TPROXY_TASK:-}
 umask 077
 f50_limit() {
   f50_seconds=$1; shift
-  if timeout -k 2 1 true >/dev/null 2>&1; then
+  # Some Android timeout builds accept -k but return zero on child failure.
+  f50_probe=0
+  timeout -k 2 1 sh -c 'exit 9' >/dev/null 2>&1 || f50_probe=$?
+  if [ "$f50_probe" = 9 ]; then
     timeout -k 2 "$f50_seconds" "$@"
   else
     "$@" & f50_child=$!
-    ( sleep "$f50_seconds"; kill -TERM "$f50_child" 2>/dev/null; sleep 2; kill -KILL "$f50_child" 2>/dev/null ) & f50_guard=$!
-    wait "$f50_child"; f50_rc=$?
-    kill "$f50_guard" 2>/dev/null; wait "$f50_guard" 2>/dev/null
+    (
+      # The timer can still have this shell's TERM handler before exec.
+      trap 'kill -KILL "$!"; wait "$!"; exit 0' TERM
+      sleep "$f50_seconds" & wait "$!" || exit 1
+      kill -TERM "$f50_child" || exit 1
+      sleep 2 & wait "$!" || exit 1
+      kill -KILL "$f50_child"
+    ) >/dev/null 2>&1 & f50_guard=$!
+    f50_rc=0
+    wait "$f50_child" || f50_rc=$?
+    kill "$f50_guard" 2>/dev/null || :
+    wait "$f50_guard" 2>/dev/null || :
     case "$f50_rc" in 143) return 124 ;; esac
     return "$f50_rc"
   fi
@@ -3334,6 +3355,24 @@ probe=$(CLASH_ROOT="$PKG" f50_limit 5 "$PKG/Scripts/clashctl_arm64" version 2>&1
 case "$probe" in *F50_CONTROLLER=?*) ;; *) f50_install_fail controller_protocol_mismatch; exit 1 ;; esac
 probe=$(f50_limit 5 "$PKG/Proxy/Clash.Core" -v 2>&1); probe_rc=$?
 [ "$probe_rc" = 0 ] || { f50_install_fail core_not_executable "$probe"; exit 1; }
+# A separately upgraded core can be newer than its package metadata. Compare actual stable builds.
+live_core="$F50_ROOT/Proxy/Clash.Core"
+if [ -f "$live_core" ] && [ -x "$live_core" ] && [ ! -L "$live_core" ] &&
+   live_banner=$(f50_limit 5 "$live_core" -v 2>/dev/null) &&
+   awk -v live="$live_banner" -v pkg="$probe" '
+     function parse(banner, v) {
+       if (banner !~ /^Mihomo Meta v[0-9]+[.][0-9]+[.][0-9]+([[:space:]]|$)/) return 0
+       split(substr(banner,14), v, /[.[:space:]]/)
+       return 1
+     }
+     BEGIN {
+       if (!parse(live,a) || !parse(pkg,b)) exit 1
+       for (i=1;i<=3;i++) if (a[i]+0!=b[i]+0) exit !(a[i]+0>b[i]+0)
+       exit 1
+     }'; then
+  cp -p "$live_core" "$PKG/Proxy/Clash.Core" || { f50_install_fail preserve_user_data_failed; exit 1; }
+  echo F50_CORE_PRESERVED=newer_installed
+fi
 f50_patch_service "$PKG/Scripts/Clash.Service" || { f50_install_fail service_patch_failed; exit 1; }
 sh -n "$PKG/Scripts/Clash.Service" || { f50_install_fail service_script_invalid; exit 1; }
 probe=$(CLASH_ROOT="$PKG" f50_limit 5 sh "$PKG/Scripts/Clash.Service" version 2>&1); probe_rc=$?

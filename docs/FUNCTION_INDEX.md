@@ -24,7 +24,8 @@
 | 功能 | 搜索符号 | 输入、状态或输出 | 定向测试 |
 | --- | --- | --- | --- |
 | 页面、状态和诊断 | `readStatusSnapshot`、`readBinarySnapshot`、`showStatusDiagnostic`、`f50Diagnostic` | 核心进程、API、配置与接管快照；未知不等于故障 | `diagnostic_degrade.test.js`、`ui_interaction.test.js` |
-| 下载、安装、升级 | `installF50PackageFromNetwork`、`installF50PackageAtDevicePath`、`buildF50InstallScript`、`f50InstallReport` | 组件 ZIP、空间预检、Service 候选及旧环境回滚 | `download_archive.test.js`、`optimization_install.test.js`、`release_consistency.test.js` |
+| 下载、安装、升级 | `installF50PackageFromNetwork`、`installF50PackageAtDevicePath`、`buildF50InstallScript`、`f50InstallReport` | 组件 ZIP、空间预检、保留新版 Mihomo、节点类型兼容性提示与回滚 | `download_archive.test.js`、`optimization_install.test.js`、`diagnostic_degrade.test.js`、`release_consistency.test.js` |
+| Shell 超时与退出码 | [buildF50ShellBase](../src/plugin/shell/lease.js) 中的 `f50_limit` | 探测设备 timeout 是否透传非零退出码，必要时改用子进程计时 | `yaml_bridge.test.js` |
 | 启停、开机、卸载与恢复 | `buildF50StartScript`、`buildF50ServiceLeaseGate`、`buildF50EmergencyScript`、`performF50Uninstall` | 操作租约、任务回执、`Policy/stopped`、受管资源最终复查 | `reliability.test.js`、`optimization_network.test.js` |
 | 配置、模板、覆写及备份 | `prepareTemplateFromBase`、`commitStagedYaml`、`applyUiRuleOverridesToConfig`、`restoreConfigPackageFromFile` | 基础模板、来源标记、运行 YAML、覆写文件及配置包 | `config_semantics.test.js`、`config_package.test.js`、`reliability.test.js` |
 | 订阅来源、更新、回退 | `readSubscriptionFile`、`saveSubSources`、`updateSubProviders`、`switchHttpProviderToLocal`、`f50_prepare_cached_providers` | 订阅设置、HTTP/file Provider 与节点缓存；有可用缓存才回退，保留原 HTTP 定义 | `optimization_subscription.test.js`、`config_recovery.test.js`、`http_subscription.test.js` |
@@ -47,11 +48,14 @@ Service 的兼容脚本由 `buildF50OriginalServicePatchScript` 等生成，[ref
 
 - 在仓库根目录执行 `npm install --no-package-lock` 安装开发依赖。修改模块后运行 `node scripts/build_plugin.js`，将根目录可读版与模块一同提交。`node scripts/build_plugin.js --check` 只读比对，回归和发布工作流均在组件构建前执行此检查。
 - `npm run build:plugin` 依次运行拼装和 `node scripts/compact_plugin.js --release`，生成 `dist/猫猫TProxy.js`。正式 Release 资产名为 `TProxy.js`，不提交 `dist/`。
+- [组件构建](../scripts/build_gist_sync.py) 从 [test-tools.json](../gist-sync/test-tools.json) 读取共用的 Mihomo 版本。升级时同步更新 Linux 测试包和 Android arm64-v8 的来源及摘要。[package-check.py](../tests/gist-sync/package-check.py) 核对包内实际核心、版本文件及组件清单。
 - `npm run test:fast` 覆盖压缩、发行一致性和伴生插件，`npm run test:full` 覆盖主插件、伴生插件、Go 与镜像同步。功能入口、状态职责或覆盖测试变化时同步更新本索引。
 - [Regression 工作流](../.github/workflows/regression.yml) 在隔离网络中执行 [`node scripts/verify_plugin.js --ci`](../scripts/verify_plugin.js)。先运行 `real_templates.test.js` 的 8 个分片生成离线配置，再由 `config_lifecycle.test.js` 和 `config_recovery.test.js` 验证生命周期、ARM64 控制器与恢复流程。主插件有未运行项时 CI 失败。
 - 修改后按 [回归测试](REGRESSION_TESTS.md) 运行定向用例；涉及发行时通过完整 Regression CI、`compact.test.js` 与组件一致性检查。[Release assets](../.github/workflows/release-assets.yml) 从对应提交构建压缩插件和 `tproxy-yq.zip`，验证附件与 SHA-256 后发布。不改变控制器协议或密钥约定。
 
 ## 验证边界
+
+2026-12-31 F50 TProxy 实测，旧包在校验 `naive` 节点时失败并回滚。换用内置 Mihomo v1.19.36 的组件包后，安装事务完成，核心、API、面板和策略验证通过。配置、来源、策略与模板逐字节保持不变。未验证单节点转发、重启和模式切换。
 
 2026-12-26 F50 双栈 TProxy 实测，Service 兼容段 v19 在删除 IPv6 1776 规则后约 6.1 秒恢复该规则，约 7.4 秒释放操作锁。核心 PID 未变，未触发兜底。此次未测 TUN。
 

@@ -8,7 +8,7 @@ function block(name){return readSourceRange(source,'all_plugin','function '+name
 function arrow(name,next){return readSourceRange(source,'all_plugin','  const '+name+' =','  const '+next+' =');}
 const context={shellQuote:v=>"'"+String(v).replace(/'/g,"'\\''")+"'"};vm.createContext(context);
 const profile=readSourceRange(source,'all_plugin','const F50_ZASHBOARD_UI_URL','function buildF50EmergencyScript');
-vm.runInContext(profile+block('buildF50ConfigTransactionFunctions')+arrow('prepareYqRuntimeCmd','pruneKanoBackupsCmd')+arrow('yqExecutableCheckCmd','readYamlObject')+block('buildF50YamlCommitBody')+'\nthis.body=buildF50YamlCommitBody(false);this.recover=buildF50ConfigTransactionFunctions();this.profiles=F50_FIXED_PROFILES;',context);
+vm.runInContext(profile+block('buildF50ConfigTransactionFunctions')+arrow('prepareYqRuntimeCmd','pruneKanoBackupsCmd')+arrow('yqExecutableCheckCmd','readYamlObject')+block('buildF50YamlCommitBody')+'\nthis.body=buildF50YamlCommitBody(false,true);this.recover=buildF50ConfigTransactionFunctions();this.profiles=F50_FIXED_PROFILES;',context);
 const dir=path.join(root,'build/gist-sync/clash/Scripts');fs.mkdirSync(dir,{recursive:true});
 const header=`#!/system/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-or-later

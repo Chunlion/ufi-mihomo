@@ -141,8 +141,9 @@ func (a *App) rollback(ctx context.Context, l *Lease, j Journal, stopped bool) e
 	if current.Policy != j.Before.Policy {
 		return fail("rollback_policy_conflict")
 	}
+	snapshot := a.journalDir() + "/config.yaml"
 	stage := a.journalDir() + "/restore.yaml"
-	if e := copyPrivate(a.journalDir()+"/config.yaml", stage); e != nil {
+	if e := copyPrivate(snapshot, stage); e != nil {
 		return e
 	}
 	if e := a.testCore(ctx, stage); e != nil {
@@ -176,6 +177,15 @@ func (a *App) rollback(ctx context.Context, l *Lease, j Journal, stopped bool) e
 		if e = a.applyRuntime(ctx, l, j.ID, m); e != nil {
 			return fail("rollback_runtime_unverified")
 		}
+	}
+	// The fingerprint above compares parsed YAML. Only discard the snapshot
+	// once the actual file, including comments and formatting, also matches.
+	want, e := fileHash(snapshot)
+	if e != nil {
+		return e
+	}
+	if got, e := fileHash(a.cfg()); e != nil || got != want {
+		return fail("rollback_verification_failed")
 	}
 	return a.cleanJournal()
 }

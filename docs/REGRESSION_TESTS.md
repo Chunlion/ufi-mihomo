@@ -52,6 +52,17 @@ node scripts/verify_plugin.js
 
 完整构建后运行 `python3 tests/gist-sync/package-check.py` 核对 ZIP 成员、权限、清单和交付副本。`release_consistency.test.js` 在 Linux/amd64 上用包内转发脚本执行实际转换。`http_subscription.test.js` 检查新包不含 ARMv7 控制器，并从历史提交 `83655d6` 提取旧控制器验证升级兼容性，需保留该提交历史。`python3 tests/gist-sync/arm64-components.py` 在 QEMU 下验证两个 ARM64 入口。
 
+Gist 回滚测试需要先重新生成组件包内的 `Clash.ConfigCommit`。准备好真实 yq、Mihomo 和 Gist 测试工具后，在支持挂载、网络及 PID 命名空间的 Linux/WSL 环境中执行以下命令。
+
+```sh
+python3 scripts/build_gist_sync.py
+go -C gist-sync/native test -run 'TestFailedSyncRestoresOriginalBytes|TestRollbackKeepsSnapshotOnByteMismatch|TestInterruptedJournalAndDeletedSettings' .
+CGO_ENABLED=0 go -C gist-sync/native test -c -o ../../build/gist-sync/bin/native.test .
+python3 tests/gist-sync/integration.py
+```
+
+配置 `F50_TEST_YQ` 和 `F50_TEST_MIHOMO` 后，定向测试会用真实工具验证带 BOM、CRLF、注释和引号的配置。集成测试还检查失败的手动来源请求确实发生，原配置和已保存的来源文件都逐字节不变。
+
 ## 独立插件
 
 | 入口 | 范围 |

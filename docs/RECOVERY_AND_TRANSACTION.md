@@ -51,6 +51,8 @@ created → preflight → cleanup_intent → backup_rename_intent
 
 ## 配置与多文件事务
 
+Gist 激活失败或中断时，`Clash.ConfigCommit` 仍用 yq 校验恢复副本，但将快照原文和原来源一起提交，保留注释、引号、换行和文件头。Go 在清理激活记录前核对配置文件与快照的字节哈希。校验失败时返回 `rollback_verification_failed` 并保留恢复材料。手动来源只有在激活验证成功后才写入正式文件。
+
 `commitStagedYaml` 使用 `<target>.kano_tx`：`format=F50_CONFIG_TX_V1`、config/source 快照及 had/absent、`ready`、`committed`。运行配置和来源文件，或 template/base 文件，需要成对提交和恢复。
 
 `ready` 已写而 `committed` 未写时恢复旧对；缺失、未知格式、symlink 或恢复失败都需返回失败并留存证据。`committed` 后才可以清理事务。落盘相同内容和来源时走 unchanged 路径，不为无变化操作重新写文件。

@@ -32,6 +32,7 @@
 | DNS、IPv6 监测与绕过 | `buildF50Ipv6DnsCompatFunctions`、`f50_watch_tick`、`f50_watch_ipv6_reason`、`f50_tun6_verify_route`、`f50_expand_ipv6_bypass_suffixes` | DNS 监听与接管、IPv6 默认路由、1776/1777 删除事件与 3 秒复查、动态后缀和固定 SNAT 映射 | `ipv6_dns.test.js`、`config_package.test.js` |
 | Zashboard 面板 | `ensureZashboardPanelReady`、`buildPanelUrl`、`refreshPanel` | 本地控制 API、面板资源与地址缓存 | `panel_open.test.js` |
 | Gist 与加密同步 | `f50GistDispatch`、`f50GistManaged`、`f50GistUpdateSources` | 加密请求、Gist 设置、订阅状态；[原生实现](../gist-sync/native/) | `gist_sources.test.js`、原生 Go 测试 |
+| Gist 激活回滚 | [rollback](../gist-sync/native/transaction.go)、[buildF50YamlCommitBody](../src/plugin/shell/transaction.js) | 从激活快照原样恢复配置和来源，字节校验失败时保留事务记录 | [rollback_bytes_test.go](../gist-sync/native/rollback_bytes_test.go)、[integration.py](../tests/gist-sync/integration.py) |
 
 Service 的兼容脚本由 `buildF50OriginalServicePatchScript` 等生成，[refresh_package_service.js](../scripts/refresh_package_service.js) 同步到包内 `Scripts/Clash.Service`。浏览器发起的操作和设备开机直接运行 Service 是两条入口。Controller（clashctl）完整源码不在仓库，[patch_controller_http.js](../scripts/patch_controller_http.js) 仅负责既有 HTTP 兼容补丁。Mihomo 是实际代理核心。
 

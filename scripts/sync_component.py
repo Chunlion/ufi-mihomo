@@ -138,7 +138,23 @@ def sync(site, source):
     if digest(data) != expected or not zipfile.is_zipfile(io.BytesIO(data)):
         raise RuntimeError('GitHub ZIP verification failed')
 
-    if gitcode:
+    if gitcode and current:
+        # One-time recovery for v1: two same-name PUTs left the old asset unchanged.
+        previous = 'sha256:9953119c47b5b25e68de2709c6320da22fbbc7d0790d0eaadf4238ec1570e7c1'
+        if (expected != 'sha256:7624410ab181d4642af8311a0d5c506deb8ca350fd838b2a6e02683dd0dcdbde'
+                or current['id'] != 490998 or current.get('digest') != previous
+                or digest(old) != previous or sum(a['name'] == NAME for a in assets) != 1):
+            raise RuntimeError('unexpected GitCode attachment or backup; nothing removed')
+        try:
+            request('remove verified previous ZIP', 'DELETE', files + '/490998', params=auth)
+            sync_gitcode(api, files, auth, None, data, expected)
+        except Exception:
+            state = request('check GitCode before restoring', 'GET', api + '/tags/v1', params=auth).json()
+            if not any(a['name'] == NAME for a in state['assets']):
+                sync_gitcode(api, files, auth, None, old, previous)
+                print('Restored verified previous ZIP')
+            raise
+    elif gitcode:
         sync_gitcode(api, files, auth, current, data, expected)
     else:
         sync_gitee(files, auth, assets, data, expected)

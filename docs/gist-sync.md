@@ -2,7 +2,7 @@
 
 仓库中的 `猫猫TProxy.js` 是主插件，`gist-sync/plugin-gist.js` 和 `ui-gist.js` 是对应模块的维护源。构建时将模块同步回主插件，从原有事务生成 `Clash.ConfigCommit`，再从 Go 源码构建同步程序；版本号由 `gist-sync/release.json` 注入。不要只修改交付 ZIP。
 
-Windows 需要 Node.js、Python 3、Go 1.26.3，以及 Debian WSL。测试还需要 WSL 的 Python、Node、OpenSSL、iproute2、BusyBox、libarchive-tools 和 dpkg-deb。测试工具按 `gist-sync/test-tools.json` 校验；QEMU 只解出一个可执行文件，不安装系统服务或注册 binfmt。
+Windows 需要 Node.js、Python 3、Go 1.23 或更新版本，以及 Debian WSL。CI 使用 Go 1.27.0 构建和测试。测试还需要 WSL 的 Python、Node、OpenSSL、iproute2、BusyBox、libarchive-tools 和 dpkg-deb。测试工具按 `gist-sync/test-tools.json` 校验；QEMU 只解出一个可执行文件，不安装系统服务或注册 binfmt。
 
 ```powershell
 $env:PYTHONUTF8='1'
@@ -18,7 +18,7 @@ py -3 scripts/verify_gist_sync.py --clean
 py -3 scripts/package_gist_sync.py
 ```
 
-`build_helper.py` 的默认完整构建也会调用 GistSync 构建。`--skip-package` 保留原语义，不更新组件包。Mihomo、原控制器、yq、Zashboard 等原组件继续从仓库现有 `tproxy-yq.zip` 保留；本项目未取得原控制器的完整源码，不能声称它也由 Go 源码重建。
+`build_helper.py` 的默认完整构建先确保 `tproxy-yq.zip` 就位，再注入 `kano-f50-helper` 的 Linux/arm64 二进制，最后只调用一次 GistSync 构建刷新组件包。`--skip-package` 仅构建辅助程序，不更新组件包。`refresh_package_service.py` 只负责把已刷新的独立 Service 文件写回 ZIP，`refresh_package_service.js` 负责从主插件生成该文件，两者输入不同。Mihomo、原控制器、yq、Zashboard 等原组件继续从仓库现有 `tproxy-yq.zip` 保留；本项目未取得原控制器的完整源码，不能声称它也由 Go 源码重建。
 
 `tests/gist-sync/expected-contracts.json` 固定新增功能造成的 Shell 输出变化；未变输出仍逐字比较历史基线。`snapshot_gist_contracts.js` 是维护者审查变更时手动使用的更新工具，验证流程不会自动刷新预期值。网络、文件事务及 UI 行为另有执行测试，快照不能代替这些测试。
 
@@ -26,7 +26,7 @@ py -3 scripts/package_gist_sync.py
 
 将配套 JS 导入宿主，再在原组件管理中导入完整 ZIP。Gist 页面提供“测试”“保存设置”“同步”：测试不保存，保存不应用配置，同步使用已保存的设置；维护操作收在“更多”中。原组件检查在替换旧安装前完成；升级保留 `Tools/gist-sync` 中的设置和私钥，清理任务、运行态和临时工作目录。成功安装与事务收尾分别报告；收尾失败时保留恢复线索。
 
-原「在线安装/更新」优先下载仓库 main 的 `tproxy-yq.zip`，失败后依次回退 Gitee、GitCode。发布新包无需同步修改提交地址、包哈希或插件版本；安装仍检查 ZIP 和原组件可用性；Gist 协议在调用时检查。旧包不含 GistSync 时保留已安装组件；首次安装旧包仍可使用原有功能，Gist 需更新完整包。`gist-sync/release.json` 仅记录构建版本和协议；age 构建来源校验及包内哈希清单保留。也可继续导入完整 ZIP。
+原「在线安装/更新」按 GitCode、Gitee、GitHub 的顺序下载 `tproxy-yq.zip`，首个成功来源即停止，全部失败时保留各来源原因。发布新包无需同步修改提交地址、包哈希或插件版本；安装仍检查 ZIP 和原组件可用性；Gist 协议在调用时检查。旧包不含 GistSync 时保留已安装组件；首次安装旧包仍可使用原有功能，Gist 需更新完整包。`gist-sync/release.json` 仅记录构建版本和协议；age 构建来源校验及包内哈希清单保留。也可继续导入完整 ZIP。
 
 Gist 配置应用后，订阅设置会读取其中的订阅和内置节点；手动链接仍保存在原 `Proxy/subscription_urls.txt`。每次手动或后台同步从最新 Gist 重新合并，按 URL 去重，保留 Gist 规则及策略组；删除、禁用手动链接不会删除 Gist 原有来源。手动订阅使用 HTTP Provider，核心运行时确认实际节点加载；失败进入原事务回滚。不同 URL 的订阅可能包含相同节点，不跨来源删除节点。
 

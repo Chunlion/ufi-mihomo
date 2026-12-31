@@ -10,13 +10,15 @@ const { spawnSync } = require('node:child_process');
 
 const root = path.resolve(__dirname, '../..');
 const source = fs.readFileSync(path.resolve(root, process.env.F50_PLUGIN || '猫猫TProxy.js'), 'utf8');
+const { readSourceRange } = require('../../scripts/source_sections');
 const yq = process.env.F50_TEST_YQ;
 const quote = value => `'${String(value).replace(/'/g, `'"'"'`)}'`;
 const plain = value => JSON.parse(JSON.stringify(value));
+const servicePatchVersions = Object.fromEntries([...source.matchAll(/^\s+(KANO_[A-Z0-9_]+):\s*(\d+),?$/gm)]
+  .map((match) => [match[1], Number(match[2])]));
+const servicePatchMarker = (name) => `# ${name}=${servicePatchVersions[name]}`;
 function slice(start, end) {
-  const from = source.indexOf(start), to = source.indexOf(end, from + start.length);
-  assert.ok(from >= 0 && to > from, `missing source: ${start}`);
-  return source.slice(from, to);
+  return readSourceRange(source, 'all_plugin', start, end);
 }
 const shared = slice('const F50_PORTS', 'let f50BackendReady');
 const api = vm.runInNewContext(shared
@@ -25,6 +27,7 @@ const api = vm.runInNewContext(shared
   + '\n({functions:buildF50OriginalConfigFunctions, patch:buildF50OriginalServicePatchScript, tun:buildF50Tun6CompatFunctions, runtime:createPrivateRouteLogic().runtime})', {
   F50_ZASHBOARD_UI_URL: 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip',
   shellQuote: quote,
+  f50ServicePatchMarker: servicePatchMarker,
 });
 const helpers = api.functions().split('\numask 077\nF50_OPERATION_LOCK=')[0];
 

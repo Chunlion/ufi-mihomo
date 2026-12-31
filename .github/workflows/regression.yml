@@ -40,6 +40,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libarchive-tools busybox iproute2
+          npm install --no-save --no-package-lock esbuild acorn
       - name: Prepare genuine test tools
         run: |
           python3 scripts/gist_test_tools.py
@@ -67,9 +68,12 @@ jobs:
           sudo env PATH="$PATH" F50_TEST_YQ="$F50_TEST_YQ" F50_TEST_QEMU="$F50_TEST_QEMU" F50_TEST_MIHOMO="$F50_TEST_MIHOMO" \
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD" \
             unshare --net sh -c 'ip link set lo up; exec node scripts/verify_plugin.js'
+      - name: Run companion plugin regressions
+        run: |
+          node tests/boot-fix/run_tests.js
+          node tests/usb-mode/run_tests.js
       - name: Verify delivery packages
         run: |
-          npm install --no-save --no-package-lock esbuild
           node scripts/compact_plugin.js --release
           node scripts/report_plugin.js
           python3 scripts/package_plugin.py

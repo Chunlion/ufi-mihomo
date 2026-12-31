@@ -72,6 +72,11 @@ func TestDownloadPolicy(t *testing.T) {
 		}
 	}
 }
+func TestTrustRootsIsCached(t *testing.T) {
+	if trustRoots() != trustRoots() {
+		t.Fatal("trust roots were rebuilt")
+	}
+}
 func TestDownloadResponses(t *testing.T) {
 	cases := []struct {
 		name  string

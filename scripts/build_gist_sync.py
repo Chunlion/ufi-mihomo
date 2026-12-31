@@ -1,6 +1,6 @@
 """Build GistSync from repository sources and refresh the complete component package."""
 from pathlib import Path
-import hashlib,io,json,os,shutil,subprocess,tarfile,tempfile,urllib.request,zipfile
+import hashlib,io,json,os,shutil,subprocess,sys,tarfile,tempfile,urllib.request,zipfile
 
 ROOT=Path(__file__).resolve().parents[1]
 BUILD=ROOT/'build/gist-sync'
@@ -38,6 +38,9 @@ def package_source():
     return PACKAGE
 
 def main():
+    if '--prepare-package' in sys.argv[1:]:
+        package_source()
+        return
     BUILD.mkdir(parents=True,exist_ok=True)
     package_source()
     subprocess.run(['node','scripts/sync_gist_plugin.js'],cwd=ROOT,check=True)

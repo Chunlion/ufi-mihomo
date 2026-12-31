@@ -25,7 +25,7 @@ Service 的兼容脚本由 `buildF50OriginalServicePatchScript` 等生成，[ref
 ## 源码与压缩发行
 
 - 始终修改可读的 `猫猫TProxy.js`，不得把压缩产物复制回源码。功能入口、状态职责或覆盖测试变化时同步更新本索引。
-- 在仓库根目录运行 `npm install --no-save --no-package-lock esbuild` 后执行 `node scripts/compact_plugin.js --release`，生成 `dist/猫猫TProxy.js`，正式 Release 资产名为 `TProxy.js`。`dist/` 不提交。
+- 在仓库根目录运行 `npm install --no-save --no-package-lock esbuild acorn` 后执行 `node scripts/compact_plugin.js --release`，生成 `dist/猫猫TProxy.js`，正式 Release 资产名为 `TProxy.js`。`dist/` 不提交。
 - 修改后按 [回归测试](REGRESSION_TESTS.md) 运行定向用例；涉及发行时通过完整 Regression CI、`compact.test.js` 与组件一致性检查。[Release assets](../.github/workflows/release-assets.yml) 从对应提交构建压缩插件和 `tproxy-yq.zip`，验证附件与 SHA-256 后发布。不改变控制器协议或密钥约定。
 
 ## 验证边界

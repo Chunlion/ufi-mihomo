@@ -1,15 +1,22 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const {readSourceSection,readSourceRange}=require('./source_sections');
 const root=path.resolve(__dirname,'..'), file=path.join(root,'猫猫TProxy.js');
 let source=fs.readFileSync(file,'utf8').replace(/\r\n/g,'\n');
 const read=p=>fs.readFileSync(path.join(root,p),'utf8').replace(/\r\n/g,'\n');
-function between(start,end,replacement){const a=source.indexOf(start),b=source.indexOf(end,a+start.length);if(a<0||b<0)throw Error('Missing Gist integration boundary: '+start);source=source.slice(0,a)+replacement+source.slice(b);}
-between('  const F50_GIST_HELPER','  // ===== Basic helpers =====',read('gist-sync/plugin-gist.js')+'\n');
-between('    const gistSyncBtn =',"    const mmBox = document.querySelector",read('gist-sync/ui-gist.js'));
-function block(name){const a=source.indexOf('function '+name+'('),b=source.indexOf('\nfunction ',a+1);if(a<0||b<0)throw Error('Missing generator '+name);return source.slice(a,b);}
-function arrow(name,next){const a=source.indexOf('  const '+name+' ='),b=source.indexOf('  const '+next+' =',a+1);if(a<0||b<0)throw Error('Missing generator '+name);return source.slice(a,b);}
+function replaceSection(name,replacement){
+  const start='// @f50-section:start '+name, end='// @f50-section:end '+name;
+  readSourceSection(source, name);
+  const a=source.indexOf(start), body=source.indexOf('\n',a), b=source.indexOf(end,body+1);
+  if(a<0||body<0||b<0)throw Error('Missing Gist section sentinel: '+name);
+  source=source.slice(0,body+1)+replacement+'\n'+source.slice(b);
+}
+replaceSection('gist_plugin_core',read('gist-sync/plugin-gist.js'));
+replaceSection('gist_ui',read('gist-sync/ui-gist.js'));
+function block(name){return readSourceRange(source,'all_plugin','function '+name+'(','\nfunction ');}
+function arrow(name,next){return readSourceRange(source,'all_plugin','  const '+name+' =','  const '+next+' =');}
 const context={shellQuote:v=>"'"+String(v).replace(/'/g,"'\\''")+"'"};vm.createContext(context);
-const profile=source.slice(source.indexOf('const F50_ZASHBOARD_UI_URL'),source.indexOf('function buildF50EmergencyScript'));
+const profile=readSourceRange(source,'all_plugin','const F50_ZASHBOARD_UI_URL','function buildF50EmergencyScript');
 vm.runInContext(profile+block('buildF50ConfigTransactionFunctions')+arrow('prepareYqRuntimeCmd','pruneKanoBackupsCmd')+arrow('yqExecutableCheckCmd','readYamlObject')+block('buildF50YamlCommitBody')+'\nthis.body=buildF50YamlCommitBody(false);this.recover=buildF50ConfigTransactionFunctions();this.profiles=F50_FIXED_PROFILES;',context);
 const dir=path.join(root,'build/gist-sync/clash/Scripts');fs.mkdirSync(dir,{recursive:true});
 const header=`#!/system/bin/sh

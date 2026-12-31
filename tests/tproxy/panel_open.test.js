@@ -6,10 +6,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.resolve(__dirname, '../..', '猫猫TProxy.js'), 'utf8');
+const { readSourceRange } = require('../../scripts/source_sections');
 function slice(start, end) {
-  const from = source.indexOf(start), to = source.indexOf(end, from + start.length);
-  assert.ok(from >= 0 && to > from);
-  return source.slice(from, to);
+  return readSourceRange(source, 'all_plugin', start, end);
 }
 function deferred() {
   let resolve;

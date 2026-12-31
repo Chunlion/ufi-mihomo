@@ -3,9 +3,24 @@
 // Boot curl, final lease status and recovery concurrency fixes audit.5, 2026-10-11; based on audit.4; controller protocol unchanged.
 // 猫猫TProxy v9.1.0-beta.1 - IPv4/IPv6 private routing; based on Chunlion/ufi-mihomo (AGPL-3.0-or-later)
 ((hostRunShellWithRoot) => {
+// @f50-section:start all_plugin
+// @f50-section:start core_profile
 const F50_ZASHBOARD_UI_URL = 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip';
 const F50_PORTS = {http:7890, socks:7891, mixed:7892, tproxy:7895, dns:1053, controller:7788};
 const F50_MIPS_MIN_VERSION = '1.19.31';
+const F50_SERVICE_PATCH_VERSION = Object.freeze({
+  KANO_TUN_RULE_CLEANUP: 2,
+  KANO_ORIGINAL_CONFIG_PRESERVATION: 27,
+  KANO_CURL_ABSOLUTE: 1,
+  KANO_TUN_STACK_COMPAT: 1,
+  KANO_TUN_AUTO_MIPS: 1,
+  KANO_TUN_IPV6_RETURN: 5,
+  KANO_IPV6_SUFFIX_LAN_ONLY: 2,
+  KANO_IPV6_DNS_SPLIT: 19,
+  KANO_PANEL_WRITE_GUARD: 2,
+});
+const F50_SERVICE_FEATURE_MIN_VERSION = Object.freeze({ KANO_IPV6_DNS_SPLIT_DIAGNOSTIC: 15 });
+const f50ServicePatchMarker = name => `# ${name}=${F50_SERVICE_PATCH_VERSION[name]}`;
 // 以下生成脚本共享的清单/表达式统一在此维护，改一处即全量生效。
 const F50_PROTECTED_JOURNALS = 'download.transaction.json rp-filter.json legacy-policy.json';
 const F50_MANAGED_COMMS = 'Clash.Core|Clash|clash|mihomo|clashctl*|kano-f50*|kano-gist-sync|Clash.*|mosdns*|yq_linux*|age|sh|ash|bash|dash|mksh|toybox|busybox|timeout|inotifyd|curl|wget|unzip|tar|gzip|xz|cp|mv|rm|awk|sed|tee|dd|base64';
@@ -58,6 +73,7 @@ for (const profile of Object.values(F50_FIXED_PROFILES)) {
   profile['unified-delay'] = true;
 }
 // Controller protocol and wrapper contract; independent of the plugin release version.
+// @f50-section:end core_profile
 const F50_COMPAT_VERSION = '8.0.0-compat.2.3';
 const F50_ORIGINAL_MANAGED_KEYS = ['bind-address', 'allow-lan', 'external-controller', 'tproxy-port'];
 const F50_ORIGINAL_DNS_KEYS = ['enable', 'listen'];
@@ -697,6 +713,7 @@ function buildF50PanelConfigCheck() {
   return `tag == "!!map" and has("external-ui") and has("external-ui-url") and (has("external-ui-name") | not) and (has("unified-delay") or strenv(F50_CONFIG_SOURCE) == "subscription_original")`;
 }
 // These byte ranges target the bundled ARM64 controller; unknown builds remain untouched.
+// @f50-section:start http_controller_patches
 const F50_HTTP_CONTROLLER_PATCHES = {
   "8.0.0-compat.2.3": {
     "0880e42c78dea90ce7dc3e946df0174308388c126b1eab17a643d85a145744c7": [
@@ -812,6 +829,7 @@ if cmp -s "$BIN" "$NEW"; then rm -f "$NEW"; else mv -f "$NEW" "$BIN" || exit 1; 
 NEW=''
 )`;
 }
+// @f50-section:end http_controller_patches
 // 模板/生成模式以控制器重建后的配置为底，按与 JS 整形相同的受控边界恢复用户自定义项
 // （日志级别、嗅探、profile、本地代理端口与非受控 dns 子键），订阅生成的节点与规则不被反向覆盖。
 // 用户可能在设备上手改配置：dns/tun/sniffer/profile 的非法类型由控制器生成的值兜底；
@@ -820,7 +838,8 @@ NEW=''
 // 上传配置遇下载故障时，只在临时配置中将有有效缓存的 HTTP provider 投影为 file；启动后原样恢复 HTTP 模式。
 // 用临时 inline provider 保留原过滤与覆写规则，让核心检验实际可用节点；分享链接只转换临时副本。
 // 注释放在 JS 侧而非生成的脚本里：设备脚本每多一行都是安装包体积。
-function buildF50OriginalConfigFunctions() { return `# KANO_ORIGINAL_CONFIG_PRESERVATION=27
+// @f50-section:start service_compat
+function buildF50OriginalConfigFunctions() { return `${f50ServicePatchMarker('KANO_ORIGINAL_CONFIG_PRESERVATION')}
 ${buildF50RedactFunction()}
 f50_save_original_config() {
   case "$1" in start|restart|prepare|boot) ;; *) return 0 ;; esac
@@ -962,7 +981,7 @@ case "$1" in start|restart|boot)
   ;;
 esac
 `; }
-function buildF50CurlLocator() { return `# KANO_CURL_ABSOLUTE=1
+function buildF50CurlLocator() { return `${f50ServicePatchMarker('KANO_CURL_ABSOLUTE')}
 f50_find_curl() {
   F50_CURL_BIN=
   for curl_candidate in /data/data/com.minikano.f50_sms/files/curl /data/kano_tproxy_tools/bin/curl "$(command -v curl 2>/dev/null)"; do
@@ -986,8 +1005,8 @@ umask 077
 trap 'rm -f "$TMP" "$FUNCTIONS"' EXIT
 trap 'exit 130' HUP INT TERM
 printf '%s' ${shellQuote(buildF50CurlLocator())} > "$FUNCTIONS"
-if grep -qx '# KANO_CURL_ABSOLUTE=1' "$SERVICE"; then
-  awk '/^# KANO_CURL_ABSOLUTE=1$/ {copy=1} copy {print} copy && /^}$/ {exit}' "$SERVICE" > "$TMP"
+if grep -qx ${shellQuote(f50ServicePatchMarker('KANO_CURL_ABSOLUTE'))} "$SERVICE"; then
+  awk '/^#[[:space:]]*KANO_CURL_ABSOLUTE=[0-9]+$/ {copy=1} copy {print} copy && /^}$/ {exit}' "$SERVICE" > "$TMP"
   cmp -s "$TMP" "$FUNCTIONS" && grep -qF 'code=$("$F50_CURL_BIN" -sS --noproxy' "$SERVICE" &&
     grep -qx '  f50_find_curl || return 1' "$SERVICE" && grep -qF 'F50_SERVICE_FINALIZED=0' "$SERVICE" && sh -n "$SERVICE" || { echo F50_ERROR=service_curl_patch_mismatch; exit 1; }
 else
@@ -1029,10 +1048,10 @@ disable_unsupported_ipv6_dns_hijack() {
   return `(set -e
 F50_SERVICE_TARGET=${service}
 [ -f "$F50_SERVICE_TARGET" ] && [ ! -L "$F50_SERVICE_TARGET" ] || { echo F50_ERROR=service_patch_unsafe; exit 1; }
-if grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$F50_SERVICE_TARGET" && grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=27' "$F50_SERVICE_TARGET" &&
-  grep -qx '# KANO_CURL_ABSOLUTE=1' "$F50_SERVICE_TARGET" && grep -qx '# KANO_TUN_IPV6_RETURN=5' "$F50_SERVICE_TARGET" &&
-  grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$F50_SERVICE_TARGET" &&
-  grep -qx '# KANO_IPV6_DNS_SPLIT=19' "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
+if grep -qx ${shellQuote(f50ServicePatchMarker('KANO_TUN_RULE_CLEANUP'))} "$F50_SERVICE_TARGET" && grep -qx ${shellQuote(f50ServicePatchMarker('KANO_ORIGINAL_CONFIG_PRESERVATION'))} "$F50_SERVICE_TARGET" &&
+  grep -qx ${shellQuote(f50ServicePatchMarker('KANO_CURL_ABSOLUTE'))} "$F50_SERVICE_TARGET" && grep -qx ${shellQuote(f50ServicePatchMarker('KANO_TUN_IPV6_RETURN'))} "$F50_SERVICE_TARGET" &&
+  grep -qx ${shellQuote(f50ServicePatchMarker('KANO_IPV6_SUFFIX_LAN_ONLY'))} "$F50_SERVICE_TARGET" &&
+  grep -qx ${shellQuote(f50ServicePatchMarker('KANO_IPV6_DNS_SPLIT'))} "$F50_SERVICE_TARGET" && sh -n "$F50_SERVICE_TARGET"; then
   echo F50_SERVICE_PATCH_COMMITTED=1
   exit 0
 fi
@@ -1067,7 +1086,7 @@ patch_finish() {
   sh -n "$TMP" && chmod 755 "$TMP" && mv -f "$TMP" "$SERVICE" && rm -f "$FUNCTIONS" || exit 1
   trap - EXIT
 }
-if ! grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$SERVICE"; then
+if ! grep -qx ${shellQuote(f50ServicePatchMarker('KANO_TUN_RULE_CLEANUP'))} "$SERVICE"; then
   TMP="$SERVICE.tun.$$"
   patch_setup
   printf '%s' ${shellQuote(tunCleanup)} > "$FUNCTIONS" || exit 1
@@ -1082,14 +1101,14 @@ if ! grep -qx '# KANO_TUN_RULE_CLEANUP=2' "$SERVICE"; then
   ' "$SERVICE" > "$TMP" || exit 1
   patch_finish
 fi
-if ! grep -qx '# KANO_ORIGINAL_CONFIG_PRESERVATION=27' "$SERVICE"; then
+if ! grep -qx ${shellQuote(f50ServicePatchMarker('KANO_ORIGINAL_CONFIG_PRESERVATION'))} "$SERVICE"; then
 TMP="$SERVICE.original.$$"
 patch_setup
 printf '%s' ${shellQuote(functions)} > "$FUNCTIONS" || exit 1
-panel_guarded=$(grep -Ec '^  # KANO_PANEL_WRITE_GUARD=[12]$' "$SERVICE" || true)
-panel_skip=$(grep -c '^  # KANO_PANEL_WRITE_GUARD=2$' "$SERVICE" || true)
+panel_guarded=$(grep -Ec '^[[:space:]]*#[[:space:]]*KANO_PANEL_WRITE_GUARD=[0-9]+$' "$SERVICE" || true)
+panel_skip=$(grep -c ${shellQuote(`  ${f50ServicePatchMarker('KANO_PANEL_WRITE_GUARD')}`)} "$SERVICE" || true)
 awk -v functions="$FUNCTIONS" -v panel_guarded="$panel_guarded" -v panel_skip="$panel_skip" -v panel_check=${shellQuote(buildF50PanelConfigCheck())} '
-  /^# KANO_ORIGINAL_CONFIG_PRESERVATION=([123456789]|1[0-9]|2[0-6])$/ { skipping=1 }
+  /^#[[:space:]]*KANO_ORIGINAL_CONFIG_PRESERVATION=[0-9]+$/ { skipping=1 }
   skipping && $0 != "action=$1" { next }
   $0 == "action=$1" { skipping=0 }
   $0 == "f50_save_original_config \\"$action\\" || exit 1" || $0 == "f50_prepare_cached_providers \\"$action\\" || exit 1" || $0 == "f50_restore_original_config || exit 1" { next }
@@ -1100,14 +1119,14 @@ awk -v functions="$FUNCTIONS" -v panel_guarded="$panel_guarded" -v panel_skip="$
     next
   }
   panel && !panel_guarded && ($0 == "  \\"$yq\\" eval " sprintf("%c",39) || $0 == "  \\"$yq\\" eval -P -o=yaml -I=2 " sprintf("%c",39)) {
-    print "  # KANO_PANEL_WRITE_GUARD=2"
+    print "  ${f50ServicePatchMarker('KANO_PANEL_WRITE_GUARD')}"
     print "  if \\"$yq\\" eval -e " sprintf("%c",39) panel_check sprintf("%c",39) " \\"$cfg\\" >/dev/null 2>&1; then"
     print "    \\"$CLASH_ROOT/Proxy/Clash.Core\\" -t -d \\"$CLASH_ROOT/Proxy\\" -f \\"$cfg\\" >/dev/null 2>&1 || { echo F50_ERROR=panel_config_invalid; return 1; }"
     print "    if [ \\"\${F50_CONFIG_RELOAD_REQUIRED:-0}\\" != 1 ]; then echo F50_PANEL_CONFIG_UNCHANGED=1; return 0; fi"
     print "  else"
     panel_open=1
   }
-  panel && $0 == "  # KANO_PANEL_WRITE_GUARD=1" { $0 = "  # KANO_PANEL_WRITE_GUARD=2" }
+  panel && $0 ~ /^  #[[:space:]]*KANO_PANEL_WRITE_GUARD=[0-9]+$/ { $0 = "  ${f50ServicePatchMarker('KANO_PANEL_WRITE_GUARD')}" }
   panel && !panel_skip && $0 == "    \\"$CLASH_ROOT/Proxy/Clash.Core\\" -t -d \\"$CLASH_ROOT/Proxy\\" -f \\"$cfg\\" >/dev/null 2>&1 || { echo F50_ERROR=panel_config_invalid; return 1; }" {
     print
     print "    if [ \\"\${F50_CONFIG_RELOAD_REQUIRED:-0}\\" != 1 ]; then echo F50_PANEL_CONFIG_UNCHANGED=1; return 0; fi"
@@ -1137,15 +1156,15 @@ awk -v functions="$FUNCTIONS" -v panel_guarded="$panel_guarded" -v panel_skip="$
 patch_finish
 fi
 ${buildF50ServiceCurlPatchScript('"$SERVICE"')} || exit 1
-if ! grep -qx '# KANO_TUN_IPV6_RETURN=5' "$SERVICE"; then
+if ! grep -qx ${shellQuote(f50ServicePatchMarker('KANO_TUN_IPV6_RETURN'))} "$SERVICE"; then
 TMP="$SERVICE.tun6.$$"
 patch_setup
 printf '%s' ${shellQuote(buildF50Tun6CompatFunctions())} > "$FUNCTIONS" || exit 1
 awk -v functions="$FUNCTIONS" '
   /^f50_prepare_tun6_stack\\(\\) \\{/ { skipping=1 }
   /^f50_check_mips_version\\(\\) \\{/ { skipping=1 }
-  skipping { if($0=="# KANO_TUN6_STACK_COMPAT=1" || $0=="# KANO_TUN_STACK_COMPAT=1") skipping=0; next }
-  $0 == "# KANO_TUN_AUTO_MIPS=1" || $0 == "# KANO_TUN_IPV6_RETURN=1" || $0 == "# KANO_TUN_IPV6_RETURN=2" || $0 == "# KANO_TUN_IPV6_RETURN=3" || $0 == "# KANO_TUN_IPV6_RETURN=4" || $0 == "# KANO_TUN_IPV6_RETURN=5" { next }
+  skipping { if($0 ~ /^#[[:space:]]*KANO_(TUN6_)?TUN_STACK_COMPAT=[0-9]+$/) skipping=0; next }
+  $0 ~ /^#[[:space:]]*KANO_TUN_(AUTO_MIPS|IPV6_RETURN)=[0-9]+$/ { next }
   $0 == "f50_prepare_tun6_stack \\"$action\\" || exit 1" || $0 == "    f50_finish_tun6_stack || exit 1" { next }
   $0 == "f50_check_tun_stack \\"$action\\" || exit 1" || $0 == "f50_prepare_tun_stack \\"$action\\" || exit 1" || $0 == "f50_prepare_tun_stack \\"$@\\" || exit 1" || $0 == "    f50_finish_tun_stack || exit 1" { next }
   $0 == "action=$1" { while ((getline line < functions) > 0) print line; close(functions); helpers++ }
@@ -1157,14 +1176,14 @@ awk -v functions="$FUNCTIONS" '
 ' "$SERVICE" > "$TMP" || exit 1
 patch_finish
 fi
-if ! grep -qx '# KANO_IPV6_SUFFIX_LAN_ONLY=2' "$SERVICE" ||
-   ! grep -qx '# KANO_IPV6_DNS_SPLIT=19' "$SERVICE"; then
+if ! grep -qx ${shellQuote(f50ServicePatchMarker('KANO_IPV6_SUFFIX_LAN_ONLY'))} "$SERVICE" ||
+   ! grep -qx ${shellQuote(f50ServicePatchMarker('KANO_IPV6_DNS_SPLIT'))} "$SERVICE"; then
 TMP="$SERVICE.dns.$$"
 patch_setup
 printf '%s' ${shellQuote(dnsCompat)} > "$FUNCTIONS" || exit 1
 awk -v functions="$FUNCTIONS" -v retry_gate=${shellQuote(bootRetryGate)} -v stop_gate=${shellQuote(bootStopGate)} -v repair_gate=${shellQuote(repairGate)} '
   /^f50_disable_unsupported_ipv6_dns_hijack\\(\\) \\{/ { legacy=1 }
-  legacy { if($0 ~ /^# KANO_IPV6_DNS_SPLIT=[0-9]+$/) legacy=0; next }
+  legacy { if($0 ~ /^#[[:space:]]*KANO_IPV6_DNS_SPLIT=[0-9]+$/) legacy=0; next }
   /^disable_unsupported_ipv6_dns_hijack\\(\\) \\{/ {
     while ((getline line < functions) > 0) print line
     close(functions); helpers++; skipping=1; next
@@ -1181,7 +1200,7 @@ awk -v functions="$FUNCTIONS" -v retry_gate=${shellQuote(bootRetryGate)} -v stop
     print "    sleep 1"
     print "  done"; retrying=0; next
   }
-  /^# KANO_ORIGINAL_CONFIG_PRESERVATION=27$/ {
+  /^#[[:space:]]*KANO_ORIGINAL_CONFIG_PRESERVATION=[0-9]+$/ {
     print retry_gate
     boot_gate++
   }
@@ -1218,6 +1237,7 @@ async function ensureOriginalSubscriptionService() {
   const res = await runShellWithRoot(buildF50OriginalServicePatchScript(), 10000);
   return !!res.success;
 }
+// @f50-section:end service_compat
 let f50BackendReady = false;
 async function ensureCompatBackend() {
   if (f50BackendReady) return true;
@@ -1230,6 +1250,7 @@ sh /data/clash/Scripts/Clash.Service version`, 15000);
 }
 
 let lastInstallDiagnostic = null;
+// @f50-section:start diagnostic_block
 const F50_DIAGNOSTIC_LABELS = {
   gist_components_missing: '当前组件包不含 Gist 同步组件；请导入随附的 RC4 完整组件包。原组件未替换。',
   gist_manifest_mismatch: 'Gist 组件清单版本不匹配；请重新获取配套完整组件包。',
@@ -1458,6 +1479,7 @@ function f50InstallReport(diagnostic, phase) {
     reference:(code || 'unknown') + (/^\d{1,3}$/.test(serviceRc) ? ' · 服务退出码 ' + serviceRc : '')};
 }
 
+// @f50-section:end diagnostic_block
 function f50StartResult(response = {}, fallback = '') {
   const diagnostic=f50Diagnostic(response.content || fallback);
   const text=diagnostic.details, lines=text.split(/\r?\n/);
@@ -1555,6 +1577,7 @@ async function performF50Uninstall() {
   return result;
 }
 
+// @f50-section:start install_lease
 async function recoverF50IdleLease(forUninstall, totalStages, diagnostics) {
   const op = activeCriticalOperation;
   if (!op || op.leaseOwned || op.uncertain || op.token.cancelled || op.requests) return null;
@@ -1574,6 +1597,7 @@ async function recoverF50IdleLease(forUninstall, totalStages, diagnostics) {
   return { released: true };
 }
 
+// @f50-section:end install_lease
 async function f50Command(action, timeout = 60000, args = []) {
   if (!(await ensureCompatBackend())) return { success: false, content: 'F50_BACKEND_REQUIRED' };
   if (/^(?:stop|recover|restart)$/.test(action) && !(await ensureOriginalSubscriptionService())) {
@@ -1961,12 +1985,14 @@ f50_execute_plan() {
   [ "$plan_bad" = 0 ]
 }
 `; }
+// @f50-section:start network_blocks
+// @f50-section:start network_compat
 function buildF50NetworkCompatHelpers() {
   const includeFullDns = arguments[0] !== false;
   const dnsCompat = includeFullDns
     ? buildF50Ipv6DnsCompatFunctions()
     : buildF50Ipv6DnsCompatFunctions().split('\nf50_dns_restore_options() {')[0];
-  return `# KANO_TUN_RULE_CLEANUP=2
+  return `${f50ServicePatchMarker('KANO_TUN_RULE_CLEANUP')}
 f50_drop_detached_tun_rules() {
   case "$1" in stop|recover|restart) tun_cleanup_active=1 ;; *) tun_cleanup_active=0 ;; esac
   for detached_family in 4 6; do
@@ -1998,6 +2024,8 @@ f50_drop_detached_tun_rules() {
   return 0
 }
 ${dnsCompat}`; }
+// @f50-section:end network_compat
+// @f50-section:start tun_compat
 function buildF50Tun6CompatFunctions() {
   const [major, minor, patch] = F50_MIPS_MIN_VERSION.split('.').map(Number);
   // Notes: f50_load_tun_state reads traffic_mode/ipv6/tun_stack once for reuse;
@@ -2111,10 +2139,12 @@ f50_tun6_return_route() {
   done
   echo F50_TUN_IPV6_RETURN_READY=1
 }
-# KANO_TUN_STACK_COMPAT=1
-# KANO_TUN_AUTO_MIPS=1
-# KANO_TUN_IPV6_RETURN=5
+${f50ServicePatchMarker('KANO_TUN_STACK_COMPAT')}
+${f50ServicePatchMarker('KANO_TUN_AUTO_MIPS')}
+${f50ServicePatchMarker('KANO_TUN_IPV6_RETURN')}
 `; }
+// @f50-section:end tun_compat
+// @f50-section:start ipv6_dns_compat
 function buildF50Ipv6DnsCompatFunctions() {
   // The DNS fallback temporarily disables the controller's single hijack flag under the lease.
   return `f50_disable_unsupported_ipv6_dns_hijack() {
@@ -2735,10 +2765,11 @@ f50_run_controller() {
   fi
   return "$boot_rc"
 }
-# KANO_IPV6_SUFFIX_LAN_ONLY=2
-# KANO_IPV6_DNS_SPLIT=19
+${f50ServicePatchMarker('KANO_IPV6_SUFFIX_LAN_ONLY')}
+${f50ServicePatchMarker('KANO_IPV6_DNS_SPLIT')}
 `; }
 
+// @f50-section:start table_probe
 function buildF50TableProbe() { return `f50_table_absent() {
   case "$1" in
     *'Table does not exist'*|*'table does not exist'*|*'Address family not supported'*|*'address family not supported'*) return 0 ;;
@@ -2750,6 +2781,10 @@ function buildF50TableProbe() { return `f50_table_absent() {
 function buildF50NatProbe() { return buildF50TableProbe() + `if probe=$(ip6tables -w 5 -t nat -S 2>&1); then echo F50_IPV6_NAT=1
 elif f50_table_absent "$probe"; then echo F50_IPV6_NAT=0
 else echo F50_IPV6_NAT=unknown; fi`; }
+// @f50-section:end table_probe
+// @f50-section:end ipv6_dns_compat
+// @f50-section:end network_blocks
+// @f50-section:start inspect_helpers
 function buildF50InspectHelpers() { return `f50_inspect() {
   f50_scan "$F50_WORK/pids" || return 1
   f50_network_snapshot "$F50_WORK/net" || return 1
@@ -3455,6 +3490,7 @@ exit 0
 }
 // 安装/卸载由页面驱动、设备端执行：页面一旦消失，设备上的任务仍在跑，新页面却看不到任何痕迹，
 // 用户只能凭感觉重试，然后被设备租约拒绝。用短时效标记把这件事记下来，让后面的面板能开口提醒。
+// @f50-section:start install_core
 const F50_OPERATION_MARK = 'kano_f50_operation_inflight';
 const F50_OPERATION_MARK_TTL = 15 * 60 * 1000;
 function markF50OperationInFlight(label) {
@@ -3493,6 +3529,8 @@ async function confirmF50OperationNotInFlight(opener = null) {
   const htmlMsg = `上次${escapeHtml(label)}（${escapeHtml(started)} 开始）可能仍在设备上执行。<br>继续会被设备租约拒绝，确认仍要继续？`;
   return confirmWithDialog('mm_operation_inflight_confirm', '检测到未结束的操作', htmlMsg, plainMsg, '仍要继续', '取消', opener);
 }
+// @f50-section:end install_core
+// @f50-section:start install_at_device
 async function installF50PackageAtDevicePath(uploaded) {
   lastInstallDiagnostic = null;
   try {
@@ -3544,6 +3582,7 @@ async function installF50PackageAtDevicePath(uploaded) {
   }
 }
 
+// @f50-section:end install_at_device
 async function ensureF50InstallLease() {
   const ready = deviceTaskUncertain ? { success: false, content: 'F50_OPERATION_BUSY', deviceCompleted: false }
     : await runShellWithRoot(':', 5000);
@@ -3568,6 +3607,7 @@ async function cleanupF50UploadedPackage(uploaded = '') {
   try { localStorage.removeItem(F50_UPLOAD_MARK); } catch (_) {}
 }
 
+// @f50-section:start cached_archive
 async function offerCachedArchive() {
   // 设备上可能躺着上一次没装完的整包（67MB）。只有「完整 + 与当前插件配套」才谈复用，
   // 而且必须让用户自己选：三个下载源都是可变地址，缓存包不保证是最新的。
@@ -3611,6 +3651,7 @@ echo "CACHE_BYTES=$(wc -c < "$ZIP" | tr -d ' ')"
   }
   return window.confirm(plainPrompt);
 }
+// @f50-section:end cached_archive
 async function installF50PackageFromNetwork() {
   return runCriticalOperation('安装核心', async () => {
     if (!(await confirmF50OperationNotInFlight())) return false;
@@ -3720,6 +3761,7 @@ async function chooseF50Package() {
   // KPR: dual-stack private routing; disabled until explicitly enabled.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // CIDR arithmetic uses bit strings so IPv6 never passes through a JS Number.
+// @f50-section:start private_route_logic
 function createPrivateRouteLogic() {
   'use strict';
   const PRIVATE = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7'];
@@ -4030,6 +4072,7 @@ function createPrivateRouteLogic() {
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 
+// @f50-section:end private_route_logic
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Embedded inside the original plugin closure; no new runtime dependency.
 const KPR = createPrivateRouteLogic();
@@ -4047,6 +4090,7 @@ async function kprReadOptions() {
   return parsePolicyOptionsText(String(result.content || ''));
 }
 
+// @f50-section:start kpr_read_connected
 async function kprReadConnected(config = {}, options = {}) {
   const v6 = options.ipv6 === 'on';
   const result = await runShellWithRoot('ip -o -4 addr show' + (v6 ? ' && ip -o -6 addr show' : ''), 10000);
@@ -4066,6 +4110,8 @@ async function kprReadConnected(config = {}, options = {}) {
   return addresses;
 }
 
+// @f50-section:end kpr_read_connected
+// @f50-section:start kpr_shape
 async function kprShapeRuntimeConfig(value, options = null, configSource = null) {
   options = options || await kprReadOptions();
   const stack = await verifyF50TunStack(options);
@@ -4085,6 +4131,7 @@ async function writeYamlObjectAtomic(yamlPath, objectValue, options = {}) {
   }
 }
 
+// @f50-section:end kpr_shape
 async function kprVerifySelection(options) {
   const feature = KPR.fromOptions(options);
   if (!feature.enabled || options.traffic_mode === 'off') return '';
@@ -4110,6 +4157,7 @@ function networkStateKey(state, { runtimeOnly = false } = {}) {
   return JSON.stringify(values);
 }
 
+// @f50-section:start ipv6_state
 async function normalizeIpv6DnsCapability(state) {
   if (!state?.options || state.options.traffic_mode === 'off' || state.options.ipv6 !== 'on' || state.options.dns_hijack !== 'on') return false;
   const probe = await runShellWithRoot(buildF50NatProbe(), 7000);
@@ -4130,6 +4178,7 @@ async function verifyF50TunStack(options) {
   throw new Error(`mips 协议栈需要 Mihomo v${F50_MIPS_MIN_VERSION} 或以上；当前内核版本未通过检查。`);
 }
 
+// @f50-section:end ipv6_state
 const policyTransactionFiles = () => [
   CLASH_DEVICE_BYPASS_FILE,
   CLASH_IPV6_BYPASS_SUFFIXES_FILE,
@@ -4147,6 +4196,7 @@ const policyTransactionFiles = () => [
   CLASH_SUB_RULE_MODE_FILE,
 ];
 
+// @f50-section:start ipv6_preference
 function syncConfigIpv6Preference(config, options = {}, { force = false } = {}) {
   if (!config || typeof config !== 'object' || Array.isArray(config)) return config;
   const wantIpv6 = options.ipv6 === 'on';
@@ -4173,6 +4223,8 @@ function syncConfigIpv6Preference(config, options = {}, { force = false } = {}) 
   return config;
 }
 
+// @f50-section:end ipv6_preference
+// @f50-section:start kpr_save_network
 async function kprSaveNetworkState(previous, next) {
   let backup = '', policySnapshot = '', snapshotCommitted = false, snapshotRestored = false, saved = false, restartAttempted = false, wasRunning = false, configChanged = false;
   const applyNetwork = () => configChanged
@@ -4550,6 +4602,7 @@ exit 0`;
 
 
 
+// @f50-section:end kpr_save_network
 function buildF50CleanupScript(forUninstall = false) {
   return buildF50MaintenanceFunctions('cleanup') + (forUninstall ? buildF50ConfigTransactionFunctions() : '') + `
 F50_WORK=$(mktemp -d "$F50_DATA/.f50-clean.XXXXXX") || exit 1
@@ -4697,6 +4750,7 @@ exit "$delete_rc"
   const KANO_HELPER_PATH = `${CLASH_DIR}/Tools/kano-f50-helper`;
   const KANO_HELPER_SNAPSHOT_TTL = 1500;
 
+  // @f50-section:start gist_plugin_core
   const F50_GIST_HELPER = '/data/clash/Tools/kano-gist-sync';
   function f50GistParse(response, tag, command) {
     const candidates = [response?.content, response?.data?.content, response?.data?.result, response?.result];
@@ -4960,6 +5014,7 @@ fi`,8000);
     } catch (_) { return false; }
   };
 
+// @f50-section:end gist_plugin_core
   // ===== Basic helpers =====
     let transientShellOperation = null;
   let deviceTaskUncertain = false;
@@ -5370,6 +5425,7 @@ exit "$kano_task_rc"`;
 
   // ===== File and boot helpers =====
 
+  // @f50-section:start config_package_files
   const configFile = path => ({ path, label: path.split('/').pop() });
   const configPackageBackupFiles = () => [
     ...[CLASH_CONFIG, CLASH_TEMPLATE, CLASH_TEMPLATE_BASE, CLASH_SUB_URLS, CLASH_OVERRIDE_JS,
@@ -5380,6 +5436,7 @@ exit "$kano_task_rc"`;
       .map(path => ({ ...configFile(path), optional: true })),
   ];
 
+  // @f50-section:end config_package_files
   const editableLocalFiles = () => [
     CLASH_CONFIG, CLASH_SUB_URLS, CLASH_TEMPLATE, CLASH_TEMPLATE_BASE, CLASH_OVERRIDE_JS,
     CLASH_RULE_OVERRIDE_JSON, CLASH_RULE_OVERRIDE_APPLIED_JSON, CLASH_SUB_RULE_MODE_FILE,
@@ -5679,6 +5736,7 @@ exit "$kano_task_rc"`;
   };
 
 
+  // @f50-section:start download_archive
   const downloadCoreArchive = async () => {
     // Keep the device download independent of the host request window.
     const sources = [CLASH_PACKAGE_PRIMARY_URL, CLASH_PACKAGE_URL, CLASH_PACKAGE_REPO_URL].filter(Boolean);
@@ -5801,6 +5859,7 @@ exit "$kano_task_rc"`;
 
 
 
+  // @f50-section:end download_archive
   const setButtonBusy = (button, busy, busyText = '') => {
     if (!button) return;
     if (busy) {
@@ -9728,7 +9787,8 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
         fi
         (${buildF50NatProbe()}) | sed 's/^F50_//'
         service="\${CORE%/Proxy/*}/Scripts/Clash.Service"
-        if [ -n "$PID" ] && grep -Eq '^# KANO_IPV6_DNS_SPLIT=(15|16|17|18|19)$' "$service" 2>/dev/null; then
+        service_dns_split_version=$(sed -n 's/^#[[:space:]]*KANO_IPV6_DNS_SPLIT=\\([0-9][0-9]*\\)$/\\1/p' "$service" 2>/dev/null | head -n 1)
+        if [ -n "$PID" ] && [ -n "$service_dns_split_version" ] && [ "$service_dns_split_version" -ge ${F50_SERVICE_FEATURE_MIN_VERSION.KANO_IPV6_DNS_SPLIT_DIAGNOSTIC} ] 2>/dev/null; then
           sh "$service" dns-check 2>/dev/null || :
         fi
         CFG_FILE=${shellQuote(CLASH_CONFIG)}
@@ -11191,6 +11251,7 @@ exit 1`, 10000);
   const packageOutputValues = (output, prefix) => String(output || '').split('\n')
     .filter((line) => line.startsWith(prefix)).map((line) => line.slice(prefix.length).trim()).filter(Boolean);
 
+  // @f50-section:start restore_config_package
   const restoreConfigPackageFromFile = async (file, opener) => {
     const txId = `${Date.now()}_${createRandomString(6)}`;
     // 先恢复依赖文件，最后替换运行配置。
@@ -11489,6 +11550,7 @@ EOF_F50_RESTORE_MEMBERS
     return true;
   };
 
+  // @f50-section:end restore_config_package
   const packageUploadEl = createImportInput('.tar.gz,.tgz,.zip,application/gzip,application/zip', '导入配置包', restoreConfigPackageFromFile);
 
   const backupBtn = createActionButton('导出配置包');
@@ -11499,6 +11561,7 @@ EOF_F50_RESTORE_MEMBERS
       catch (error) { createToast(`配置包导出失败<br>${safeTextToHtml(error?.message || String(error))}`, 'red'); }
     });
   };
+  // @f50-section:start export_config_package
   const exportConfigPackage = async () => {
     createToast('正在导出猫猫配置包…', 'green');
     const t = `${Date.now()}_${Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')}`;
@@ -11828,6 +11891,7 @@ EOF_F50_RESTORE_MEMBERS
       }
     };
 
+  // @f50-section:end export_config_package
     const controllerSettingsBtn = createActionButton('面板连接');
     controllerSettingsBtn.onclick = async () => {
       if (!(await ensureAdvanced())) return;
@@ -14188,6 +14252,7 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
       }
     };
 
+    // @f50-section:start gist_ui
     const gistSyncBtn = document.createElement('button');
     gistSyncBtn.classList.add('btn');
     gistSyncBtn.textContent = 'Gist \u52a0\u5bc6\u540c\u6b65';
@@ -14316,6 +14381,8 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
       observer.observe(document.body,{childList:true,subtree:true});
       await refresh(true);
     };
+
+// @f50-section:end gist_ui
     const mmBox = document.querySelector('#mm_action_box');
 
     const appendActionGroup = (title, buttons, openGroup = false) => {
@@ -14407,4 +14474,5 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
     })();
   })();
 })(runShellWithRoot);
+// @f50-section:end all_plugin
 //</script >

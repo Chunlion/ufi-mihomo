@@ -40,10 +40,10 @@ jobs:
       - name: Build the component package
         env:
           F50_PACKAGE_URL: https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}/tproxy-yq.zip
-        run: python3 scripts/build_gist_sync.py
+        run: python3 scripts/build_helper.py
       - name: Minify the single-file plugin
         run: |
-          npm install --no-save --no-package-lock esbuild
+          npm install --no-save --no-package-lock esbuild acorn
           node scripts/compact_plugin.js --release
       - name: Upload release assets
         env:

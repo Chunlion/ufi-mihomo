@@ -7,10 +7,16 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
+const { readSourceRange, readSourceSection } = require('../../scripts/source_sections');
 const root = path.resolve(__dirname, '../..');
 const source = fs.readFileSync(path.join(root, '猫猫TProxy.js'), 'utf8').replace(/\r\n/g, '\n');
 const quote = value => `'${value.replace(/\\/g, '/').replace(/'/g, `'"'"'`)}'`;
-const helpers = vm.runInNewContext(source.slice(source.indexOf('function buildF50Ipv6DnsCompatFunctions()'), source.indexOf('function buildF50InspectHelpers()')) + '\nbuildF50Ipv6DnsCompatFunctions()', { F50_ROOT_FALLBACK: source.match(/const F50_ROOT_FALLBACK = '([^']+)';/)[1] });
+const servicePatchVersions = Object.fromEntries([...source.matchAll(/^\s+(KANO_[A-Z0-9_]+):\s*(\d+),?$/gm)]
+  .map((match) => [match[1], Number(match[2])]));
+const servicePatchMarker = (name) => `# ${name}=${servicePatchVersions[name]}`;
+const helpers = vm.runInNewContext(readSourceSection(source, 'ipv6_dns_compat') + '\nbuildF50Ipv6DnsCompatFunctions()', {
+  F50_ROOT_FALLBACK: source.match(/const F50_ROOT_FALLBACK = '([^']+)';/)[1], f50ServicePatchMarker: servicePatchMarker,
+});
 function fixture({ mode = 'tproxy', capability = 'missing', backendRc = 0, restoreRc = 0, missingRule = false, privateRoute = false, pending = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f50-dns6-'));
   const bin = path.join(dir, 'bin');
@@ -395,14 +401,16 @@ test('policy verification checks IPv4 rules without rebuilding them', () => {
 });
 test('the settings probe preserves the requested DNS preference', async () => {
   const toasts = [];
-  const normalize = vm.runInNewContext(source.slice(source.indexOf('async function normalizeIpv6DnsCapability('), source.indexOf('const policyTransactionFiles')) + '\nnormalizeIpv6DnsCapability', { buildF50NatProbe: () => 'probe', runShellWithRoot: async () => ({ success: true, content: 'F50_IPV6_NAT=0' }), createToast: (text, color) => toasts.push([text, color]) });
+  const normalize = vm.runInNewContext(readSourceRange(source, 'all_plugin', 'async function normalizeIpv6DnsCapability(', 'const policyTransactionFiles') + '\nnormalizeIpv6DnsCapability', { buildF50NatProbe: () => 'probe', runShellWithRoot: async () => ({ success: true, content: 'F50_IPV6_NAT=0' }), createToast: (text, color) => toasts.push([text, color]) });
   const state = { options: { ipv6: 'on', dns_hijack: 'on' } };
   await normalize(state);
   // 探测只提示不修改：DNS 偏好必须原样保留，并弹一次说明。
   assert.equal(state.options.dns_hijack, 'on');
   assert.equal(toasts.length, 1);
 });
-const tunHelpers = vm.runInNewContext(source.match(/const F50_MIPS_MIN_VERSION = '[^']+';/)[0] + '\n' + source.match(/const F50_ROOT_FALLBACK = '[^']+';/)[0] + '\n' + source.slice(source.indexOf('function buildF50Tun6CompatFunctions()'), source.indexOf('function buildF50Ipv6DnsCompatFunctions()')) + '\nbuildF50Tun6CompatFunctions()');
+const tunHelpers = vm.runInNewContext(source.match(/const F50_MIPS_MIN_VERSION = '[^']+';/)[0] + '\n' + source.match(/const F50_ROOT_FALLBACK = '[^']+';/)[0] + '\n' + readSourceSection(source, 'tun_compat') + '\nbuildF50Tun6CompatFunctions()', {
+  f50ServicePatchMarker: servicePatchMarker,
+});
 function tunFixture(coreRc = 0, version = 'Mihomo Meta v1.19.32 android arm64', stack = 'auto') {
   const f = fixture({ mode: 'tun' });
   fs.mkdirSync(path.join(f.dir, 'Proxy'));
@@ -523,7 +531,7 @@ for (const stack of ['mixed', 'system', 'gvisor']) test(`explicit ${stack} survi
 });
 test('settings reject unsupported mips before any saved-state operation', async () => {
   let probes = 0;
-  const verify = vm.runInNewContext(source.slice(source.indexOf('const F50_MIPS_MIN_VERSION'), source.indexOf('const F50_DEFAULT_SECRET')) + '\n' + source.slice(source.indexOf('async function verifyF50TunStack('), source.indexOf('const policyTransactionFiles')) + '\nverifyF50TunStack', {
+  const verify = vm.runInNewContext(readSourceSection(source, 'core_profile') + '\n' + readSourceRange(source, 'all_plugin', 'async function verifyF50TunStack(', 'const policyTransactionFiles') + '\nverifyF50TunStack', {
     buildF50Tun6CompatFunctions: () => tunHelpers,
     runShellWithRoot: async () => { probes++; return { success: true, content: 'F50_ERROR=mips_requires_mihomo_1.19.31' }; },
   });
@@ -531,9 +539,9 @@ test('settings reject unsupported mips before any saved-state operation', async 
   assert.equal(probes, 1);
   await assert.rejects(verify({ traffic_mode: 'tun', tun_stack: 'mips' }), /v1\.19\.31/);
   assert.equal(probes, 2);
-  const save = source.slice(source.indexOf('async function kprSaveNetworkState('), source.indexOf('async function kprSaveNetworkState(') + 6500);
+  const save = readSourceSection(source, 'kpr_save_network');
   assert.ok(save.indexOf('await kprShapeRuntimeConfig') < save.indexOf('saved = true'));
-  const shape = source.slice(source.indexOf('async function kprShapeRuntimeConfig('), source.indexOf('async function writeYamlObjectAtomic('));
+  const shape = readSourceSection(source, 'kpr_shape');
   assert.ok(shape.indexOf('await verifyF50TunStack(options)') < shape.indexOf('ensureOriginalSubscriptionService()'));
 });
 for (const [version, ipv6, expected] of [['v1.19.32', 'on', 'mips'], ['v1.19.32', 'off', 'mips'], ['v1.19.30', 'on', 'gvisor'], ['v1.19.30', 'off', 'mixed'], ['Alpha-unknown', 'on', 'gvisor']]) test(`automatic ${version} IPv6=${ipv6} selects ${expected}`, () => {
@@ -561,7 +569,7 @@ test('automatic mode stops when executing the core version probe fails', () => {
 });
 test('automatic settings resolve mips without changing the saved preference', async () => {
   let probes = 0;
-  const verify = vm.runInNewContext(source.slice(source.indexOf('const F50_MIPS_MIN_VERSION'), source.indexOf('const F50_DEFAULT_SECRET')) + '\n' + source.slice(source.indexOf('async function verifyF50TunStack('), source.indexOf('const policyTransactionFiles')) + '\nverifyF50TunStack', {
+  const verify = vm.runInNewContext(readSourceSection(source, 'core_profile') + '\n' + readSourceRange(source, 'all_plugin', 'async function verifyF50TunStack(', 'const policyTransactionFiles') + '\nverifyF50TunStack', {
     buildF50Tun6CompatFunctions: () => tunHelpers,
     runShellWithRoot: async () => { probes++; return { success: true, content: 'F50_MIPS_VERSION_OK=1' }; },
   });
@@ -572,7 +580,7 @@ test('automatic settings resolve mips without changing the saved preference', as
   assert.equal(probes, 1);
 });
 test('settings do not treat a failed version read as an old kernel', async () => {
-  const verify = vm.runInNewContext(source.slice(source.indexOf('const F50_MIPS_MIN_VERSION'), source.indexOf('const F50_DEFAULT_SECRET')) + '\n' + source.slice(source.indexOf('async function verifyF50TunStack('), source.indexOf('const policyTransactionFiles')) + '\nverifyF50TunStack', {
+  const verify = vm.runInNewContext(readSourceSection(source, 'core_profile') + '\n' + readSourceRange(source, 'all_plugin', 'async function verifyF50TunStack(', 'const policyTransactionFiles') + '\nverifyF50TunStack', {
     buildF50Tun6CompatFunctions: () => tunHelpers,
     runShellWithRoot: async () => ({ success: true, content: 'F50_ERROR=mips_core_version_unavailable' }),
   });
@@ -939,7 +947,7 @@ test('IPv6 TUN return-route repair waits for KanoTun to appear and ignores other
 
 test('f50_table_absent recognizes ip6tables initialization and missing module errors', () => {
   const netHelpers = vm.runInNewContext(
-    source.slice(source.indexOf('function buildF50TableProbe()'), source.indexOf('function buildF50InspectHelpers()')) + '\nbuildF50TableProbe()',
+    readSourceSection(source, 'table_probe') + '\nbuildF50TableProbe()',
     { F50_PORTS: { tproxy: 7892, mixed: 7890, dns: 1053 } }
   );
   for (const [errText, expectedStatus] of [
@@ -961,7 +969,7 @@ test('f50_table_absent recognizes ip6tables initialization and missing module er
 
 test('syncConfigIpv6Preference toggles fallback IPv6 default-nameservers safely', () => {
   const fn = vm.runInNewContext(
-    source.slice(source.indexOf('function syncConfigIpv6Preference('), source.indexOf('\nasync function kprSaveNetworkState(')) + '\nsyncConfigIpv6Preference',
+    readSourceSection(source, 'ipv6_preference') + '\nsyncConfigIpv6Preference',
     { f50IsPlainObject: value => Boolean(value && typeof value === 'object' && !Array.isArray(value)) }
   );
   const cfg = { ipv6: false, dns: { ipv6: false, 'default-nameserver': ['223.5.5.5', '119.29.29.29'] } };

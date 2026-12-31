@@ -5,10 +5,10 @@ const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { readSourceRange, readSourceSection } = require('../../scripts/source_sections');
 const source = fs.readFileSync(path.resolve(__dirname, '../..', '猫猫TProxy.js'), 'utf8');
 const constants = source.match(/  const CLASH_PACKAGE_(?:URL|PRIMARY_URL|REPO_URL) = [^\r\n]+/g).join('\n');
-const start = source.indexOf('  const downloadCoreArchive = async');
-const end = source.indexOf('  const setButtonBusy =', start);
+const downloadArchiveSource = readSourceSection(source, 'download_archive');
 
 function downloader(responses, logs = []) {
   // Keep fixture mirrors independent of the live distribution URL.
@@ -17,7 +17,7 @@ function downloader(responses, logs = []) {
   const fixtureConstants = constants.replace(/= [^;]*;/g, () => "= " + JSON.stringify(mirrors[index++]) + ";");
   const calls = [], reads = [], op = { token: { id: 'fixture' } };
   let currentLog, now = 0;
-  const download = vm.runInNewContext(fixtureConstants + '\n' + source.slice(start, end) + '\ndownloadCoreArchive', {
+  const download = vm.runInNewContext(fixtureConstants + '\n' + downloadArchiveSource + '\ndownloadCoreArchive', {
     DOWNLOAD_ZIP: '/data/package.zip', DOWNLOAD_LOG: '/data/package.log', DOWNLOAD_SOURCE_FILE: '/data/package.source',
     shellQuote: value => `'${value}'`, operationStage() {}, getCurlBinCmd: () => '', dataSpaceGuardCmd: () => '',
     activeCriticalOperation: op, f50ShellReply: value => value,
@@ -188,7 +188,7 @@ for (const valid of [true, false]) test('device background worker verifies ZIP b
       try { const r = await promisify(execFile)('sh', ['-c', script], { timeout }); return { success: true, content: r.stdout + r.stderr }; }
       catch (e) { return { success: false, content: (e.stdout || '') + (e.stderr || '') }; }
     };
-    const download = vm.runInNewContext(constants + '\n' + source.slice(start, end) + '\ndownloadCoreArchive', {
+    const download = vm.runInNewContext(constants + '\n' + downloadArchiveSource + '\ndownloadCoreArchive', {
       DOWNLOAD_ZIP: zip, DOWNLOAD_LOG: log, DOWNLOAD_SOURCE_FILE: path.join(dir, 'source'),
       shellQuote: quote, operationStage() {}, getCurlBinCmd: () => 'CURL_BIN=' + quote(curl),
       dataSpaceGuardCmd: () => '',
@@ -223,10 +223,10 @@ function installers(overrides = {}, realEntry = false) {
   const storage = new Map();
   const prior = { ok: false, summary: 'previous install', details: 'F50_INSTALL_WARNING=uploaded_package_cleanup_failed' };
   const api = vm.runInNewContext('let lastInstallDiagnostic = prior, f50PackageInput = null;\n'
-    + source.slice(source.indexOf('const F50_OPERATION_MARK ='), source.indexOf('async function installF50PackageAtDevicePath'))
-    + (realEntry ? source.slice(source.indexOf('const acquireCriticalOperation ='), source.indexOf('const runCriticalButtonOperation =')) : '')
-    + source.slice(source.indexOf('async function recoverF50IdleLease('), source.indexOf('async function f50Command('))
-    + source.slice(source.indexOf('async function ensureF50InstallLease()'), source.indexOf('  // KPR: dual-stack'))
+    + readSourceRange(source, 'all_plugin', 'const F50_OPERATION_MARK =', 'async function installF50PackageAtDevicePath')
+    + (realEntry ? readSourceRange(source, 'all_plugin', 'const acquireCriticalOperation =', 'const runCriticalButtonOperation =') : '')
+    + readSourceRange(source, 'all_plugin', 'async function recoverF50IdleLease(', 'async function f50Command(')
+    + readSourceRange(source, 'all_plugin', 'async function ensureF50InstallLease()', '  // KPR: dual-stack')
     + '\n({network:installF50PackageFromNetwork,choose:chooseF50Package,diagnostic:()=>lastInstallDiagnostic,run:runCriticalOperation,state:()=>deviceTaskUncertain,operation:()=>activeCriticalOperation})', {
     prior, document: { createElement: () => input, body: { appendChild() {} } },
     localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
@@ -272,8 +272,7 @@ with zipfile.ZipFile(sys.argv[1], 'w') as archive:
     archive.writestr('release bundle/Tools/components.json', '{"plugin":"fixture","controller":"fixture"}')
     archive.writestr('release bundle/Tools/mihomo.version', 'fixture-core')`, zip]);
     let prompt;
-    const offer = vm.runInNewContext(source.slice(source.indexOf('async function offerCachedArchive()'),
-      source.indexOf('async function installF50PackageFromNetwork()')) + '\nofferCachedArchive', {
+  const offer = vm.runInNewContext(readSourceSection(source, 'cached_archive') + '\nofferCachedArchive', {
       DOWNLOAD_ZIP: zip.replace(/\\/g, '/'), F50_COMPAT_VERSION: 'fixture', shellQuote: JSON.stringify,
       window: { confirm: message => { prompt = message; return true; } },
       runShellWithRoot: async script => ({ content: execFileSync('sh', ['-c', script], { encoding: 'utf8' }) }),

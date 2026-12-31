@@ -9,14 +9,18 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
+const { readSourceSection } = require('../../scripts/source_sections');
 const root = path.resolve(__dirname, '../..');
 const source = fs.readFileSync(path.join(root, '猫猫TProxy.js'), 'utf8').replace(/\r\n/g, '\n');
 const unix = process.platform !== 'win32';
 const quote = (value) => `'${String(value).replace(/'/g, `'"'"'`)}'`;
+const servicePatchVersions = Object.fromEntries([...source.matchAll(/^\s+(KANO_[A-Z0-9_]+):\s*(\d+),?$/gm)]
+  .map((match) => [match[1], Number(match[2])]));
+const servicePatchMarker = (name) => `# ${name}=${servicePatchVersions[name]}`;
 const helpers = vm.runInNewContext(
-  source.slice(source.indexOf('function buildF50Tun6CompatFunctions()'), source.indexOf('function buildF50Ipv6DnsCompatFunctions()'))
+  readSourceSection(source, 'tun_compat')
   + '\nbuildF50Tun6CompatFunctions()',
-  { F50_MIPS_MIN_VERSION: '1.19.31', F50_ROOT_FALLBACK: source.match(/const F50_ROOT_FALLBACK = '([^']+)';/)[1] },
+  { F50_MIPS_MIN_VERSION: '1.19.31', F50_ROOT_FALLBACK: source.match(/const F50_ROOT_FALLBACK = '([^']+)';/)[1], f50ServicePatchMarker: servicePatchMarker },
 );
 const yq = process.env.F50_TEST_YQ;
 

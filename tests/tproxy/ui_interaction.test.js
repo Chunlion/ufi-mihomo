@@ -7,12 +7,10 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.resolve(__dirname, '../..', '猫猫TProxy.js'), 'utf8');
+const { readSourceRange } = require('../../scripts/source_sections');
 
 function slice(start, end) {
-  const from = source.indexOf(start);
-  const to = source.indexOf(end, from + start.length);
-  assert.ok(from >= 0 && to > from, `missing slice: ${start} -> ${end}`);
-  return source.slice(from, to);
+  return readSourceRange(source, 'all_plugin', start, end);
 }
 
 function makeFakeElement(tag, ownerDoc) {

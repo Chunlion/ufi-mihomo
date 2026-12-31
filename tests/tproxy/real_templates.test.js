@@ -14,6 +14,7 @@ const repository = process.env.F50_TEMPLATE_REPO;
 const yq = process.env.F50_TEST_YQ;
 const pluginRoot = path.resolve(__dirname, '../..');
 const source = fs.readFileSync(path.resolve(pluginRoot, process.env.F50_PLUGIN || '猫猫TProxy.js'), 'utf8');
+const { readSourceRange } = require('../../scripts/source_sections');
 const quote = value => `'${String(value).replace(/'/g, `'"'"'`)}'`;
 const clone = value => JSON.parse(JSON.stringify(value));
 const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
@@ -44,9 +45,7 @@ const controlledTun = ['enable', 'device', 'auto-route', 'auto-redirect', 'stric
 const removedTop = ['external-ui-name', 'external-controller-tls', 'external-controller-unix', 'external-controller-pipe', 'interface-name', 'routing-mark'];
 
 function slice(start, end) {
-  const from = source.indexOf(start), to = source.indexOf(end, from + start.length);
-  assert.ok(from >= 0 && to > from, `source markers missing: ${start} / ${end}`);
-  return source.slice(from, to);
+  return readSourceRange(source, 'all_plugin', start, end);
 }
 
 function differences(before, after, at = []) {

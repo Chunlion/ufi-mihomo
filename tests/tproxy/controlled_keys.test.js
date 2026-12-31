@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
+const { readSourceRange } = require('../../scripts/source_sections');
 
 const root = path.resolve(__dirname, '../..');
 const read = (relative) => fs.readFileSync(path.join(root, relative), 'utf8');
@@ -18,11 +19,8 @@ const reference = read('tests/gist-sync/baseline-normalizer.js');
 // JS 侧直接执行常量段拿真实数组，避免正则漏判别名（CONTROLLED_DNS_KEYS = F50_ORIGINAL_DNS_KEYS）
 // 和多行定义（F50_RESTORE_EXCLUDED_KEYS）。
 function pluginConstants() {
-  const from = plugin.indexOf('const F50_ORIGINAL_MANAGED_KEYS');
-  const to = plugin.indexOf('function buildF50EmergencyScript', from);
-  assert.ok(from > 0 && to > from, '插件受控键常量段缺失');
   const tail = ';({tun:CONTROLLED_TUN_KEYS,dns:CONTROLLED_DNS_KEYS,top:CONTROLLED_TOP_KEYS,excluded:F50_RESTORE_EXCLUDED_KEYS})';
-  return vm.runInNewContext(plugin.slice(from, to) + tail);
+  return vm.runInNewContext(readSourceRange(plugin, 'all_plugin', 'const F50_ORIGINAL_MANAGED_KEYS', 'function buildF50EmergencyScript') + tail);
 }
 const constants = pluginConstants();
 const sorted = (values) => [...new Set(values)].sort();

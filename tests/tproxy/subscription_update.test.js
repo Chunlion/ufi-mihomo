@@ -9,11 +9,11 @@ const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 
 const source = fs.readFileSync(path.resolve(__dirname, '..', '..', process.env.F50_PLUGIN || '猫猫TProxy.js'), 'utf8');
+const { readSourceRange, readDelimitedRange } = require('../../scripts/source_sections');
 const slice = (start, end, text = source) => {
-  const from = text.indexOf(start);
-  const to = text.indexOf(end, from + start.length);
-  assert.ok(from >= 0 && to > from, `missing source: ${start}`);
-  return text.slice(from, to);
+  return text.includes('// @f50-section:start all_plugin')
+    ? readSourceRange(text, 'all_plugin', start, end)
+    : readDelimitedRange(text, start, end, 'fixture');
 };
 const updateFunction = slice('const updateSubProviders = async', 'const readCurrentSubSources = async');
 const clickHandler = slice('const runCriticalButtonOperation', 'let advancedAccessCache')

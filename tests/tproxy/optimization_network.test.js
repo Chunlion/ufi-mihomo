@@ -1,7 +1,7 @@
 'use strict';
 
 const test = require('node:test');
-const { fs, assert, slice, run, shell, shellApi, source, original, plain, quote, temp, write } = require('./optimization_harness');
+const { fs, assert, slice, readSourceSection, run, shell, shellApi, source, original, plain, quote, temp, write } = require('./optimization_harness');
 const contracts=require('../gist-sync/expected-contracts.json');
 const hash=value=>require('node:crypto').createHash('sha256').update(value).digest('hex');
 const api = shellApi(), baseline = shellApi(original);
@@ -475,7 +475,7 @@ test('ensurePolicyToolsScript ensures both compat backend and original service s
 });
 
 test('kprReadConnected includes KanoTun IPv6 prefix so overlapping private CIDR is rejected', async () => {
-  const readConnected = run(slice('async function kprReadConnected(', '\nasync function kprShapeRuntimeConfig(') + 'kprReadConnected', {
+  const readConnected = run(readSourceSection(source, 'kpr_read_connected') + 'kprReadConnected', {
     F50_FIXED_PROFILES: current.profiles,
     runShellWithRoot: async () => ({
       success: true,

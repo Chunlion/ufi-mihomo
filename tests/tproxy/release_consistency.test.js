@@ -9,13 +9,12 @@ const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
 const root = path.resolve(__dirname, '../..');
 const source = fs.readFileSync(path.join(root, '猫猫TProxy.js'), 'utf8').replace(/\r\n/g, '\n');
+const { readSourceRange } = require('../../scripts/source_sections');
 const shellPath = value => value.replace(/\\/g, '/').replace(/^([A-Za-z]):\//, (_, drive) => `/${drive.toLowerCase()}/`);
 const quote = value => `'${shellPath(value).replace(/'/g, `'"'"'`)}'`;
 const yq = process.env.F50_TEST_YQ;
 function slice(start, end) {
-  const from = source.indexOf(start), to = source.indexOf(end, from + start.length);
-  assert.ok(from >= 0 && to > from);
-  return source.slice(from, to);
+  return readSourceRange(source, 'all_plugin', start, end);
 }
 function unpack(name) {
   const result = spawnSync('tar', ['-xOf', path.join(root, 'tproxy-yq.zip'), name], { encoding: 'utf8' });

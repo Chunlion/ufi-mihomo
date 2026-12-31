@@ -2,11 +2,7 @@
 
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
-const Module = require('node:module');
-// Node ships Acorn; this keeps the maintenance tool dependency-free.
-const parser = new Module('f50-acorn');
-parser._compile(process.binding('natives')['internal/deps/acorn/acorn/dist/acorn'], 'f50-acorn.cjs');
-const acorn = parser.exports;
+const acorn = require('acorn');
 const parse = source => acorn.parse(source, { ecmaVersion: 'latest' });
 function visit(node, callback, parent = null) {
   if (!node || typeof node !== 'object') return;
@@ -55,20 +51,18 @@ function compact(input) {
   const ast = parse(source), edits = [];
   assert.equal(semantics(ast), semantics(before), 'string / template / regexp semantics changed');
   sizes.utf8 = Buffer.byteLength(source);
-  const identifiers = [];
-  visit(ast, node => { if (node.type === 'Identifier') identifiers.push(node); });
+  const identifierCounts = new Map();
+  visit(ast, node => {
+    if (node.type === 'Identifier') identifierCounts.set(node.name, (identifierCounts.get(node.name) || 0) + 1);
+  });
+  // Remove unreferenced function bindings while preserving any initializer call side effects.
   visit(ast, node => {
     if (node.type !== 'VariableDeclaration' || node.declarations.length !== 1) return;
     const binding = node.declarations[0];
-    if (binding.id.name === 'setConfigSourceCmd') {
-      assert.equal(identifiers.filter(n => n.name === binding.id.name).length, 1, 'setConfigSourceCmd is referenced');
+    if (binding.id.type !== 'Identifier' || identifierCounts.get(binding.id.name) !== 1 || !binding.init) return;
+    if (binding.init.type === 'CallExpression') edits.push([node.start, binding.init.start, '']);
+    else if (binding.init.type === 'ArrowFunctionExpression' || binding.init.type === 'FunctionExpression') {
       edits.push([node.start, node.end, '']);
-    }
-    if (binding.id.name === 'componentsGroup') {
-      assert.equal(identifiers.filter(n => n.name === binding.id.name).length, 1, 'componentsGroup is referenced');
-      assert.equal(binding.init.type, 'CallExpression');
-      assert.equal(binding.init.callee.name, 'appendActionGroup');
-      edits.push([node.start, binding.init.start, '']);
     }
   });
   for (const [start, end, next] of edits.sort((a, b) => b[0] - a[0])) source = source.slice(0, start) + next + source.slice(end);

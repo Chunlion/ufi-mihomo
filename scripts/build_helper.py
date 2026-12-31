@@ -76,6 +76,12 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--skip-package", action="store_true")
     args = parser.parse_args()
+    if not args.skip_package:
+        subprocess.run(
+            [sys.executable, str(ROOT / 'scripts/build_gist_sync.py'), '--prepare-package'],
+            cwd=ROOT,
+            check=True,
+        )
     outputs = build_helpers()
     if not args.skip_package:
         refresh_package(outputs)

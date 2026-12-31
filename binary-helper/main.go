@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -769,22 +771,57 @@ func validateJSONProxies(items []json.RawMessage) error {
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	if err := noLinks(path); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
-	tmp := path + ".kano_new_" + strconv.Itoa(os.Getpid())
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	if err := noLinks(path); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, perm); err != nil {
-		_ = os.Remove(tmp)
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	tmp := path + ".kano_new_" + hex.EncodeToString(random[:])
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|noFollowOpenFlag, perm)
+	if err != nil {
 		return err
 	}
-	return nil
+	defer os.Remove(tmp)
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(tmp, path); err != nil {
+		return err
+	}
+	return syncParentDirectory(filepath.Dir(path))
+}
+
+func noLinks(path string) error {
+	path = filepath.Clean(path)
+	for {
+		info, err := os.Lstat(path)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("unsafe symlink")
+		}
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return nil
+		}
+		path = parent
+	}
 }
 
 var errFileTooLarge = errors.New("file too large")

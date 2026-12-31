@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const { spawnSync } = require('child_process');
+const { readSourceRange } = require('../../scripts/source_sections');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const PLUGIN = path.resolve(ROOT, process.env.F50_PLUGIN || '猫猫TProxy.js');
@@ -28,10 +29,7 @@ function equal(actual, expected, message) {
 }
 
 function slice(start, end) {
-  const from = source.indexOf(start);
-  const to = source.indexOf(end, from + start.length);
-  if (from < 0 || to < 0) throw new Error(`missing source markers: ${start} -> ${end}`);
-  return source.slice(from, to);
+  return readSourceRange(source, 'all_plugin', start, end);
 }
 
 function runBlock(code, context = {}) {

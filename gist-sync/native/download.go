@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -84,28 +85,37 @@ func publicIP(ip netip.Addr) bool {
 	}
 	return true
 }
+
+var (
+	trustRootsOnce sync.Once
+	trustRootsPool *x509.CertPool
+)
+
 func trustRoots() *x509.CertPool {
-	roots, e := x509.SystemCertPool()
-	if e != nil || roots == nil {
-		roots = x509.NewCertPool()
-	}
-	// Linux-targeted static Go binaries do not reliably discover Android's store.
-	for _, dir := range []string{"/system/etc/security/cacerts", "/apex/com.android.conscrypt/cacerts"} {
-		entries, e := os.ReadDir(dir)
-		if e != nil {
-			continue
+	trustRootsOnce.Do(func() {
+		roots, e := x509.SystemCertPool()
+		if e != nil || roots == nil {
+			roots = x509.NewCertPool()
 		}
-		for _, entry := range entries {
-			if entry.IsDir() {
+		// Linux-targeted static Go binaries do not reliably discover Android's store.
+		for _, dir := range []string{"/system/etc/security/cacerts", "/apex/com.android.conscrypt/cacerts"} {
+			entries, e := os.ReadDir(dir)
+			if e != nil {
 				continue
 			}
-			b, e := os.ReadFile(filepath.Join(dir, entry.Name()))
-			if e == nil {
-				roots.AppendCertsFromPEM(b)
+			for _, entry := range entries {
+				if entry.IsDir() {
+					continue
+				}
+				b, e := os.ReadFile(filepath.Join(dir, entry.Name()))
+				if e == nil {
+					roots.AppendCertsFromPEM(b)
+				}
 			}
 		}
-	}
-	return roots
+		trustRootsPool = roots
+	})
+	return trustRootsPool
 }
 func secureClient() *http.Client {
 	dial := func(ctx context.Context, network, address string) (net.Conn, error) {

@@ -7,11 +7,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.resolve(__dirname, '../..', '猫猫TProxy.js'), 'utf8');
+const { readSourceRange } = require('../../scripts/source_sections');
+const serviceFeatureMinVersion = Number(source.match(/KANO_IPV6_DNS_SPLIT_DIAGNOSTIC:\s*(\d+)/)[1]);
 
 function slice(start, end) {
-  const from = source.indexOf(start), to = source.indexOf(end, from + start.length);
-  assert.ok(from >= 0 && to > from, `missing markers: ${start} -> ${end}`);
-  return source.slice(from, to);
+  return readSourceRange(source, 'all_plugin', start, end);
 }
 
 test('every emitted installation failure has a Chinese diagnostic', () => {
@@ -97,6 +97,7 @@ function harness(overrides = {}, realShell = false) {
       CMDLINE: '/data/clash/Proxy/Clash.Core -d /data/clash/Proxy',
     }),
     F50_PORTS: { http: 7890, socks: 7891, mixed: 7892, tproxy: 7895, dns: 1053, controller: 7788 },
+    F50_SERVICE_FEATURE_MIN_VERSION: { KANO_IPV6_DNS_SPLIT_DIAGNOSTIC: serviceFeatureMinVersion },
     shellQuote: (value) => `'${value}'`,
     buildF50ShellBase: () => '',
     buildF50NatProbe: vm.runInNewContext(slice('function buildF50TableProbe()', 'function buildF50InspectHelpers()') + 'buildF50NatProbe'),

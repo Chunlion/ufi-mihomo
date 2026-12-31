@@ -5,19 +5,59 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
+
+const fallbackControllerURL = "http://127.0.0.1:7788"
+
+func controllerURL(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" || strings.ContainsAny(value, "\r\n\\") {
+		return fallbackControllerURL
+	}
+	scheme := "http"
+	hostPort := value
+	if strings.Contains(value, "://") {
+		u, e := url.Parse(value)
+		if e != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return fallbackControllerURL
+		}
+		scheme, hostPort = u.Scheme, u.Host
+	}
+	host, port, e := net.SplitHostPort(hostPort)
+	if e != nil {
+		return fallbackControllerURL
+	}
+	n, e := strconv.Atoi(port)
+	if e != nil || n < 1 || n > 65535 {
+		return fallbackControllerURL
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "*" {
+		host = "127.0.0.1"
+	}
+	return scheme + "://" + net.JoinHostPort(host, strconv.Itoa(n))
+}
+
+func (a *App) controllerURL(ctx context.Context) string {
+	config, e := a.readYAML(ctx, a.cfg())
+	if e != nil {
+		return fallbackControllerURL
+	}
+	return controllerURL(str(config["external-controller"]))
+}
 
 func (a *App) api(ctx context.Context, secret, method, path string, body any) (map[string]any, error) {
 	var data []byte
 	if body != nil {
 		data = jsonBytes(body)
 	}
-	req, e := http.NewRequestWithContext(ctx, method, "http://127.0.0.1:7788"+path, bytes.NewReader(data))
+	req, e := http.NewRequestWithContext(ctx, method, a.controllerURL(ctx)+path, bytes.NewReader(data))
 	if e != nil {
 		return nil, e
 	}

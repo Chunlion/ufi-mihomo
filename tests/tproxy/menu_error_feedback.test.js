@@ -7,18 +7,11 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { readSourceBlock, readSourceRange, readSourceSection } = require('../../scripts/source_sections');
 const source = fs.readFileSync(path.resolve(__dirname, '../..', '猫猫TProxy.js'), 'utf8');
 
 function handler(marker) {
-  const from = source.indexOf(marker);
-  assert.ok(from >= 0, `missing handler: ${marker}`);
-  const open = source.indexOf('{', from);
-  let depth = 0;
-  for (let i = open; i < source.length; i++) {
-    if (source[i] === '{') depth++;
-    else if (source[i] === '}') { depth--; if (depth === 0) return source.slice(open, i + 1); }
-  }
-  throw new Error(`unbalanced handler: ${marker}`);
+  return readSourceBlock(source, 'all_plugin', marker);
 }
 
 function run(marker, mocks) {
@@ -132,8 +125,7 @@ for (const outcome of ['clean', 'failed', 'release_failed']) test('卸载后刷�
 
 for (const ok of [true, false]) test('安装后只在确认完成时重新读取自启状态 / ' + ok, async () => {
   let refreshes = 0, requests = 0;
-  const start = source.indexOf('async function installF50PackageAtDevicePath(');
-  const code = source.slice(start, source.indexOf('async function ensureF50InstallLease()', start));
+  const code = readSourceSection(source, 'install_at_device');
   const install = vm.runInNewContext(code + '\ninstallF50PackageAtDevicePath', {
     operationStage() {}, buildF50InspectScript: () => 'inspect', buildF50InstallScript: () => 'install',
     runShellWithRoot: async () => ++requests === 1 ? { success: true, content: 'F50_INSPECT_OK=1' }
@@ -152,11 +144,10 @@ for (const ok of [true, false]) test('安装后只在确认完成时重新读取
 for (const state of ['direct', 'disabled']) test('自启按钮解除忙碌时保留新状态文案 / ' + state, () => {
   const button = { textContent: '处理中…', disabled: true, style: {},
     dataset: { kanoBusy: '1', rawText: state === 'direct' ? '开机自启' : '已开启自启', rawDisabled: '0' } };
-  const applyStart = source.indexOf('const applyBootButtonState =');
-  const busyStart = source.indexOf('const setButtonBusy =');
+  const applyCode = readSourceRange(source, 'all_plugin', 'const applyBootButtonState =', "boot_on.addEventListener('click'");
+  const busyCode = readSourceRange(source, 'all_plugin', 'const setButtonBusy =', 'let activeCriticalOperation');
   const api = vm.runInNewContext(
-    source.slice(applyStart, source.indexOf("boot_on.addEventListener('click'", applyStart))
-    + source.slice(busyStart, source.indexOf('let activeCriticalOperation', busyStart))
+    applyCode + busyCode
     + '\n({apply:applyBootButtonState,busy:setButtonBusy})', { boot_on: button });
   api.apply({ state });
   api.busy(button, false);

@@ -10,12 +10,11 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { readSourceRange } = require('./source_sections');
 const root = path.resolve(__dirname, '..');
 const source = fs.readFileSync(path.join(root, '猫猫TProxy.js'), 'utf8');
 function slice(start, end) {
-  const from = source.indexOf(start), to = source.indexOf(end, from + start.length);
-  if (from < 0 || to <= from) throw new Error(`missing markers: ${start} -> ${end}`);
-  return source.slice(from, to);
+  return readSourceRange(source, 'all_plugin', start, end);
 }
 if (!process.argv[2]) throw new Error('usage: node scripts/refresh_package_service.js <service file> [output]');
 const input = process.argv[2];

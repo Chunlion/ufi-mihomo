@@ -36,7 +36,7 @@ node scripts/verify_plugin.js
 | 异常任务 / 取消 | `reliability.test.js`、`optimization.test.js` | 任务身份及完成回执、PID 启动时间、缺回执/超时标记不确定、取消后不写、传输失败不自动重试 |
 | 面板 | `panel_open.test.js` | 验证 URL 复用、冷启动共享请求、缓存失效、旧异步结果不可恢复缓存、取消写入不阻止读取 |
 | 压缩与兼容 | `compact.test.js`、`optimization.test.js` | 11 组生成 Shell 逐字节保持、raw string/反斜杠/正则保持、六种 profile 语义不变 |
-| 下载镜像 | `download_archive.test.js` | Gitee→GitCode→GitHub 顺序、首成功停止、全失败保留原因 |
+| 下载镜像 | `download_archive.test.js` | GitCode→Gitee→GitHub 顺序、首成功停止、全失败保留原因 |
 
 以上均位于 [tests/tproxy](../tests/tproxy)。Go 辅助程序的测试是 [binary-helper/main_test.go](../binary-helper/main_test.go)，在 `binary-helper` 目录运行 `go test ./...`；它不证明闭源 Controller 或 ARM64 设备行为。
 

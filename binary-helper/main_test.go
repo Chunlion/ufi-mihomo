@@ -370,6 +370,31 @@ func TestWriteFileAtomic(t *testing.T) {
 	}
 }
 
+func TestWriteFileAtomicRejectsSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix symlink protection")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "provider.yaml")
+	outside := filepath.Join(dir, "outside.yaml")
+	if err := os.WriteFile(outside, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(target, []byte("replace"), 0600); err == nil {
+		t.Fatal("accepted symlink target")
+	}
+	content, err := os.ReadFile(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "keep" {
+		t.Fatalf("symlink target changed: %q", content)
+	}
+}
+
 func TestReadLimitedAndTailFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "log.txt")
 	if err := os.WriteFile(path, []byte("a\nb\nc\n"), 0600); err != nil {

@@ -1,4 +1,3 @@
-// @part commands
   const setButtonBusy = (button, busy, busyText = '') => {
     if (!button) return;
     if (busy) {
@@ -140,7 +139,6 @@
     createToast('未开启高级功能；无法执行此操作', 'red');
     return false;
   };
-// @part install
   const createActionButton = (label, ...classes) => {
     const button = document.createElement('button');
     button.classList.add('btn', ...classes);
@@ -225,7 +223,6 @@ btn_disabled.onclick = async () => {
   createToast(safeTextToHtml(result.summary), result.ok ? 'green' : 'red', result.ok ? 5000 : 12000);
   return result.ok;
 };
-// @part service
   const restartClash = async ({ skipCheck = false } = {}) => {
   if (!skipCheck && !(await ensureReady())) return f50StartResult({success:false,content:'F50_START_CODE=backend_not_ready'});
   operationStage('验证固定配置并启动核心');

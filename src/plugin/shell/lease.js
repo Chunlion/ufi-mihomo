@@ -1,4 +1,3 @@
-// @part lock
 function buildF50LeaseFunctions(includeFrontend = true) { return `umask 077
 F50_OPERATION_LOCK=\${F50_OPERATION_LOCK:-/dev/kano_tproxy_operation.lock}
 F50_TASK_DIR=\${F50_TASK_DIR:-/dev/kano_tproxy_tasks}
@@ -187,7 +186,6 @@ function buildF50ServiceLeaseGate() { return buildF50LeaseFunctions(false) + "\n
   ;;
 esac
 `; }
-// @part recover
 // @f50-section:start install_lease
 async function recoverF50IdleLease(forUninstall, totalStages, diagnostics) {
   const op = activeCriticalOperation;
@@ -209,7 +207,6 @@ async function recoverF50IdleLease(forUninstall, totalStages, diagnostics) {
 }
 
 // @f50-section:end install_lease
-// @part process
 function buildF50ShellBase() { return `# Shared bootstrap maintenance: no installed helper is required.
 F50_ROOT=\${F50_ROOT:-/data/clash}
 F50_PROC=\${F50_PROC:-/proc}
@@ -419,7 +416,6 @@ f50_install_lock_idle() {
   echo PROCESSES_STOPPED
 }
 `; }
-// @part receipts
   // ===== Basic helpers =====
     let transientShellOperation = null;
   let deviceTaskUncertain = false;

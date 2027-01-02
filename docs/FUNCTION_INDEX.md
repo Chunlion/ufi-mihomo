@@ -4,14 +4,14 @@
 
 ## 主插件入口
 
-[index.js](../src/plugin/index.js) 保留宿主 IIFE 和装配顺序。`// @include 文件名#片段名` 对应源码的 `// @part 片段名`，让同一职责的代码保留原本的执行位置。`// @f50-section` 哨兵随合并版保留，供脚本和测试取用。
+[index.js](../src/plugin/index.js) 保留宿主 IIFE 和装配顺序，以整文件 `// @include 文件名` 连续拼装各模块。`// @f50-section` 哨兵随合并版保留，供脚本和测试取用。
 
 | 模块 | 查找内容 |
 | --- | --- |
 | [constants.js](../src/plugin/constants.js) | 端口、兼容版本、Service 补丁版本、固定 Profiles |
 | [shell/](../src/plugin/shell/) | `lease` 的租约和回执，`preflight` 与 `install` 的下载、安装和预检，`boot`、`transaction`、`recovery` 的启动、提交和恢复 |
 | [shell/network.js](../src/plugin/shell/network.js)、[service-patch.js](../src/plugin/shell/service-patch.js)、[tun6.js](../src/plugin/shell/tun6.js)、[ipv6-dns.js](../src/plugin/shell/ipv6-dns.js) | 网络归属清理、Service 与 curl 补丁、TUN 回程和 DNS 监控 |
-| [ui/](../src/plugin/ui/) | `panel-bootstrap` 的样式与面板挂载，`panel`、`dialogs`、`settings-diagnostics` 的状态和交互，`policy-dialog` 的网络设置，`settings` 的订阅保存，`subscriptions` 的订阅编辑 |
+| [ui/](../src/plugin/ui/) | `panel-bootstrap` 的样式与面板挂载，`panel-status`、`panel-actions`、`dialogs`、`settings-diagnostics` 的状态和交互，`policy-dialog` 的网络设置，`settings` 的订阅保存，`subscriptions` 的订阅编辑 |
 | [Gist 逻辑](../gist-sync/plugin-gist.js) 和 [Gist 界面](../gist-sync/ui-gist.js) | 装配器与独立 Gist 测试直接读取同一份源码 |
 | [core/](../src/plugin/core/) | `device` 的设备路径和控制器访问，`diagnostics` 的健康检查与诊断，`operations` 的安装和服务操作，`files` 的文件管理 |
 | [private-route.js](../src/plugin/core/private-route.js) | 私网路由配置、应用和恢复 |
@@ -23,7 +23,7 @@
 
 | 功能 | 搜索符号 | 输入、状态或输出 | 定向测试 |
 | --- | --- | --- | --- |
-| 页面、状态和诊断 | `readStatusSnapshot`、`readBinarySnapshot`、`showStatusDiagnostic`、`f50Diagnostic` | 核心进程、API、配置与接管快照；未知不等于故障 | `diagnostic_degrade.test.js`、`ui_interaction.test.js` |
+| 页面、状态和诊断 | `readStatusSnapshot`、`readBinarySnapshot`、`showStatusDiagnostic`、`f50Diagnostic`、`parseBootIntegrationResult` | 核心进程、API、配置、接管与开机自启快照；未知状态不折叠为正常或未配置 | `diagnostic_degrade.test.js`、`menu_error_feedback.test.js`、`ui_interaction.test.js` |
 | 下载、安装、升级 | `installF50PackageFromNetwork`、`installF50PackageAtDevicePath`、`buildF50InstallScript`、`f50InstallReport` | 组件 ZIP、空间预检、保留新版 Mihomo、节点类型兼容性提示与回滚 | `download_archive.test.js`、`optimization_install.test.js`、`diagnostic_degrade.test.js`、`release_consistency.test.js` |
 | Shell 超时与退出码 | [buildF50ShellBase](../src/plugin/shell/lease.js) 中的 `f50_limit` | 探测设备 timeout 是否透传非零退出码，必要时改用子进程计时 | `yaml_bridge.test.js` |
 | 启停、开机、卸载与恢复 | `buildF50StartScript`、`buildF50ServiceLeaseGate`、`buildF50EmergencyScript`、`performF50Uninstall` | 操作租约、任务回执、`Policy/stopped`、受管资源最终复查 | `reliability.test.js`、`optimization_network.test.js` |

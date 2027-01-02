@@ -1,4 +1,3 @@
-// @part rules
   const RULE_OVERRIDE_TYPES = new Set([
     'DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD', 'DOMAIN-REGEX',
     'GEOSITE', 'GEOIP', 'IP-CIDR', 'IP-CIDR6', 'SRC-IP-CIDR',
@@ -82,7 +81,6 @@
     out.rules = middleRules;
     return out;
   };
-// @part dns-and-script
   const updateAirportDnsTemplate = (template, policy) => {
     const config = cloneJsonValue(assertYamlRootMap(template, '基础模板'));
     if (config.dns != null && !isPlainYamlObject(config.dns)) throw new Error('模板中的 DNS 必须是映射对象');

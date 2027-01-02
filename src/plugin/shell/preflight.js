@@ -1,4 +1,3 @@
-// @part download
   const parseKeyValueOutput = (content = '') => {
     const values = {};
     String(content || '').split(/\r?\n/).forEach((line) => {
@@ -83,15 +82,17 @@
 
   const parseBootIntegrationResult = (result = {}) => {
     const values = parseKeyValueOutput(result.content || '');
-    const state = ['disabled', 'direct', 'managed', 'manager_damaged', 'incomplete'].includes(values.BOOT_STATE)
-      ? values.BOOT_STATE
-      : 'disabled';
+    const rawState = String(values.BOOT_STATE || '').trim();
+    const state = ['disabled', 'direct', 'managed', 'manager_damaged', 'incomplete'].includes(rawState)
+      ? rawState
+      : 'unknown';
     return {
       state,
-      enabled: state != 'disabled',
+      rawState,
+      enabled: state != 'disabled' && state != 'unknown',
       managerVersion: values.MANAGER_VERSION || '',
       formatCurrent: values.BOOT_FORMAT_CURRENT == '1',
-      message: values.BOOT_MESSAGE || '',
+      message: values.BOOT_MESSAGE || (state == 'unknown' && rawState ? `检测到未识别的自启状态：${rawState}` : ''),
       content: String(result.content || ''),
     };
   };
@@ -268,7 +269,6 @@
 
 
   // @f50-section:end download_archive
-// @part readiness
   // 检测是否开机自启
   const checkIsBootUp = async () => {
     const state = await inspectBootIntegration();

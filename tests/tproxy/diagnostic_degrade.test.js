@@ -381,3 +381,29 @@ test('f50HealthLayers classifies provider snapshots into problems', () => {
   assert.equal(layers({ provider: { success: true, responseText: '{"providers":{"a":{"proxies":[1,2]}}}' } }).providers,
     '1 个来源，2 个已加载节点');
 });
+
+test('unknown BOOT_STATE stays unknown instead of collapsing to disabled', async () => {
+  const { parse } = vm.runInNewContext(
+    declarations(source, 'parseBootIntegrationResult') + '\n({parse: parseBootIntegrationResult})',
+    {
+      parseKeyValueOutput: content => Object.fromEntries(String(content || '').split('\n').filter(line => line.includes('=')).map(line => {
+        const i = line.indexOf('=');
+        return [line.slice(0, i), line.slice(i + 1)];
+      })),
+    },
+  );
+  const future = parse({ content: 'BOOT_STATE=future_v2\nBOOT_MESSAGE=firmware custom hook\n' });
+  assert.equal(future.state, 'unknown');
+  assert.equal(future.rawState, 'future_v2');
+  assert.equal(future.enabled, false);
+  assert.equal(future.message, 'firmware custom hook');
+
+  const missing = parse({ content: '' });
+  assert.equal(missing.state, 'unknown');
+  assert.equal(missing.enabled, false);
+
+  const h = harness({ inspectBootIntegration: async () => future });
+  await h.api.run();
+  assert.match(h.dialogs[0].html, /自启 状态未知/);
+  assert.match(h.dialogs[0].html, /unknown \(future_v2\)/);
+});

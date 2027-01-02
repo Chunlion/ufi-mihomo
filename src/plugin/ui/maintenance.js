@@ -4,10 +4,11 @@
     const applyBootButtonState = (state) => {
       const status = state && state.state || 'disabled';
       boot_on.dataset.bootState = status;
-      boot_on.style.background = status == 'disabled' ? '' : 'var(--dark-btn-color-active)';
+      boot_on.style.background = status == 'disabled' || status == 'unknown' ? '' : 'var(--dark-btn-color-active)';
       // 按钮文字必须反映真实状态：只改背景色会让用户看不出自启到底开没开。
       boot_on.textContent = status == 'direct' || status == 'managed' ? '已开启自启'
-        : status == 'incomplete' ? '自启待修复'
+        : status == 'incomplete' || status == 'manager_damaged' ? '自启待修复'
+        : status == 'unknown' ? '自启状态未知'
         : '开机自启';
       if (boot_on.dataset.kanoBusy === '1') boot_on.dataset.rawText = boot_on.textContent;
       boot_on.title = state && state.message || '';
@@ -16,6 +17,11 @@
       if (!(await ensureReady({ readOnly: true }))) return;
       return runCriticalButtonOperation('修改开机自启', boot_on, '处理中…', async () => {
         const before = await inspectBootIntegration();
+        if (before.state == 'unknown') {
+          applyBootButtonState(before);
+          createToast(`检测到未识别的开机自启状态（${escapeHtml(before.rawState || 'unknown')}），已跳过修改以免误覆盖`, 'yellow', 8000);
+          return;
+        }
         const disable = before.enabled && before.state != 'incomplete' && before.state != 'manager_damaged';
         if (!disable && (!(await ensureServiceWrapper()).success || !(await ensurePolicyToolsScript()))) {
           createToast('自启组件修复失败；请重试', 'red');

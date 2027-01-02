@@ -66,3 +66,28 @@ test('packaged helper resolves its sibling by absolute path, relative path and b
     assert.ok(JSON.parse(result.stdout).commands.includes('convert-subscription'));
   }
 });
+
+test('assembled plugin evaluates its outer IIFE without TDZ or module-order ReferenceError', () => {
+  const vm = require('node:vm');
+  const source = fs.readFileSync(path.join(root, '猫猫TProxy.js'), 'utf8');
+  const noopEl = () => ({
+    style: {}, dataset: {}, classList: { add() {}, remove() {}, toggle() {} },
+    addEventListener() {}, appendChild() {}, querySelector: () => null, querySelectorAll: () => [],
+    remove() {}, setAttribute() {},
+  });
+  const ctx = {
+    console, setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    window: { location: { hostname: '192.168.0.1', origin: 'http://192.168.0.1:2333', protocol: 'http:' }, addEventListener() {}, removeEventListener() {}, open() { return { location: { replace() {} }, close() {} }; } },
+    document: { createElement: noopEl, querySelector: () => null, querySelectorAll: () => [], body: noopEl(), head: noopEl(), addEventListener() {}, hidden: false },
+    location: { hostname: '192.168.0.1', origin: 'http://192.168.0.1:2333', protocol: 'http:' },
+    navigator: { userAgent: 'test', clipboard: { writeText: async () => {} } },
+    createToast() {}, runShellWithRoot: async () => ({ success: true, content: '' }),
+    URL, URLSearchParams, AbortController, Blob, FileReader: function () {},
+    fetch: async () => ({ ok: true, status: 200, text: async () => '{}' }),
+  };
+  ctx.globalThis = ctx;
+  ctx.window.document = ctx.document;
+  vm.runInNewContext(source, ctx, { filename: '猫猫TProxy.js' });
+});

@@ -1,4 +1,3 @@
-// @part emergency
 function buildF50ConfigTxRecoverLoop(onFail) {
   return `for config_target in "$F50_ROOT/Proxy/config.yaml" "$F50_ROOT/Tools/template.yaml" "$F50_ROOT/Tools/template.base.yaml"; do
   config_source_file="$F50_ROOT/Tools/config_source.conf"
@@ -249,7 +248,6 @@ f50_recovery_eligible() {
   echo F50_RECOVERY_ELIGIBLE=1
 }
 `; }
-// @part uninstall
 function f50UninstallVerdict(response = {}) {
   const detail = f50Diagnostic(response.content || '').details;
   const remains = detail.split(/\r?\n/).filter(line => line.startsWith('F50_REMAINS='));
@@ -323,7 +321,6 @@ async function performF50Uninstall() {
   lastInstallDiagnostic = {...result, diagnostics};
   return result;
 }
-// @part stages
 function buildF50CleanupScript(forUninstall = false) {
   return buildF50MaintenanceFunctions('cleanup') + (forUninstall ? buildF50ConfigTransactionFunctions() : '') + `
 F50_WORK=$(mktemp -d "$F50_DATA/.f50-clean.XXXXXX") || exit 1
@@ -385,7 +382,6 @@ ${removePluginOwnedArtifactsCmd()} || delete_rc=1
 exit "$delete_rc"
 `},
 ]; }
-// @part rescue
   // 安装锁判定失败时，设备端只给出原因码；这里换成用户能照做的说明。
   const f50InstallLockSummary = (reason, pid) => {
     const owner = pid ? `（pid ${pid}）` : '';

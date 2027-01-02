@@ -341,7 +341,7 @@
         healthy: '运行正常', installed_stopped: '已安装未运行', running_api_unavailable: '运行中但 API 不可用',
         not_installed: '未安装', damaged: '文件缺失或不可执行',
       };
-      const bootLabels = { disabled: '未配置', direct: '原生自启', managed: '托管自启', manager_damaged: '自启配置损坏', incomplete: '自启不完整' };
+      const bootLabels = { disabled: '未配置', direct: '原生自启', managed: '托管自启', manager_damaged: '自启配置损坏', incomplete: '自启不完整', unknown: '状态未知' };
       const modeLabel = !policyState.options.traffic_mode
         ? '模式未读取'
         : (policyState.options.traffic_mode == 'tun' ? 'TUN' : (policyState.options.traffic_mode == 'off' ? '接管已关闭' : 'TProxy'));
@@ -421,7 +421,7 @@
           ['遗留测试进程', proc.STALE_TEST_FAILED ? '读取失败' : (proc.STALE_TEST_PIDS || '无')],
           ['Core 文件', `${proc.CORE_SIZE || 0} bytes${proc.CORE_ELF == '1' ? '，ELF' : '，非ELF/不可识别'}`],
           ['预检信息', runtimeState.message || '无'],
-          ['开机自启', `${bootState.state}${bootState.message ? `：${bootState.message}` : ''}`],
+          ['开机自启', `${bootState.state}${bootState.state == 'unknown' && bootState.rawState ? ` (${bootState.rawState})` : ''}${bootState.message ? `：${bootState.message}` : ''}`],
         ];
         if (summaryEl) summaryEl.innerHTML = renderRows(rows);
         if (detailEl) detailEl.innerHTML = renderRows(detailRows);

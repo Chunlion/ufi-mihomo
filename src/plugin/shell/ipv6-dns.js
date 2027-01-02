@@ -637,4 +637,3 @@ elif f50_table_absent "$probe"; then echo F50_IPV6_NAT=0
 else echo F50_IPV6_NAT=unknown; fi`; }
 // @f50-section:end table_probe
 // @f50-section:end ipv6_dns_compat
-// @f50-section:end network_blocks

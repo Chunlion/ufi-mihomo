@@ -1,4 +1,3 @@
-// @part health
 function f50AssertSafeJsonNumbers(value) {
   if (typeof value === 'number' && (!Number.isFinite(value) || Number.isInteger(value) && !Number.isSafeInteger(value))) throw new Error('YAML number exceeds safe JSON precision; use a quoted string');
   if (Array.isArray(value)) value.forEach(f50AssertSafeJsonNumbers);
@@ -31,7 +30,6 @@ function f50HealthLayers({pid='',api={},panel={},provider={}}={}) {
     // 数据面接管与代理连通性无法从进程/API 状态推出，合并成一行说明，不再各占一行。
     unverified:'数据面接管、代理连通性'};
 }
-// @part diagnostics
 let f50BackendReady = false;
 async function ensureCompatBackend() {
   if (f50BackendReady) return true;

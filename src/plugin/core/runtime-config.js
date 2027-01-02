@@ -1,4 +1,3 @@
-// @part template
   const prepareTemplateFromBase = async (
     sources = [],
     { templateBasePath = CLASH_TEMPLATE_BASE, templatePath = CLASH_TEMPLATE, backup = true } = {},
@@ -253,7 +252,6 @@ KANO_WRITE_CHECK_EOF
       content: res.content || '',
     };
   };
-// @part sanitize
   const sanitizeConfigForTProxy = async ({ showToast = false, errorToast = true } = {}) => {
     let runtimeOptions;
     try {

@@ -582,3 +582,4 @@ echo NETWORK_SETTINGS_RESTORED`, 20000);
     }
   }
 }
+// @f50-section:end kpr_save_network

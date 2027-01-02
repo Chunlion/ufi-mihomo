@@ -1,4 +1,3 @@
-// @part rules
 function buildF50NetworkHelpers() { return `${buildF50TableProbe()}f50_save() {
   fw_ipt=$1; fw_out=$2; fw_save="\${fw_ipt}-save"
   if command -v "$fw_save" >/dev/null 2>&1; then
@@ -141,7 +140,6 @@ f50_execute_plan() {
   [ "$plan_bad" = 0 ]
 }
 `; }
-// @f50-section:start network_blocks
 // @f50-section:start network_compat
 function buildF50NetworkCompatHelpers() {
   const includeFullDns = arguments[0] !== false;
@@ -181,7 +179,6 @@ f50_drop_detached_tun_rules() {
 }
 ${dnsCompat}`; }
 // @f50-section:end network_compat
-// @part ownership
   const buildOwnedCoreFunctions = () => `
 CORE=${shellQuote(CLASH_CORE)}
 kano_is_owned_core() (

@@ -1,4 +1,3 @@
-// @part paths
   let refreshDashboardAfterModeChange = null;
   let refreshBootButtonState = null;
 
@@ -84,7 +83,6 @@
   const ADVANCED_ACCESS_FAILURE_CACHE_TTL = 2 * 1000;
   const KANO_HELPER_PATH = `${CLASH_DIR}/Tools/kano-f50-helper`;
   const KANO_HELPER_SNAPSHOT_TTL = 1500;
-// @part helpers
   // 创建随机数
   const createRandomString = (length = 8) => {
     const characters =
@@ -151,7 +149,6 @@
   };
 
   const invalidateBinarySnapshot = () => { binarySnapshotCache = null; };
-// @part controller
   const getCurlBinCmd = () => `
         ${buildF50CurlLocator()}
         f50_find_curl || exit 1

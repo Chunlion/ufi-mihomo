@@ -1,4 +1,3 @@
-// @part sources
   const readSavedSubSourcesForTemplate = async () => {
     const res = await runShellWithRoot(subFileCmd());
     return res.success ? enabledSubSources(parseStoredSubSourcesFromText(res.content || '')) : [];
@@ -125,7 +124,6 @@
     }
     return true;
   };
-// @part managed
   const ensurePolicyStorage = async () => {
     const res = await runShellWithRoot(`
         set -e

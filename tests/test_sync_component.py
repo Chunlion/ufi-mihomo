@@ -103,6 +103,66 @@ class MirrorSyncTests(unittest.TestCase):
 
         self.assertEqual(deleted, [])
 
+    def test_request_retries_transient_http_error_and_hides_token(self):
+        import io
+        import urllib.error
+
+        class FakeRaw:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def getcode(self):
+                return 200
+
+            def read(self):
+                return b'{"ok":true}'
+
+        seen_urls = []
+
+        def fake_urlopen(req, timeout=None):
+            seen_urls.append((req.full_url, req.get_method(), timeout))
+            if len(seen_urls) == 1:
+                raise urllib.error.HTTPError(req.full_url, 503, 'Service Unavailable', {}, io.BytesIO(b'secret-body'))
+            return FakeRaw()
+
+        with patch.object(SYNC.urllib.request, 'urlopen', side_effect=fake_urlopen), \
+             patch.object(SYNC.time, 'sleep') as sleep:
+            res = SYNC.request('read v1', 'GET', 'https://gitee.com/api/v5/test',
+                               params={'access_token': 'top-secret', 'page': 1}, timeout=(10, 45))
+
+        self.assertEqual(res.json(), {'ok': True})
+        self.assertEqual(len(seen_urls), 2)
+        self.assertIn('access_token=top-secret', seen_urls[0][0])
+        self.assertEqual(seen_urls[0][2], 45)
+        sleep.assert_called_once_with(5)
+
+    def test_request_error_never_leaks_authenticated_url(self):
+        import io
+        import urllib.error
+
+        def fake_urlopen(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 401, 'Unauthorized', {}, io.BytesIO(b'invalid token'))
+
+        with patch.object(SYNC.urllib.request, 'urlopen', side_effect=fake_urlopen):
+            with self.assertRaises(RuntimeError) as ctx:
+                SYNC.request('read v1', 'GET', 'https://gitee.com/api/v5/test',
+                             params={'access_token': 'secret-token-value'})
+
+        self.assertEqual(str(ctx.exception), 'read v1: HTTP 401')
+        self.assertNotIn('secret-token-value', str(ctx.exception))
+
+    def test_build_multipart_form_encodes_fields_and_binary_payload(self):
+        payload = b'PK\x03\x04binary-zip\r\n\x00'
+        content_type, body = SYNC.build_multipart_form({'access_token': 'tok'}, 'file', SYNC.NAME, payload)
+        self.assertTrue(content_type.startswith('multipart/form-data; boundary=----TproxyF50'))
+        boundary = content_type.split('boundary=', 1)[1].encode('ascii')
+        self.assertIn(b'name="access_token"\r\n\r\ntok\r\n', body)
+        self.assertIn(b'name="file"; filename="tproxy-yq.zip"\r\nContent-Type: application/zip\r\n\r\n' + payload, body)
+        self.assertTrue(body.endswith(b'\r\n--' + boundary + b'--\r\n'))
+
 
 if __name__ == '__main__':
     unittest.main()

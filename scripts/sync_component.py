@@ -3,30 +3,90 @@ import hashlib
 import io
 import json
 import os
+import secrets
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import zipfile
-
-import requests
 
 NAME = 'tproxy-yq.zip'
 # At the measured ~15 kB/s, the 59 MB component needs about 65 minutes.
 GITEE_UPLOAD_SECONDS = 7200
+USER_AGENT = 'Tproxy-F50-MirrorSync/1.0'
 
 
-def request(step, method, url, *, timeout=(10, 30), **kwargs):
+class Response:
+    def __init__(self, status_code, content):
+        self.status_code = status_code
+        self.content = content
+
+    @property
+    def ok(self):
+        return 200 <= self.status_code < 400
+
+    def json(self):
+        return json.loads(self.content.decode('utf-8'))
+
+
+def _with_params(url, params):
+    if not params:
+        return url
+    parts = urllib.parse.urlsplit(url)
+    query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    query.extend((key, str(value)) for key, value in params.items())
+    return urllib.parse.urlunsplit((
+        parts.scheme, parts.netloc, parts.path,
+        urllib.parse.urlencode(query), parts.fragment,
+    ))
+
+
+def build_multipart_form(fields, file_field, filename, content, content_type='application/zip'):
+    boundary = '----TproxyF50' + secrets.token_hex(16)
+    chunks = []
+    for key, value in fields.items():
+        chunks.append((
+            f'--{boundary}\r\n'
+            f'Content-Disposition: form-data; name="{key}"\r\n\r\n'
+            f'{value}\r\n'
+        ).encode('utf-8'))
+    chunks.append((
+        f'--{boundary}\r\n'
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
+        f'Content-Type: {content_type}\r\n\r\n'
+    ).encode('utf-8'))
+    chunks.append(content)
+    chunks.append(f'\r\n--{boundary}--\r\n'.encode('utf-8'))
+    return f'multipart/form-data; boundary={boundary}', b''.join(chunks)
+
+
+def request(step, method, url, *, timeout=(10, 30), params=None, headers=None, data=None):
     # Never log authenticated API URLs, signed upload URLs or response bodies.
     attempts = 3 if method == 'GET' and url.startswith((
         'https://gitee.com/', 'https://api.gitcode.com/', 'https://gitcode.com/',
     )) else 1
+    request_timeout = timeout[1] if isinstance(timeout, tuple) else timeout
+    request_url = _with_params(url, params)
+    request_headers = {'User-Agent': USER_AGENT}
+    if headers:
+        request_headers.update(headers)
     print(step, flush=True)
     for attempt in range(1, attempts + 1):
+        req = urllib.request.Request(request_url, data=data, headers=request_headers, method=method)
         try:
-            response = requests.request(method, url, timeout=timeout, **kwargs)
-        except requests.RequestException as error:
+            with urllib.request.urlopen(req, timeout=request_timeout) as raw:
+                response = Response(raw.getcode() or 200, raw.read())
+        except urllib.error.HTTPError as error:
+            status = error.code
+            error.close()
+            reason = f'HTTP {status}'
+            transient = status in (502, 503, 504)
+        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as error:
             reason = type(error).__name__
-            transient = isinstance(error, (requests.Timeout, requests.ConnectionError))
+            transient = True
         else:
             if response.ok:
                 return response
@@ -44,17 +104,16 @@ def digest(data):
 
 
 def upload_gitee(files, auth, content):
-    form = requests.Request('POST', files, data=auth,
-                            files={'file': (NAME, content, 'application/zip')}).prepare()
+    content_type, body = build_multipart_form(auth, 'file', NAME, content, 'application/zip')
     print(f'upload ZIP to Gitee ({len(content)} bytes)')
     result = subprocess.run([
         'curl', '--silent', '--show-error', '--fail', '--connect-timeout', '30',
         '--speed-limit', '1024', '--speed-time', '120',
         '--max-time', str(GITEE_UPLOAD_SECONDS), '--output', os.devnull,
         '--write-out', '%{http_code} %{size_upload} bytes in %{time_total}s',
-        '-H', 'Content-Type: ' + form.headers['Content-Type'],
+        '-H', 'Content-Type: ' + content_type,
         '--data-binary', '@-', files,
-    ], input=form.body, stdout=subprocess.PIPE)
+    ], input=body, stdout=subprocess.PIPE)
     stats = result.stdout.decode()
     if result.returncode or not stats.startswith('2'):
         raise RuntimeError(f'upload ZIP: curl {result.returncode}, HTTP {stats}')

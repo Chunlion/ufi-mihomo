@@ -201,7 +201,6 @@
       }
     };
 
-  // @f50-section:end export_config_package
     const controllerSettingsBtn = createActionButton('面板连接');
     controllerSettingsBtn.onclick = async () => {
       if (!(await ensureAdvanced())) return;

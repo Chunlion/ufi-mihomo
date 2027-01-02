@@ -1,4 +1,3 @@
-// @part mode
   function validateSubscriptionMode(sources, mode) {
     if (normalizeSubRuleModeValue(mode) !== SUB_RULE_MODE_TEMPLATE) {
       throw new Error('订阅原配置模式已停用；请迁移到本地模板，原配置不会自动覆盖');
@@ -7,10 +6,6 @@
     return { stored, enabled: enabledSubSources(stored) };
   }
 
-
-
-// @f50-section:end kpr_save_network
-// @part user-agent
   let currentProviderUserAgent = KANO_PROVIDER_USER_AGENT;
   let providerUserAgentLoaded = false;
 
@@ -87,7 +82,6 @@
     providerUserAgentLoaded = true;
     return { ok: true, value: currentProviderUserAgent, custom: !!customValue, message: '' };
   };
-// @part sources
   const providerNameFor = (index = 0) => `Provider${index + 1}`;
   let subscriptionPreferences = null;
 

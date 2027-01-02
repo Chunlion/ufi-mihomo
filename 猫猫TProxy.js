@@ -92,256 +92,164 @@ const F50_RESTORE_EXCLUDED_KEYS = [...new Set([
   'proxies', 'proxy-groups', 'rules', 'proxy-providers', 'rule-providers',
   'dns', 'tun', 'sniffer', 'profile',
 ])];
-function buildF50ConfigTxRecoverLoop(onFail) {
-  return `for config_target in "$F50_ROOT/Proxy/config.yaml" "$F50_ROOT/Tools/template.yaml" "$F50_ROOT/Tools/template.base.yaml"; do
-  config_source_file="$F50_ROOT/Tools/config_source.conf"
-  if [ "$config_target" = "$F50_ROOT/Tools/template.yaml" ] && [ -f "$config_target.kano_tx/with_base" ]; then config_source_file="$F50_ROOT/Tools/template.base.yaml"; fi
-  f50_config_tx_recover "$config_target" "$config_source_file" || ${onFail}
-done`;
-}
-function buildF50EmergencyScript(resumeTag = '', requireIdle = false, releaseIdleOnly = false, forUninstall = releaseIdleOnly) {
-  return buildF50MaintenanceFunctions('cleanup') + buildF50RecoveryEligibilityFunctions(forUninstall) + buildF50ConfigTransactionFunctions() + '\nF50_RESUME_TAG=' + shellQuote(resumeTag) + '\n' + `F50_SKIP_NATIVE_RECOVERY=1
-F50_OPERATION_LOCK=\${F50_OPERATION_LOCK:-/dev/kano_tproxy_operation.lock}
-F50_RECOVERY_LOCK=\${F50_RECOVERY_LOCK:-/dev/kano_tproxy_recovery.lock}
-F50_WORK=$(mktemp -d "$F50_DATA/.f50-clean.XXXXXX") || exit 1
-F50_RECOVERY_BODY_OK=0
-f50_emergency_finish() {
-  emergency_rc=$?
-  trap - EXIT HUP INT TERM
-  if ! rm -rf "$F50_WORK" || [ -e "$F50_WORK" ] || [ -L "$F50_WORK" ]; then
-    echo F50_CLEAN_ERROR=recovery_work_cleanup_failed
-    [ "$emergency_rc" != 0 ] || emergency_rc=1
-  fi
-  if [ "\${emergency_locked:-0}" = 1 ]; then
-    if ! rm -f "$F50_RECOVERY_LOCK/owner" || ! rmdir "$F50_RECOVERY_LOCK" || [ -e "$F50_RECOVERY_LOCK" ] || [ -L "$F50_RECOVERY_LOCK" ]; then
-      echo F50_CLEAN_ERROR=recovery_lock_cleanup_failed
-      [ "$emergency_rc" != 0 ] || emergency_rc=1
-    fi
-  fi
-  if [ "$F50_RECOVERY_BODY_OK" = 1 ]; then
-    if [ "$emergency_rc" = 0 ]; then echo ${releaseIdleOnly ? 'F50_LEASE_RELEASED=1' : 'RECOVERY_VERIFIED'}
-    else echo F50_RECOVERY_PARTIAL=1; fi
-  fi
-  exit "$emergency_rc"
-}
-trap f50_emergency_finish EXIT
-trap 'exit 130' HUP INT TERM
-[ ! -L "$F50_ROOT" ] && [ ! -L "$F50_OPERATION_LOCK" ] && [ ! -L "$F50_RECOVERY_LOCK" ] || { echo F50_CLEAN_ERROR=recovery_symlink; exit 1; }
-if ! mkdir "$F50_RECOVERY_LOCK" 2>/dev/null; then
-  read -r emergency_pid emergency_start < "$F50_RECOVERY_LOCK/owner" 2>/dev/null || { echo F50_CLEAN_ERROR=recovery_busy; exit 1; }
-  case "$emergency_pid:$emergency_start" in *[!0-9:]*|:*) echo F50_CLEAN_ERROR=recovery_busy; exit 1 ;; esac
-  if f50_same_process "$emergency_pid" "$emergency_start"; then echo F50_CLEAN_ERROR=recovery_busy; exit 1; fi
-  rm -f "$F50_RECOVERY_LOCK/owner" && rmdir "$F50_RECOVERY_LOCK" && mkdir "$F50_RECOVERY_LOCK" || { echo F50_CLEAN_ERROR=recovery_busy; exit 1; }
-fi
-emergency_locked=1
-${requireIdle || releaseIdleOnly ? 'f50_recovery_eligible || exit 1' : ''}
-f50_stat "$$" || { echo F50_CLEAN_ERROR=recovery_identity_failed; exit 1; }
-printf '%s %s\\n' "$$" "$F50_STAT_START" > "$F50_RECOVERY_LOCK/owner" || exit 1
-f50_install_lock_idle || { echo F50_CLEAN_ERROR=installation_active_or_invalid; exit 1; }
-${releaseIdleOnly ? `if [ -d "$F50_OPERATION_LOCK" ]; then
-  rm -f "$F50_OPERATION_LOCK/frontend" "$F50_OPERATION_LOCK/owner" "$F50_OPERATION_LOCK/cancelled" && rmdir "$F50_OPERATION_LOCK" || exit 1
-fi
-F50_RECOVERY_BODY_OK=1
-exit 0` : ''}
-if [ -d "$F50_DATA/clash.install.lock.d" ]; then
-  rm -f "$F50_DATA/clash.install.lock.d/pid" && rmdir "$F50_DATA/clash.install.lock.d" || exit 1
-fi
-if [ -n "$F50_RESUME_TAG" ]; then
-  [ -d "$F50_OPERATION_LOCK" ] && [ ! -L "$F50_OPERATION_LOCK/owner" ] && [ ! -e "$F50_OPERATION_LOCK/cancelled" ] &&
-    [ "$(cat "$F50_OPERATION_LOCK/owner" 2>/dev/null)" = "$F50_RESUME_TAG" ] || { echo F50_CLEAN_ERROR=resume_lease_owner_changed; exit 1; }
-fi
-if mkdir "$F50_OPERATION_LOCK" 2>/dev/null; then
-  printf 'rescue_%s\\n' "$$" > "$F50_OPERATION_LOCK/owner" || exit 1
-fi
-[ -d "$F50_OPERATION_LOCK" ] && [ ! -L "$F50_OPERATION_LOCK/owner" ] && [ ! -L "$F50_OPERATION_LOCK/cancelled" ] || exit 1
-printf 'recovery\\n' > "$F50_OPERATION_LOCK/cancelled" || exit 1
-${requireIdle ? 'f50_recovery_eligible || exit 1' : ''}
-# The fence is visible before any process is stopped. A cancelled browser is not a stopped worker.
-if [ -d "$F50_ROOT/Policy" ] || [ -s "$F50_ROOT/Scripts/Clash.Service" ] || [ -s "$F50_ROOT/Proxy/Clash.Core" ]; then
-  mkdir -p "$F50_ROOT/Policy" && printf 'emergency recovery\\n' > "$F50_ROOT/Policy/stopped" || { echo F50_CLEAN_ERROR=stop_latch_failed; exit 1; }
-fi
-f50_scan "$F50_WORK/pids" || exit 1
-f50_stop_recorded "$F50_WORK/pids" || exit 1
-f50_scan "$F50_WORK/after.pids" || exit 1
-[ ! -s "$F50_WORK/after.pids" ] || { echo F50_CLEAN_ERROR=process_respawned; exit 1; }
-config_recovery_failed=0
-if [ -d "$F50_ROOT/Tools/gist-sync/activation" ]; then
-  [ -x "$F50_ROOT/Tools/kano-gist-sync" ] && "$F50_ROOT/Tools/kano-gist-sync" recover-stopped >/dev/null 2>&1 || config_recovery_failed=1
-fi
-${buildF50ConfigTxRecoverLoop('config_recovery_failed=1')}
-[ "$config_recovery_failed" = 0 ] || echo F50_RECOVERY_CONFIG_FAILED=1
-for recovery_backup in "$F50_DATA/"kano_subscription_save_* "$F50_DATA/"kano_network_save_* "$F50_DATA/"kano_sub_persist.* "$F50_DATA/"kano_policy_save.*; do
-  [ -d "$recovery_backup" ] && [ ! -f "$recovery_backup/committed" ] || continue
-  printf 'F50_RECOVERY_BACKUP=%s\\n' "$recovery_backup"
-done
-${!requireIdle ? 'if [ "$config_recovery_failed" = 0 ] && [ -z "$F50_RESUME_TAG" ]; then F50_RECOVERY_PREEMPT=1 f50_recovery_eligible || exit 1; fi' : ''}
-# Service rejects the cancelled lease; restore native journals after its workers have stopped.
-for emergency_journal in ${F50_PROTECTED_JOURNALS}; do
-  [ -s "$F50_ROOT/Policy/$emergency_journal" ] || continue
-  case "$(getprop ro.product.cpu.abi 2>/dev/null) $(uname -m 2>/dev/null)" in
-    *arm64*|*aarch64*|*armv8*) emergency_binary="$F50_ROOT/Scripts/clashctl_arm64" ;;
-    *armeabi*|*armv7*) emergency_binary="$F50_ROOT/Scripts/clashctl_armv7" ;;
-    *) emergency_binary="$F50_ROOT/Scripts/clashctl" ;;
-  esac
-  emergency_detail=$(PATH="/system/bin:/system/xbin:/vendor/bin:/data/kano_tproxy_tools/bin:$PATH" CLASH_ROOT="$F50_ROOT" f50_limit 35 "$emergency_binary" recover 2>&1); emergency_native_rc=$?
-  printf 'F50_NATIVE_RECOVERY_RC=%s\\n' "$emergency_native_rc"
-  printf '%s\\n' "$emergency_detail" | f50_redact
-  break
-done
-if f50_clean_environment && [ "$config_recovery_failed" = 0 ]; then
-  # Only the known lease files are removed; an unexpected file prevents release.
-  emergency_owner=$(cat "$F50_OPERATION_LOCK/owner" 2>/dev/null)
-  if [ -n "$F50_RESUME_TAG" ] && [ "$emergency_owner" = "$F50_RESUME_TAG" ]; then
-    rm -f "$F50_OPERATION_LOCK/cancelled" || exit 1
-  else
-    rm -f "$F50_OPERATION_LOCK/frontend" "$F50_OPERATION_LOCK/owner" "$F50_OPERATION_LOCK/cancelled" || exit 1
-    rmdir "$F50_OPERATION_LOCK" || { echo F50_CLEAN_ERROR=operation_lease_not_empty; exit 1; }
-  fi
-  F50_RECOVERY_BODY_OK=1
-  exit 0
-fi
-f50_scan "$F50_WORK/partial.pids" || exit 1
-[ ! -s "$F50_WORK/partial.pids" ] || { echo F50_CLEAN_ERROR=process_respawned; exit 1; }
-# One unreadable family must not prevent removing verified hooks in the other.
-# This is deliberately partial recovery: it never claims restored journals or unverified routes.
-for emergency_bin in iptables ip6tables; do
-  emergency_save="$F50_WORK/$emergency_bin.partial"
-  emergency_plan="$emergency_save.plan"
-  if f50_save "$emergency_bin" "$emergency_save" && f50_firewall_plan "$emergency_bin" "$emergency_save" "$emergency_plan"; then
-    f50_execute_plan "$emergency_plan" || true
-    if f50_save "$emergency_bin" "$emergency_save" && f50_firewall_plan "$emergency_bin" "$emergency_save" "$emergency_plan" && [ ! -s "$emergency_plan" ]; then
-      printf 'F50_RECOVERY_FIREWALL_%s=clean\\n' "$emergency_bin"
-    fi
-  fi
-done
-for emergency_family in 4 6; do
-  emergency_rules="$F50_WORK/partial.rules$emergency_family"
-  emergency_routes="$F50_WORK/partial.routes$emergency_family"
-  if f50_ip_snapshot "$emergency_rules" -"$emergency_family" rule show && f50_ip_snapshot "$emergency_routes" -"$emergency_family" route show table all; then
-    printf '\\n' >> "$emergency_rules"
-    if f50_routes_plan -"$emergency_family" "$emergency_rules" "$emergency_routes" "$F50_WORK/partial.routes.plan"; then
-      f50_execute_plan "$F50_WORK/partial.routes.plan" || true
-    fi
-  fi
-done
-echo F50_RECOVERY_PARTIAL=1
-echo F50_CLEAN_ERROR=recovery_requires_review
-exit 1
-`;
-}
+  let refreshDashboardAfterModeChange = null;
+  let refreshBootButtonState = null;
 
-function buildF50RecoveryEligibilityFunctions(forUninstall = false) { return `F50_OPERATION_LOCK=\${F50_OPERATION_LOCK:-/dev/kano_tproxy_operation.lock}
-F50_TASK_DIR=\${F50_TASK_DIR:-/dev/kano_tproxy_tasks}
-f50_recovery_block() { echo "F50_RECOVERY_STATE=$1"; echo F50_RECOVERY_ELIGIBLE=0; return 1; }
-f50_recovery_eligible() {
-  [ -r "$F50_PROC" ] && [ -x "$F50_PROC" ] || { f50_recovery_block process_table_unreadable; return 1; }
-  for recovery_path in "$F50_OPERATION_LOCK" "$F50_TASK_DIR" "$F50_OPERATION_LOCK/owner" "$F50_OPERATION_LOCK/cancelled" "$F50_OPERATION_LOCK/frontend"; do
-    [ ! -L "$recovery_path" ] || { f50_recovery_block unsafe_path; return 1; }
-  done
-  if [ -e "$F50_TASK_DIR" ]; then
-    [ -d "$F50_TASK_DIR" ] && [ -r "$F50_TASK_DIR" ] && [ -x "$F50_TASK_DIR" ] || { f50_recovery_block unknown_task_directory; return 1; }
-  fi
-  f50_install_lock_idle || { f50_recovery_block install_transaction_unresolved; return 1; }
-  recovery_owner=
-  if [ -e "$F50_OPERATION_LOCK" ]; then
-    [ -d "$F50_OPERATION_LOCK" ] && [ -r "$F50_OPERATION_LOCK/owner" ] || { f50_recovery_block unknown_owner; return 1; }
-    recovery_owner=$(cat "$F50_OPERATION_LOCK/owner") || { f50_recovery_block unknown_owner; return 1; }
-    case "$recovery_owner" in
-      mm_*) case "$recovery_owner" in *[!A-Za-z0-9_-]*) f50_recovery_block unknown_owner; return 1;; esac;;
-      rescue_*)
-        recovery_pid=\${recovery_owner#rescue_}
-        case "$recovery_pid" in ''|0|*[!0-9]*) f50_recovery_block unknown_owner; return 1;; esac
-        [ "$recovery_pid" = "$$" ] || [ ! -d "$F50_PROC/$recovery_pid" ] || { f50_recovery_block active_recovery; return 1; };;
-      *) f50_recovery_block unknown_owner; return 1;;
-    esac
-    for recovery_entry in "$F50_OPERATION_LOCK"/* "$F50_OPERATION_LOCK"/.[!.]* "$F50_OPERATION_LOCK"/..?*; do
-      [ -e "$recovery_entry" ] || [ -L "$recovery_entry" ] || continue
-      case "$recovery_entry" in "$F50_OPERATION_LOCK/owner"|"$F50_OPERATION_LOCK/cancelled"|"$F50_OPERATION_LOCK/frontend") [ -f "$recovery_entry" ] || { f50_recovery_block unknown_lease_entry; return 1; };;
-        *) f50_recovery_block unknown_lease_entry; return 1;; esac
-    done
-    case "$recovery_owner" in mm_service_*)
-      recovery_pid=\${recovery_owner#mm_service_}
-      case "$recovery_pid" in ''|*[!0-9]*) f50_recovery_block unknown_owner; return 1;; esac
-      [ ! -d "$F50_PROC/$recovery_pid" ] || [ "\${F50_RECOVERY_PREEMPT:-0}" = 1 ] || { f50_recovery_block active_service; return 1; };; esac
-  fi
-  recovery_records=
-  for recovery_entry in "$F50_TASK_DIR"/* "$F50_TASK_DIR"/.[!.]* "$F50_TASK_DIR"/..?*; do
-    [ -e "$recovery_entry" ] || [ -L "$recovery_entry" ] || continue
-    [ -f "$recovery_entry" ] && [ ! -L "$recovery_entry" ] || { f50_recovery_block unknown_task; return 1; }
-    case "$recovery_entry" in *.output|*.receipt)
-      [ -f "\${recovery_entry%.*}" ] && [ ! -L "\${recovery_entry%.*}" ] || { f50_recovery_block unknown_task; return 1; }
-      continue;; esac
-    read -r recovery_format recovery_tag recovery_request recovery_pid recovery_start recovery_manager recovery_manager_start recovery_state recovery_rc recovery_extra < "$recovery_entry" || { f50_recovery_block unknown_task; return 1; }
-    [ "$recovery_format" = F50_TASK_V2 ] && [ -z "$recovery_extra" ] || { f50_recovery_block stale_task_record; return 1; }
-    [ "$recovery_tag" = "$recovery_owner" ] && [ "$recovery_entry" = "$F50_TASK_DIR/$recovery_request" ] || { f50_recovery_block task_owner_mismatch; return 1; }
-    case "$recovery_request" in "$recovery_tag".*) recovery_sequence=\${recovery_request#"$recovery_tag".};; *) f50_recovery_block task_owner_mismatch; return 1;; esac
-    for recovery_number in "$recovery_sequence" "$recovery_pid" "$recovery_start" "$recovery_manager" "$recovery_manager_start" "$recovery_rc"; do
-      case "$recovery_number" in ''|*[!0-9]*) f50_recovery_block task_record_invalid; return 1;; esac
-    done
-    [ "$recovery_pid" -gt 0 ] && [ "$recovery_manager" -gt 0 ] && [ "$recovery_manager_start" -gt 0 ] && [ "$recovery_rc" -le 255 ] || { f50_recovery_block task_record_invalid; return 1; }
-    for recovery_identity in "$recovery_pid:$recovery_start" "$recovery_manager:$recovery_manager_start"; do
-      recovery_process=\${recovery_identity%:*}; recovery_process_start=\${recovery_identity#*:}
-      if [ -d "$F50_PROC/$recovery_process" ]; then
-        f50_stat "$recovery_process" || { f50_recovery_block task_identity_unknown; return 1; }
-        [ "$recovery_process_start" -gt 0 ] || { f50_recovery_block task_identity_unknown; return 1; }
-        if [ "$F50_STAT_START" = "$recovery_process_start" ]; then
-          case "$F50_STAT_STATE" in Z|X) ;; *) [ "\${F50_RECOVERY_PREEMPT:-0}" = 1 ] || { f50_recovery_block active_task; return 1; };; esac
-        fi
-      fi
-    done
-    [ "$recovery_state" = finished ] || { ${forUninstall ? ':' : '[ "\${F50_RECOVERY_PREEMPT:-0}" = 1 ]'} && [ "$recovery_state" = running ]; } || { f50_recovery_block task_receipt_missing; return 1; }
-    recovery_hash=$(sha256sum "$recovery_entry" | awk '{print $1}')
-    [ -n "$recovery_hash" ] || { f50_recovery_block task_receipt_unreadable; return 1; }
-    recovery_records="$recovery_records $recovery_request:$recovery_hash"
-  done
-  for recovery_proc in "$F50_PROC"/[0-9]*; do
-    [ -d "$recovery_proc" ] || continue
-    recovery_pid=\${recovery_proc##*/}
-    { IFS= read -r recovery_comm < "$recovery_proc/comm"; } 2>/dev/null || continue
-    case "$recovery_comm" in ${F50_MANAGED_COMMS}) ;; *) continue;; esac
-      [ "$recovery_pid" != "$$" ] || continue
-      f50_stat "$recovery_pid" || { f50_recovery_block process_identity_unknown; return 1; }
-      case "$F50_STAT_STATE" in Z|X) continue;; esac
-      recovery_env=$(tr '\\000' '\\n' < "$recovery_proc/environ" 2>/dev/null) || { f50_recovery_block process_identity_unknown; return 1; }
-      if printf '%s\\n' "$recovery_env" | grep -q '^KANO_TPROXY_TASK=mm_'; then
-        case "$recovery_comm" in Clash.Core|Clash|clash|mihomo)
-          recovery_exe=$(readlink "$recovery_proc/exe" 2>/dev/null)
-          recovery_exe=\${recovery_exe% (deleted)}
-          if f50_owned_exe "$recovery_exe"; then continue; fi;; esac
-        [ "\${F50_RECOVERY_PREEMPT:-0}" = 1 ] && continue
-        f50_recovery_block unreceipted_active_task; return 1
-      fi
-  done
-  case "$recovery_owner" in mm_service_*|rescue_*|'') ;; mm_*)
-    if [ ! -f "$F50_OPERATION_LOCK/frontend" ]; then
-      f50_recovery_block frontend_activity_unknown; return 1
-    else
-      read -r recovery_frontend_owner recovery_deadline recovery_extra < "$F50_OPERATION_LOCK/frontend" || { f50_recovery_block frontend_record_invalid; return 1; }
-      [ "$recovery_frontend_owner" = "$recovery_owner" ] && [ -z "$recovery_extra" ] || { f50_recovery_block frontend_owner_mismatch; return 1; }
-      case "$recovery_deadline" in ''|*[!0-9]*) f50_recovery_block frontend_record_invalid; return 1;; esac
-      read -r recovery_uptime recovery_idle < /proc/uptime || { f50_recovery_block frontend_clock_unknown; return 1; }
-      [ "$recovery_deadline" -le "\${recovery_uptime%%.*}" ] || [ "\${F50_RECOVERY_PREEMPT:-0}" = 1 ] || { f50_recovery_block active_frontend; return 1; }
-    fi;; esac
-  if [ -n "$recovery_records" ]; then
-    ${forUninstall ? '' : `if [ "\${F50_RECOVERY_PREEMPT:-0}" != 1 ]; then
-      for recovery_tx in "$F50_ROOT/Proxy/"*.kano_tx "$F50_ROOT/Tools/"*.kano_tx "$F50_DATA/"kano_subscription_save_* "$F50_DATA/"kano_network_save_* "$F50_DATA/"kano_sub_persist.* "$F50_DATA/"kano_policy_save.*; do
-        [ -e "$recovery_tx" ] || [ -L "$recovery_tx" ] || continue
-        [ -d "$recovery_tx" ] && [ ! -L "$recovery_tx" ] && [ -f "$recovery_tx/committed" ] && [ ! -L "$recovery_tx/committed" ] || { f50_recovery_block config_transaction_unresolved; return 1; }
-      done
-    fi`}
-    if [ "\${emergency_locked:-0}" = 1 ]; then
-      for recovery_record in $recovery_records; do
-        recovery_file="$F50_TASK_DIR/\${recovery_record%:*}"
-        [ ! -L "$recovery_file" ] && [ "$(sha256sum "$recovery_file" | awk '{print $1}')" = "\${recovery_record#*:}" ] && rm -f "$recovery_file" "$recovery_file.output" "$recovery_file.receipt" || { f50_recovery_block task_cleanup_failed; return 1; }
-      done
-      rmdir "$F50_TASK_DIR" || { f50_recovery_block task_directory_changed; return 1; }
-      echo F50_RECOVERY_TASKS_RECLAIMED=1
-    fi
-  fi
-  [ -z "$recovery_owner" ] && echo F50_RECOVERY_STATE=idle || echo F50_RECOVERY_STATE=quiescent_lease
-  echo F50_RECOVERY_ELIGIBLE=1
-}
-`; }
+
+
+  // ===== Constants =====
+  const CLASH_DIR = '/data/clash';
+  const CLASH_SERVICE = `${CLASH_DIR}/Scripts/Clash.Service`;
+  const CLASH_PROXY_DIR = `${CLASH_DIR}/Proxy`;
+  const CLASH_CONFIG = `${CLASH_PROXY_DIR}/config.yaml`;
+  const CLASH_SUB_URLS = `${CLASH_PROXY_DIR}/subscription_urls.txt`;
+  const CLASH_TEMPLATE = `${CLASH_DIR}/Tools/template.yaml`;
+  const CLASH_TEMPLATE_BASE = `${CLASH_DIR}/Tools/template.base.yaml`;
+  const CLASH_OVERRIDE_JS = `${CLASH_DIR}/Tools/override.js`;
+  const CLASH_RULE_OVERRIDE_JSON = `${CLASH_DIR}/Tools/rule_override.json`;
+  const CLASH_RULE_OVERRIDE_APPLIED_JSON = `${CLASH_DIR}/Tools/rule_override_applied.json`;
+  const CLASH_CORE = `${CLASH_PROXY_DIR}/Clash.Core`;
+  const CLASH_MAC_BYPASS_FILE = `${CLASH_PROXY_DIR}/mac_bypass.txt`;
+  const CLASH_MAC_BYPASS_SCRIPT = `${CLASH_DIR}/Scripts/Clash.MacBypass`;
+  const CLASH_POLICY_DIR = `${CLASH_DIR}/Policy`;
+  const CLASH_POLICY_SCRIPT = `${CLASH_DIR}/Scripts/Clash.PolicyTools`;
+  const CLASH_DEVICE_BYPASS_FILE = `${CLASH_POLICY_DIR}/device_bypass.txt`;
+  const CLASH_IPV6_BYPASS_SUFFIXES_FILE = `${CLASH_POLICY_DIR}/ipv6_bypass_suffixes.txt`;
+  const CLASH_IPV6_SNAT_MAPPINGS_FILE = `${CLASH_POLICY_DIR}/ipv6_snat_mappings.txt`;
+  const CLASH_DEVICE_NOTES_FILE = `${CLASH_DIR}/Tools/device_notes.json`;
+  const CLASH_DIRECT_DOMAIN_FILE = `${CLASH_POLICY_DIR}/direct_domain.list`;
+  const CLASH_DIRECT_IP_FILE = `${CLASH_POLICY_DIR}/direct_ip.list`;
+  const CLASH_PROXY_DOMAIN_FILE = `${CLASH_POLICY_DIR}/proxy_domain.list`;
+  const CLASH_REJECT_DOMAIN_FILE = `${CLASH_POLICY_DIR}/reject_domain.list`;
+  const CLASH_POLICY_OPTIONS_FILE = `${CLASH_POLICY_DIR}/options.conf`;
+  const CLASH_SUB_RULE_MODE_FILE = `${CLASH_DIR}/Tools/sub_rule_mode.conf`;
+  const CLASH_SUB_USER_AGENT_FILE = `${CLASH_DIR}/Tools/sub_user_agent.conf`;
+  const CLASH_CONFIG_SOURCE_FILE = `${CLASH_DIR}/Tools/config_source.conf`;
+  const KANO_SUBSCRIPTION_RAW = '/data/kano_subscription_config.raw';
+  const KANO_SUBSCRIPTION_YAML = '/data/kano_subscription_config.yaml';
+  const KANO_SUBSCRIPTION_MODE_CHECK = '/data/kano_subscription_mode_check.out';
+  const CLASH_SAFE_POLICY_DIR = `${CLASH_PROXY_DIR}/Policy`;
+  const CLASH_SAFE_DIRECT_DOMAIN_FILE = `${CLASH_SAFE_POLICY_DIR}/direct_domain.list`;
+  const CLASH_SAFE_DIRECT_IP_FILE = `${CLASH_SAFE_POLICY_DIR}/direct_ip.list`;
+  const CLASH_SAFE_PROXY_DOMAIN_FILE = `${CLASH_SAFE_POLICY_DIR}/proxy_domain.list`;
+  const CLASH_SAFE_REJECT_DOMAIN_FILE = `${CLASH_SAFE_POLICY_DIR}/reject_domain.list`;
+  const KANO_TEMPLATE_WRITE_CHECK = '/data/kano_template_write_check.out';
+  const KANO_TEMPLATE_FLOW_DEBUG = '/data/kano_template_flow_debug.out';
+  const BOOT_FILE = '/sdcard/ufi_tools_boot.sh';
+  const F50_FILES_DIR = '/data/data/com.minikano.f50_sms/files';
+  const KANO_INSTALL_TOOLBOX_BIN = '/data/kano_tproxy_tools/bin';
+  const LOG_FILE = '/data/clash/Proxy/Clash.log';
+  const DOWNLOAD_ZIP = '/data/kano_clash.zip';
+  const DOWNLOAD_LOG = '/data/kano_mihomo_latest.dlog';
+  const CLASH_PACKAGE_URL = 'https://gitee.com/womye/123/releases/download/v1/tproxy-yq.zip';
+  // 实测 GitCode 在 F50 上最稳定，作为首选源；常量名与实际优先级保持一致。
+  const CLASH_PACKAGE_PRIMARY_URL = 'https://gitcode.com/Cuty/tp-yq/releases/download/v1/tproxy-yq.zip';
+  const CLASH_PACKAGE_REPO_URL = 'https://github.com/Chunlion/ufi-mihomo/releases/latest/download/tproxy-yq.zip';
+  const ZASHBOARD_UI_DIR = F50_PANEL_DIR_REL;
+  const ZASHBOARD_UI_URL = F50_ZASHBOARD_UI_URL;
+  // tproxy-yq.zip is intentionally updateable. Do not pin package size/hash/core hash in the plugin.
+  // Installation only requires a readable ZIP with the expected base layout; deeper features fail locally if incompatible.
+  const DOWNLOAD_SOURCE_FILE = '/data/kano_clash.source';
+  const CLASH_RUNTIME_MANAGER = `${CLASH_DIR}/Scripts/Clash.KanoStart`;
+  const CLASH_SERVICE_WRAPPER_VERSION = F50_COMPAT_VERSION;
+  const BOOT_CLEANUP_LINE = `[ -x ${CLASH_POLICY_SCRIPT} ] && ${CLASH_POLICY_SCRIPT} flush >/dev/null 2>&1 || true`;
+  // UFI-TOOLS 原生 samba_exec.sh 会在开机窗口直接执行: sh /sdcard/ufi_tools_boot.sh
+  // 因此基础自启保持 1.3 已验证语义，不再要求 Clash.KanoStart / boot manager 作为必经路径。
+  const BOOT_SERVICE_LINE = `${CLASH_SERVICE} boot`;
+  const BOOT_ASYNC_LINE = `nohup ${CLASH_SERVICE} boot </dev/null >/dev/null 2>&1 &`;
+  const LEGACY_BOOT_SERVICE_LINE = `${CLASH_RUNTIME_MANAGER} --boot`;
+  const LEGACY_BOOT_FIX_WRAPPER_LINE = '/data/f50_boot_fix/clash_boot.sh >/dev/null 2>&1 &';
+  const CLASH_INOTIFY_DIR = `${CLASH_DIR}/Clash`;
+  const LEGACY_BOOT_INOTIFY_LINE =
+    `mkdir -p "${CLASH_INOTIFY_DIR}" && inotifyd ${CLASH_DIR}/Scripts/Clash.Inotify "${CLASH_INOTIFY_DIR}" >> /dev/null &`;
+  const BOOT_INOTIFY_LINE =
+    `inotifyd ${CLASH_DIR}/Scripts/Clash.Inotify "${CLASH_INOTIFY_DIR}" >> /dev/null &`;
+  const LEGACY_BOOT_POLICY_TOOLS_LINE = `sleep 8; ${CLASH_POLICY_SCRIPT} apply`;
+  const BOOT_POLICY_TOOLS_LINE =
+    `[ -x ${CLASH_POLICY_SCRIPT} ] && ${CLASH_POLICY_SCRIPT} boot-apply >/data/kano_policy_boot.log 2>&1 || true`;
+  const LEGACY_BOOT_MAC_BYPASS_LINE = `sleep 10; ${CLASH_MAC_BYPASS_SCRIPT}`;
+  const SUB_RULE_MODE_TEMPLATE = 'template';
+  const SUB_CONVERT_MODE_PROVIDER = 'provider';
+  const SUB_CONVERT_MODE_LOCAL = 'local';
+  const SUB_DISABLED_MARKER = '# KANO_SUB_DISABLED ';
+  const KANO_PROVIDER_USER_AGENT = 'clash.meta';
+  const ADVANCED_ACCESS_CACHE_TTL = 30 * 1000;
+  const ADVANCED_ACCESS_FAILURE_CACHE_TTL = 2 * 1000;
+  const KANO_HELPER_PATH = `${CLASH_DIR}/Tools/kano-f50-helper`;
+  const KANO_HELPER_SNAPSHOT_TTL = 1500;
+  // 创建随机数
+  const createRandomString = (length = 8) => {
+    const characters =
+      'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    const random = globalThis.crypto?.getRandomValues
+      ? crypto.getRandomValues(new Uint8Array(length)) : null;
+    let result = '';
+    for (let i = 0; i < length; i++) {
+      result += characters.charAt(
+        random ? random[i] % characters.length : Math.floor(Math.random() * characters.length),
+      );
+    }
+    return result;
+  };
+
+
+  const wait = (ms = 1000) =>
+    new Promise((resolve) => {
+      setTimeout(resolve, ms);
+    });
+
+  let binarySnapshotCache = null;
+
+  const parseBinaryHelperJsonOutput = (content = '') => {
+    const text = String(content || '').trim();
+    // 兼容多行 JSON 以及宿主在输出首尾附加的提示。
+    for (const line of [text, ...text.split('\n').reverse()]) {
+      const start = line.indexOf('{'), end = line.lastIndexOf('}');
+      if (start < 0 || end <= start) continue;
+      try {
+        const value = JSON.parse(line.slice(start, end + 1));
+        if (value?.ok === true) return value;
+      } catch (_) {}
+    }
+    return null;
+  };
+
+  const runBinaryHelperJson = async (command, args = [], timeout = 15 * 1000, run = runShellWithRoot) => {
+    const helper = shellQuote(KANO_HELPER_PATH);
+    const commandArgs = [command, ...args].map(shellQuote).join(' ');
+    try {
+      const res = await run(`[ -x ${helper} ] || exit 127; ${helper} ${commandArgs}`, timeout);
+      return res.success ? parseBinaryHelperJsonOutput(res.content) : null;
+    } catch (_) {
+      return null;
+    }
+  };
+
+  const readBinarySnapshot = async ({ fresh = false, run = runShellWithRoot } = {}) => {
+    const status = await readStatusSnapshot({ fresh }).catch(() => null);
+    if (typeof status?.configExists === 'boolean' && Number.isFinite(status.configSize)) {
+      return { configExists: status.configExists, configSize: status.configSize };
+    }
+    // 旧 Service 缺少文件信息时才单独探测。缓存进行中的请求，失败后 5 秒内不重复探测。
+    if (!fresh && binarySnapshotCache?.expires > Date.now()) return binarySnapshotCache.pending;
+    const pending = runBinaryHelperJson('snapshot', [
+      '--config', CLASH_CONFIG, '--options', CLASH_POLICY_OPTIONS_FILE,
+    ], 15000, run);
+    const entry = { pending, expires: Infinity };
+    binarySnapshotCache = entry;
+    const snapshot = await pending;
+    entry.expires = Date.now() + (snapshot ? KANO_HELPER_SNAPSHOT_TTL : 5000);
+    return snapshot;
+  };
+
+  const invalidateBinarySnapshot = () => { binarySnapshotCache = null; };
+  const getCurlBinCmd = () => `
+        ${buildF50CurlLocator()}
+        f50_find_curl || exit 1
+        CURL_BIN=$F50_CURL_BIN
+        `;
+
+  const getCorePid = async () => (await readStatusSnapshot()).corePid;
 
 function buildF50LeaseFunctions(includeFrontend = true) { return `umask 077
 F50_OPERATION_LOCK=\${F50_OPERATION_LOCK:-/dev/kano_tproxy_operation.lock}
@@ -531,7 +439,447 @@ function buildF50ServiceLeaseGate() { return buildF50LeaseFunctions(false) + "\n
   ;;
 esac
 `; }
+// @f50-section:start install_lease
+async function recoverF50IdleLease(forUninstall, totalStages, diagnostics) {
+  const op = activeCriticalOperation;
+  if (!op || op.leaseOwned || op.uncertain || op.token.cancelled || op.requests) return null;
+  if (forUninstall) operationStage('检查并恢复闲置操作锁', 0, totalStages);
+  let response;
+  try {
+    const script = buildF50EmergencyScript('', true, true, forUninstall);
+    response = f50ShellReply(await hostRunShellWithRoot.call(globalThis, script, 120000));
+  } catch (error) { throw f50UnknownCompletion(op, error?.message || String(error)); }
+  const content = String(response?.content || '');
+  diagnostics?.push({ stage: '恢复闲置操作锁', transportOk: response?.success === true,
+    detail: f50Diagnostic(content || 'F50_RECOVERY_STATE=check_unconfirmed').details });
+  if (!response?.success || !/^F50_LEASE_RELEASED=1$/m.test(content)) return { released: false, content };
+  if (op !== activeCriticalOperation || op.token.cancelled) throw operationCancelled();
+  op.leasePromise = null;
+  deviceTaskUncertain = false;
+  return { released: true };
+}
 
+// @f50-section:end install_lease
+function buildF50ShellBase() { return `# Shared bootstrap maintenance: no installed helper is required.
+F50_ROOT=\${F50_ROOT:-/data/clash}
+F50_PROC=\${F50_PROC:-/proc}
+F50_SYSNET=\${F50_SYSNET:-/sys/class/net}
+F50_DATA=\${F50_ROOT%/*}
+F50_BOOT=\${F50_BOOT:-/sdcard/ufi_tools_boot.sh}
+F50_TASK=\${KANO_TPROXY_TASK:-}
+umask 077
+f50_limit() {
+  f50_seconds=$1; shift
+  # Some Android timeout builds accept -k but return zero on child failure.
+  f50_probe=0
+  timeout -k 2 1 sh -c 'exit 9' >/dev/null 2>&1 || f50_probe=$?
+  if [ "$f50_probe" = 9 ]; then
+    timeout -k 2 "$f50_seconds" "$@"
+  else
+    "$@" & f50_child=$!
+    (
+      # The timer can still have this shell's TERM handler before exec.
+      trap 'kill -KILL "$!"; wait "$!"; exit 0' TERM
+      sleep "$f50_seconds" & wait "$!" || exit 1
+      kill -TERM "$f50_child" || exit 1
+      sleep 2 & wait "$!" || exit 1
+      kill -KILL "$f50_child"
+    ) >/dev/null 2>&1 & f50_guard=$!
+    f50_rc=0
+    wait "$f50_child" || f50_rc=$?
+    kill "$f50_guard" 2>/dev/null || :
+    wait "$f50_guard" 2>/dev/null || :
+    case "$f50_rc" in 143) return 124 ;; esac
+    return "$f50_rc"
+  fi
+}
+${buildF50RedactFunction()}
+`; }
+function buildF50ProcessHelpers(includeInstallLock = true) { return `f50_stat() {
+  F50_STAT_START=; F50_STAT_PARENT=; F50_STAT_STATE=
+  { IFS= read -r ps_stat < "$F50_PROC/$1/stat"; } 2>/dev/null || return 1
+  ps_stat=\${ps_stat##*) }
+  set -f; set -- $ps_stat; set +f
+  [ "$#" -ge 20 ] || return 1
+  F50_STAT_STATE=$1; F50_STAT_PARENT=$2
+  shift 19; F50_STAT_START=$1
+  case "$F50_STAT_START:$F50_STAT_PARENT" in *[!0-9:]*) return 1 ;; esac
+}
+f50_owned_exe() {
+  case "$1" in
+    "$F50_ROOT"/*|"$F50_ROOT".rollback-*/*|"$F50_ROOT".rollback.*/*|"$F50_ROOT".stage-*/*|"$F50_ROOT".stage.*/*|"$F50_ROOT".before_install.*/*|"$F50_ROOT".before_repair.*/*|"$F50_ROOT".failed_repair.*/*|"$F50_DATA"/kano_tproxy_tools/*|"$F50_DATA"/kano_yq_runtime/*) return 0 ;;
+  esac
+  return 1
+}
+f50_scan() {
+  # Only candidate comm values incur readlink/tr. Ancestors and read-only probes are excluded.
+  [ -r "$F50_PROC" ] && [ -x "$F50_PROC" ] || { echo F50_CLEAN_ERROR=process_table_unreadable; return 1; }
+  ps_out=$1; ps_graph="$ps_out.graph"; ps_protected=" 1 $$ "
+  ps_parent=$$
+  while f50_stat "$ps_parent"; do
+    ps_parent=$F50_STAT_PARENT
+    case "$ps_parent" in ''|0|1) break ;; esac
+    case "$ps_protected" in *" $ps_parent "*) break ;; esac
+    ps_protected="$ps_protected$ps_parent "
+  done
+  : > "$ps_graph" || return 1
+  for ps_dir in "$F50_PROC"/[0-9]*; do
+    ps_pid=\${ps_dir##*/}; ps_owned=0; ps_kind=child; ps_excluded=0
+    { IFS= read -r ps_name < "$ps_dir/comm"; } 2>/dev/null || continue
+    f50_stat "$ps_pid" || continue
+    case "$ps_protected" in *" $ps_pid "*) ps_excluded=1 ;; esac
+    case "$F50_STAT_STATE" in Z|X) ps_excluded=1 ;; esac
+    if [ "$ps_excluded" = 0 ]; then
+      case "$ps_name" in
+        ${F50_MANAGED_COMMS})
+          ps_exe=$(readlink "$ps_dir/exe" 2>/dev/null)
+          ps_exe=\${ps_exe% (deleted)}
+          if f50_owned_exe "$ps_exe"; then
+            ps_owned=1; ps_kind=binary
+            case "\${ps_exe##*/}" in Clash.Core|mihomo) ps_kind=core ;; esac
+          fi
+          case "\${ps_exe##*/}" in
+            clashctl*|kano-gist-sync|Clash.*|sh|bash|dash|mksh|toybox|busybox|inotifyd)
+              ps_args=$(tr '\\000' '\\n' < "$ps_dir/cmdline" 2>/dev/null)
+              ps_index=0; ps_script=0; ps_action=
+              while IFS= read -r ps_arg; do
+                if [ "$ps_kind" = core ]; then case "$ps_arg" in -t|--test) ps_kind=config_test ;; esac; fi
+                if [ "$ps_index" = 1 ]; then
+                  case "\${ps_exe##*/}" in clashctl*|kano-gist-sync) ps_action=$ps_arg ;; esac
+                fi
+                [ "$ps_script" = 2 ] && { ps_action=$ps_arg; ps_script=3; }
+                case "$ps_arg" in
+                  -c) break ;;
+                  */Scripts/Clash.Service|*/Scripts/Clash.GistSync|*/Scripts/Clash.Inotify|*/Scripts/Clash.KanoStart|*/Scripts/Clash.PolicyTools|*/Scripts/Clash.MacBypass)
+                    if f50_owned_exe "$ps_arg"; then ps_owned=1; ps_kind=service; ps_script=2; fi ;;
+                esac
+                ps_index=$((ps_index+1))
+              done <<EOF_F50_ARGS
+$ps_args
+EOF_F50_ARGS
+              case "$ps_action" in snapshot|status|version|--version|help|--help|profile|job|verify-clean|verify-stopped) ps_owned=0; ps_excluded=1 ;; esac
+              ;;
+          esac
+          if [ "$ps_owned:$ps_excluded" = 0:0 ]; then
+            case "\${ps_exe##*/}" in sh|ash|bash|dash|mksh|toybox|busybox|age|curl|wget|unzip|tar|gzip|xz|timeout|cp|mv|rm|awk|sed|tee|dd|base64)
+              ps_env=$(tr '\\000' '\\n' < "$ps_dir/environ" 2>/dev/null)
+              while IFS= read -r ps_var; do
+                case "$ps_var" in KANO_TPROXY_TASK=mm_*)
+                  ps_tag=\${ps_var#KANO_TPROXY_TASK=}
+                  [ "$ps_tag" = "$F50_TASK" ] || { ps_owned=1; ps_kind=worker; }
+                  break ;;
+                esac
+              done <<EOF_F50_ENV
+$ps_env
+EOF_F50_ENV
+              ;;
+            esac
+          fi
+          ;;
+      esac
+    fi
+    printf '%s %s %s %s %s %s\\n' "$ps_pid" "$F50_STAT_PARENT" "$F50_STAT_START" "$ps_owned" "$ps_excluded" "$ps_kind" >> "$ps_graph"
+  done
+  awk '{par[$1]=$2; start[$1]=$3; own[$1]=$4; skip[$1]=$5; kind[$1]=$6}
+    END{ do {changed=0; for(p in par) if(!skip[p]&&!own[p]&&own[par[p]]&&!skip[par[p]]){own[p]=1;changed=1}}while(changed);
+      for(p in par)if(own[p]&&!skip[p])print p,start[p],kind[p] }' "$ps_graph" > "$ps_out"
+  ps_rc=$?; rm -f "$ps_graph"; return "$ps_rc"
+}
+f50_same_process() {
+  f50_stat "$1" || return 1
+  [ "$F50_STAT_START" = "$2" ] || return 1
+  case "$F50_STAT_STATE" in Z|X) return 1 ;; esac
+}
+${includeInstallLock ? `f50_install_lock_block() {
+  f50_install_lock_reason=$1
+  printf 'F50_INSTALL_LOCK_REASON=%s\\n' "$1"
+  [ -z "$f50_install_lock_pid" ] || printf 'F50_INSTALL_LOCK_PID=%s\\n' "$f50_install_lock_pid"
+  return 1
+}
+f50_install_lock_idle() {
+  install_lock="$F50_DATA/clash.install.lock.d"
+  f50_install_lock_pid=
+  [ -e "$install_lock" ] || [ -L "$install_lock" ] || return 0
+  [ -d "$install_lock" ] && [ ! -L "$install_lock" ] || { f50_install_lock_block unsafe_lock_path; return 1; }
+  install_pid=; install_start=; install_extra=
+  if [ -f "$install_lock/pid" ] && [ ! -L "$install_lock/pid" ]; then read -r install_pid install_start install_extra < "$install_lock/pid"; fi
+  case "$install_pid" in ''|0|*[!0-9]*) install_pid=;; *) f50_install_lock_pid="$install_pid";; esac
+  if [ -n "$install_pid" ]; then
+    [ -z "$install_extra" ] || { f50_install_lock_block invalid_lock_record; return 1; }
+    [ -r "$F50_PROC" ] && [ -x "$F50_PROC" ] || { f50_install_lock_block process_table_unreadable; return 1; }
+    if [ -d "$F50_PROC/$install_pid" ]; then
+      # 旧格式只有 pid，无法判断是否被复用，保守视为进行中。
+      [ -n "$install_start" ] || { f50_install_lock_block legacy_lock_record; return 1; }
+      if f50_stat "$install_pid" && [ "$F50_STAT_START" = "$install_start" ]; then f50_install_lock_block installer_running; return 1; fi
+    fi
+  fi
+  # 安装器先建锁目录再写 pid；任务仍存活时不能回收这个初始化中的锁。
+  if [ -z "$install_pid" ]; then
+    for install_task in "\${F50_TASK_DIR:-/dev/kano_tproxy_tasks}"/*; do
+      [ -f "$install_task" ] && [ ! -L "$install_task" ] || continue
+      case "$install_task" in *.output|*.receipt) continue ;; esac
+      read -r install_format install_tag install_request install_worker install_worker_start install_manager install_manager_start install_state install_rc install_extra < "$install_task" || continue
+      [ "$install_format" = F50_TASK_V2 ] && [ "$install_state" = running ] || continue
+      [ "$install_worker" != "$$" ] || continue
+      for install_identity in "$install_worker:$install_worker_start" "$install_manager:$install_manager_start"; do
+        install_process=\${install_identity%:*}; install_process_start=\${install_identity#*:}
+        case "$install_identity" in *[!0-9:]*|:*|*:) f50_install_lock_block invalid_lock_record; return 1 ;; esac
+        if [ -d "$F50_PROC/$install_process" ]; then
+          f50_stat "$install_process" || { f50_install_lock_block process_table_unreadable; return 1; }
+          if [ "$F50_STAT_START" = "$install_process_start" ]; then
+            case "$F50_STAT_STATE" in Z|X) ;; *) f50_install_lock_pid=$install_process; f50_install_lock_block installer_running; return 1 ;; esac
+          fi
+        fi
+      done
+    done
+  fi
+  for install_entry in "$install_lock"/* "$install_lock"/.[!.]* "$install_lock"/..?*; do
+    [ -e "$install_entry" ] || [ -L "$install_entry" ] || continue
+    [ "$install_entry" = "$install_lock/pid" ] || [ "\${1:-}" = clear ] || { f50_install_lock_block extra_lock_entry; return 1; }
+  done
+  if [ "\${1:-}" = clear ]; then
+    rm -rf "$install_lock" || { f50_install_lock_block lock_not_removable; return 1; }
+  else
+    rm -f "$install_lock/pid" 2>/dev/null
+    rmdir "$install_lock" 2>/dev/null || { f50_install_lock_block lock_not_removable; return 1; }
+  fi
+  return 0
+}
+` : ''}f50_stop_recorded() {
+  ps_list=$1
+  [ -s "$ps_list" ] || { echo PROCESSES_STOPPED; return 0; }
+  while read -r ps_pid ps_start ps_kind; do
+    f50_same_process "$ps_pid" "$ps_start" && kill -TERM "$ps_pid" 2>/dev/null
+  done < "$ps_list"
+  sleep 1
+  ps_killed=0
+  while read -r ps_pid ps_start ps_kind; do
+    if f50_same_process "$ps_pid" "$ps_start"; then
+      kill -KILL "$ps_pid" 2>/dev/null; ps_killed=1
+    fi
+  done < "$ps_list"
+  [ "$ps_killed" = 0 ] || sleep 1
+  ps_remaining=0
+  while read -r ps_pid ps_start ps_kind; do
+    if f50_same_process "$ps_pid" "$ps_start"; then
+      printf 'PROCESS_REMAINS=%s\\n' "$ps_pid"; ps_remaining=1
+    fi
+  done < "$ps_list"
+  [ "$ps_remaining" = 0 ] || return 1
+  echo PROCESSES_STOPPED
+}
+`; }
+  // ===== Basic helpers =====
+    let transientShellOperation = null;
+  let deviceTaskUncertain = false;
+  const f50ShellReply = response => {
+    const candidates = [response?.data?.content, response?.data?.result, response?.result, response?.content, response].filter(value => typeof value === 'string');
+    const receipt = /^(?:F50_(?:TASK_(?:FINISHED|NOT_STARTED)=|LEASE_(?:ACQUIRED|RELEASED|OWNED)=|FRONTEND_RECORDED=|OPERATION_(?:BUSY|INVALID_OWNER|UNSAFE_PATH|OWNER_CHANGED|RECOVERY_BUSY|RECOVERY_REQUIRED|WORKER_REMAINS)\r?$|RECOVERY_(?:ELIGIBLE|STATE|PARTIAL)=|CLEAN_ERROR=)|RECOVERY_VERIFIED\r?$)/m;
+    return { ...(response && typeof response === 'object' ? response : {}),
+      success: response?.success !== false && response?.data?.success !== false,
+      content: candidates.find(value => receipt.test(value)) || candidates[0] || '' };
+  };
+  const f50TaskTag = (token) => 'mm_' + String(token.id).replace(/[^A-Za-z0-9_-]/g, '_');
+  const f50UnknownCompletion = (op, cause = '') => {
+    if (op.recovered) return operationCancelled();
+    op.uncertain = true;
+    op.token.cancelled = true;
+    deviceTaskUncertain = true;
+    const error = operationCancelled();
+    error.message = '操作失败：无法读取设备执行结果；请检查连接后执行“恢复网络”。';
+    error.code = 'device_completion_unknown';
+    lastInstallDiagnostic = f50Diagnostic('F50_ERROR=device_completion_unknown\n' + String(cause) + (op.heartbeatError ? '\n' + op.heartbeatError : ''));
+    lastInstallDiagnostic.summary = error.message;
+    if (op.progress) op.progress.finish(false, error.message);
+    syncCriticalOperationStatus();
+    createToast(safeTextToHtml(error.message), 'red', 12000);
+    return error;
+  };
+  const f50ReleaseLease = async (op) => {
+    clearInterval(op.heartbeat);
+    if (op.heartbeatPending) await op.heartbeatPending;
+    if (!op.leaseOwned || op.recovered) return;
+    // 已释放的租约必须允许后续命令重新获取，否则同一操作内的下一条 shell 会被设备端 owner 校验拒绝。
+    const dropped = () => { op.leaseOwned = false; op.leasePromise = null; };
+    try {
+      if (op.uncertain) {
+        await hostRunShellWithRoot.call(globalThis,
+          buildF50LeaseFunctions() + '\nf50_frontend_touch ' + shellQuote(f50TaskTag(op.token)) + ' ended', 6000);
+        return;
+      }
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await hostRunShellWithRoot.call(globalThis,
+          buildF50LeaseFunctions() + '\nf50_lease_release ' + shellQuote(f50TaskTag(op.token)), 6000)
+          .then(f50ShellReply)
+          .catch(error => ({ success: false, content: error?.message || String(error) }));
+        if (result?.success && /^F50_LEASE_RELEASED=1$/m.test(String(result.content || ''))) {
+          dropped();
+          return;
+        }
+        const checked = f50ShellReply(await hostRunShellWithRoot.call(globalThis,
+          buildF50LeaseFunctions() + '\nf50_lease_status ' + shellQuote(f50TaskTag(op.token)), 6000));
+        const state = String(checked?.content || '');
+        if (checked?.success && /^(F50_LEASE_RELEASED=1|F50_OPERATION_OWNER_CHANGED)$/m.test(state)) {
+          dropped();
+          return;
+        }
+        if (!(checked?.success && /^F50_LEASE_OWNED=1$/m.test(state)) || attempt) {
+          throw f50UnknownCompletion(op, result?.content || 'lease_release_unconfirmed');
+        }
+      }
+    } catch (error) {
+      if (op.recovered) return;
+      deviceTaskUncertain = true;
+      op.uncertain = true;
+      if (error?.name !== 'OperationCancelled') f50UnknownCompletion(op, error?.message || error);
+    }
+  };
+  const runShellWithRoot = async (script = '', timeout) => {
+    if (typeof script !== 'string' || script.includes(String.fromCharCode(0))) {
+      return { success: false, content: 'SHELL_INVALID_TEXT: command contains NUL or is not a string' };
+    }
+    // uncertain 阻塞新操作（而非用户主动中止）：deviceTaskUncertain 时 recovery 要么已恢复、要么确认设备任务仍在运行。
+    if (deviceTaskUncertain) {
+      const blocked = operationCancelled();
+      blocked.message = '操作失败：上次任务结果未确认，设备后台任务可能仍在运行；请稍后重试，仍失败时执行“恢复网络”。';
+      throw blocked;
+    }
+    const critical = activeCriticalOperation;
+    if (!critical && !transientShellOperation) {
+      transientShellOperation = { token: { id: `${Date.now()}_${createRandomString(10)}` }, requests: 0 };
+    }
+    const op = critical || transientShellOperation;
+    if (op.token.cancelled || op.closing) throw operationCancelled();
+    op.requests = (op.requests || 0) + 1;
+    if (op.progress) op.progress.request(1);
+    try {
+      const tag = f50TaskTag(op.token);
+      if (!op.leasePromise) {
+        op.leasePromise = (async () => {
+          let result;
+          try {
+            result = f50ShellReply(await hostRunShellWithRoot.call(globalThis,
+              buildF50LeaseFunctions() + '\nf50_lease_acquire ' + shellQuote(tag) + ' browser', 6000));
+          } catch (error) { result = { success: false, content: error?.message || String(error) }; }
+          let text = String(result?.content || '');
+          if (!(result?.success && /^F50_LEASE_ACQUIRED=1$/m.test(text)) && !/^F50_OPERATION_(BUSY|RECOVERY_BUSY|INVALID_OWNER|UNSAFE_PATH)$/m.test(text)) {
+            const checked = await hostRunShellWithRoot.call(globalThis,
+              buildF50LeaseFunctions() + '\nf50_lease_status ' + shellQuote(tag), 6000)
+              .then(f50ShellReply)
+              .catch(error => ({ success: false, content: error?.message || String(error) }));
+            const state = String(checked?.content || '');
+            if (checked?.success && /^F50_LEASE_OWNED=1$/m.test(state)) { result = { success: true }; text = 'F50_LEASE_ACQUIRED=1'; }
+            else if (checked?.success && /^(F50_LEASE_RELEASED=1|F50_OPERATION_OWNER_CHANGED)$/m.test(state)) return { success: false, content: text || state, deviceCompleted: false };
+          }
+          if (result?.success && /^F50_LEASE_ACQUIRED=1$/m.test(text)) { op.leaseOwned = true;
+            op.heartbeat = setInterval(() => {
+              if (op.closing || op.uncertain || op.heartbeatPending) return;
+              op.heartbeatPending = hostRunShellWithRoot.call(globalThis,
+                buildF50LeaseFunctions() + '\nf50_frontend_touch ' + shellQuote(tag) + ' running', 6000)
+                .then(f50ShellReply)
+                .catch(error => ({ success: false, content: error?.message || String(error) }))
+                .then(r => {
+                  if (op.recovered) return;
+                  op.heartbeatError = r?.success && /^F50_FRONTEND_RECORDED=1$/m.test(String(r?.content || ''))
+                    ? '' : String(r?.content || 'frontend_touch_unconfirmed');
+                }).finally(() => { op.heartbeatPending = null; });
+            }, 20000);
+            return true; }
+          if (/^F50_OPERATION_(BUSY|RECOVERY_BUSY|INVALID_OWNER|UNSAFE_PATH)$/m.test(text)) return { ...result, success: false, content: text, deviceCompleted: false };
+          throw f50UnknownCompletion(op, text);
+        })();
+      }
+      const lease = await op.leasePromise;
+      if (lease !== true) return lease;
+      if (op.token.cancelled || op.closing) throw operationCancelled();
+      const request = tag + '.' + (++taskCommandSequence);
+      const base = `if [ -d '${KANO_INSTALL_TOOLBOX_BIN}' ]; then export PATH='${KANO_INSTALL_TOOLBOX_BIN}':"$PATH"; fi\n${op.uninstall ? '' : buildF50GistFence()}\n${script}`;
+      const command = `set +e
+exec 2>&1
+umask 077
+${buildF50LeaseFunctions()}
+if [ -e "$F50_OPERATION_LOCK/cancelled" ] || [ "$(cat "$F50_OPERATION_LOCK/owner" 2>/dev/null)" != ${shellQuote(tag)} ]; then
+  echo F50_TASK_NOT_STARTED=${request}
+  exit 1
+fi
+f50_writer_enter || { echo F50_TASK_NOT_STARTED=${request}; exit 1; }
+if [ -e "$F50_OPERATION_LOCK/cancelled" ] || [ "$(cat "$F50_OPERATION_LOCK/owner" 2>/dev/null)" != ${shellQuote(tag)} ]; then
+  f50_writer_leave
+  echo F50_TASK_NOT_STARTED=${request}
+  exit 1
+fi
+f50_frontend_write ${shellQuote(tag)} running || exit 1
+mkdir -p "$F50_TASK_DIR" && chmod 700 "$F50_TASK_DIR" || exit 1
+env KANO_TPROXY_TASK=${shellQuote(tag)} sh -c ${shellQuote(base)} > "$F50_TASK_DIR/${request}.output" 2>&1 &
+kano_task_pid=$!
+kano_task_start=$(awk '{sub(/^.*\\) /, ""); split($0,s," "); print s[20]}' "/proc/$kano_task_pid/stat" 2>/dev/null)
+case "$kano_task_start" in ''|*[!0-9]*) kano_task_start=0;; esac
+kano_manager_start=$writer_start
+printf 'F50_TASK_V2 %s %s %s %s %s %s running 0\\n' ${shellQuote(tag)} ${shellQuote(request)} "$kano_task_pid" "$kano_task_start" "$$" "$kano_manager_start" > "$F50_TASK_DIR/${request}" || { wait "$kano_task_pid"; exit 1; }
+f50_writer_leave || { wait "$kano_task_pid"; exit 1; }
+wait "$kano_task_pid"
+kano_task_rc=$?
+f50_writer_enter || exit 1
+{ printf 'F50_TASK_V2 %s %s %s %s %s %s finished %s\\n' ${shellQuote(tag)} ${shellQuote(request)} "$kano_task_pid" "$kano_task_start" "$$" "$kano_manager_start" "$kano_task_rc" &&
+  cat "$F50_TASK_DIR/${request}.output"; } > "$F50_TASK_DIR/${request}.receipt" &&
+  mv -f "$F50_TASK_DIR/${request}.receipt" "$F50_TASK_DIR/${request}" || exit 1
+rm -f "$F50_TASK_DIR/${request}.output" || exit 1
+sed '1d' "$F50_TASK_DIR/${request}" || exit 1
+f50_writer_leave || exit 1
+printf '\\nF50_TASK_FINISHED=${request}:%s\\n' "$kano_task_rc"
+exit "$kano_task_rc"`;
+      let result;
+      try { result = f50ShellReply(await hostRunShellWithRoot.call(globalThis, command, timeout)); }
+      catch (error) { result = { success: false, content: error?.message || String(error) }; }
+      let text = String(result?.content || '');
+      if (text.trim() === 'F50_TASK_NOT_STARTED=' + request) {
+        op.token.cancelled = true;
+        throw operationCancelled();
+      }
+      const receiptPattern = new RegExp('(?:^|\\n)F50_TASK_FINISHED=(' + request.replace(/\./g, '\\.') + '):([0-9]+)[ \\t]*(?=\\r?\\n|$)');
+      let tail = text.match(receiptPattern);
+      if ((!tail || tail[1] !== request) && !op.token.cancelled) {
+        const checked = await hostRunShellWithRoot.call(globalThis,
+          buildF50LeaseFunctions() + '\nf50_task_result ' + shellQuote(tag) + ' ' + shellQuote(request), 6000)
+          .then(f50ShellReply)
+          .catch(error => ({ success: false, content: error?.message || String(error) }));
+        const receiptText = String(checked?.content || '');
+        const receiptTail = receiptText.match(receiptPattern);
+        if (receiptTail?.[1] === request) { result = checked; text = receiptText; tail = receiptTail; }
+      }
+      if (!tail || tail[1] !== request) throw f50UnknownCompletion(op, text);
+      if (op.token.cancelled) throw operationCancelled();
+      op.heartbeatError = '';
+      syncCriticalOperationStatus();
+      return { ...result, success: Number(tail[2]) === 0,
+        content: text.slice(0, tail.index), deviceCompleted: true, deviceExitCode: Number(tail[2]) };
+    } finally {
+      op.requests--;
+      if (op.progress) op.progress.request(-1);
+      if (!op.requests) {
+        if (op.drained) { op.drained(); op.drained = null; }
+        if (!critical) {
+          op.closing = true;
+          const alreadyUncertain = op.uncertain;
+          await f50ReleaseLease(op);
+          if (transientShellOperation === op) transientShellOperation = null;
+          if (!alreadyUncertain && op.uncertain) throw operationCancelled();
+        }
+      }
+    }
+  };
+  // 只读查询失败只降级对应项，不进入写任务回执检查或封锁后续操作。
+  const probeShell = async (script = '', timeout) => {
+    const command = `if [ -d '${KANO_INSTALL_TOOLBOX_BIN}' ]; then export PATH='${KANO_INSTALL_TOOLBOX_BIN}':"$PATH"; fi\n${script}`;
+    const result = f50ShellReply(await hostRunShellWithRoot.call(globalThis, command, timeout));
+    if (!result.success) throw new Error(result.content || '无法读取设备状态；请重试');
+    return result;
+  };
+
+
+
+  const shellQuote = (value) =>
+    "'" + String(value).replace(/'/g, "'\\''") + "'";
 function buildF50ConfigTransactionFunctions() { return `f50_config_tx_recover() (
   target=$1; source_file=$2; tx="$target.kano_tx"
   [ -e "$tx" ] || [ -L "$tx" ] || exit 0
@@ -669,40 +1017,6 @@ sync
 COMMITTED=1
 printf 'YAML_COMMIT_OK=1\\nYAML_BACKUP=%s\\nYAML_OLD_HASH=%s\\nYAML_NEW_HASH=%s\\nYAML_OLD_SIZE=%s\\nYAML_NEW_SIZE=%s\\n' "$backup_path" "$old_hash" "$new_hash" "$old_size" "$(wc -c < "$TARGET")"
 `; }
-
-function f50AssertSafeJsonNumbers(value) {
-  if (typeof value === 'number' && (!Number.isFinite(value) || Number.isInteger(value) && !Number.isSafeInteger(value))) throw new Error('YAML number exceeds safe JSON precision; use a quoted string');
-  if (Array.isArray(value)) value.forEach(f50AssertSafeJsonNumbers);
-  else if (value && typeof value === 'object') Object.values(value).forEach(f50AssertSafeJsonNumbers);
-}
-
-function f50HealthLayers({pid='',api={},panel={},provider={}}={}) {
-  let providers='无法读取节点来源状态';
-  // 总览不能只看请求是否成功：解析失败与部分来源读不到同样是异常，需要一并汇总。
-  let providerProblems=['节点来源读取失败'];
-  if (provider.success) {
-    try {
-      const value=JSON.parse(provider.responseText || '');
-      if (!value.providers || typeof value.providers!=='object') throw Error('invalid provider snapshot');
-      const entries=Object.values(value.providers);
-      const known=entries.filter(item=>Array.isArray(item?.proxies));
-      if (known.length===entries.length) {
-        providers=`${entries.length} 个来源，${known.reduce((n,item)=>n+item.proxies.length,0)} 个已加载节点`;
-        providerProblems=[];
-      } else {
-        providers='部分节点来源状态无法读取';
-        providerProblems=[`${entries.length-known.length} 个节点来源状态无法读取`];
-      }
-    } catch (_) { providers='响应格式不正确'; providerProblems=['节点来源响应格式不正确']; }
-  }
-  return {core:pid?'进程存在':'未检测到核心进程',
-    api:api.success?'可访问':'访问失败',
-    panel:panel.success && /F50_PANEL_HTTP_STATUS=200/.test(panel.content || '')?'可访问':'访问失败',providers,
-    providerProblems,
-    // 数据面接管与代理连通性无法从进程/API 状态推出，合并成一行说明，不再各占一行。
-    unverified:'数据面接管、代理连通性'};
-}
-
 const F50_TRUSTED_SERVICE_HASHES = ["5cff3c10fc2f556fa1ac7c5ba204ab2168b143da1ffcb6c82a444700c5a7dd25","08a32d4aed30e4dceb32cc8bc3d8df33d2ae70e0e9b203f816db7fdf71edf3ab","84bf02d2dc8f6e391415a4b0c2f59c462b2fa974711dd795eb6b69005405e1ec","8ac8749f149c3d5aae7e49ecd192ae8894e2a3a48af8ed56086fc16c0e473dfc"];
 
 function buildF50RedactFunction() { return `f50_redact() {
@@ -1244,632 +1558,6 @@ async function ensureOriginalSubscriptionService() {
   return !!res.success;
 }
 // @f50-section:end service_compat
-let f50BackendReady = false;
-async function ensureCompatBackend() {
-  if (f50BackendReady) return true;
-  const r = await runShellWithRoot(`set -e
-${buildF50HttpSubscriptionPatchScript()} || exit 1
-sh /data/clash/Scripts/Clash.Service version`, 15000);
-  f50BackendReady = !!r.success && /^F50_CONTROLLER=\S+/m.test(String(r.content || ''));
-  if (!f50BackendReady) createToast(/controller_http_patch_/.test(String(r.content || '')) ? 'HTTP 订阅兼容修复失败；请改用配套组件包重试。' : '组件尚未就绪；请先点击“在线安装/更新”或“导入组件包”。', 'red', 9000);
-  return f50BackendReady;
-}
-
-let lastInstallDiagnostic = null;
-// @f50-section:start diagnostic_block
-const F50_DIAGNOSTIC_LABELS = {
-  gist_components_missing: '当前组件包不含 Gist 同步组件；请导入随附的 RC4 完整组件包。原组件未替换。',
-  gist_manifest_mismatch: 'Gist 组件清单版本不匹配；请重新获取配套完整组件包。',
-  gist_component_hash_mismatch: 'Gist 组件缺失或校验失败；请重新获取完整组件包。',
-  gist_runtime_probe_failed: 'Gist 程序无法在设备上执行；请检查 ARM64 架构与组件版本是否配套。',
-  gist_age_runtime_probe_failed: '完整组件中的 age 无法执行或版本不匹配；请重新导入配套完整组件包。',
-  gist_permission_failed: '安装失败：无法设置 Gist 组件的执行权限。',
-  gist_script_invalid: '安装失败：Gist 组件脚本校验未通过。',
-  gist_backup_cleanup_failed: '组件已安装，但旧同步数据副本清理失败；请按原恢复流程处理，不要重复提交任务。',
-  gist_transient_cleanup_failed: '同步临时数据清理失败；原组件未被替换。',
-  zip_missing_or_empty: '组件包不存在或内容为空；请重新上传。',
-  backup_already_exists: '安装备份目录已存在；请先在“状态与日志”确认上次安装结果。',
-  backup_rename_failed: '无法备份现有组件目录；安装已停止。',
-  controller_http_patch_failed: '控制器 HTTP 订阅兼容修复失败；请重新获取配套组件包。',
-  data_size_unknown: '无法读取现有组件大小；请检查设备存储状态后重试。',
-  data_space_unknown: '无法读取设备可用空间；请检查设备存储状态后重试。',
-  executable_permission_failed: '无法设置组件执行权限；请检查设备存储权限。',
-  gist_preserve_failed: '无法保留原 Gist 同步数据；安装已停止。',
-  invalid_package_root: '组件包目录结构无效；请重新获取配套组件包。',
-  lock_write_failed: '无法写入安装任务记录；请检查设备存储权限与空间。',
-  package_directory_failed: '无法创建组件目录；请检查设备存储权限与空间。',
-  patch_merge_failed: '增量组件合并失败；请检查可用空间或改用完整组件包。',
-  stage_create_failed: '无法创建安装临时目录；请检查设备存储权限与空间。',
-  stale_latch_remove_failed: '无法清理旧停止标记；安装已停止。',
-  stopped_latch_failed: '无法保存组件停止状态；安装已停止。',
-  target_changed_during_install: '安装期间组件目录发生变化；请确认没有其他安装任务后重试。',
-  target_symlink: '组件目录是符号链接；请检查 /data/clash 的实际位置。',
-  template_missing: '组件包缺少配置模板；请重新获取完整组件包。',
-  template_not_yaml_map: '组件包配置模板格式错误；请重新获取完整组件包。',
-  unexpected_panel_payload: '组件包包含不支持的面板；请重新获取配套组件包。',
-  user_data_symlink: '用户数据包含符号链接，无法安全保留；安装已停止。',
-  uploaded_package_cleanup_failed: '临时上传文件删除失败；请确认设备空闲后重新安装，系统会再次清理。',
-  archive_size_unknown: '安装失败：无法读取 ZIP 解压后的大小。',
-  data_space_insufficient_for_archive: '存储空间不足，无法完成解压与回滚；组件未被替换。',
-  controller_interface_incompatible: '控制器缺少所需命令接口；当前操作无法继续。',
-  config_transaction_pending: '操作失败：配置事务尚未收尾；请先执行“恢复网络”后重试。',
-  install_transaction_pending: '启动失败：上次安装事务尚未结束；请先执行“恢复网络”后重试，事务日志已保留。',
-  data_space_low: '安装未执行：设备 /data 可用空间不足 50 MB；请清理空间后重试。',
-  mips_core_version_unavailable: '无法读取 Mihomo 版本；请确认核心文件存在且可执行。',
-  tun_policy_apply_failed: 'TUN 已启动，但网络接管规则应用失败；请执行“恢复网络”后重试。',
-  tun_policy_verify_failed: 'TUN 已启动，但接管规则校验未通过；请执行“恢复网络”后重试。',
-  tun_return_route_apply_failed: 'TUN 已启动，但 IPv6 回程路由写入失败；IPv6 出站可能不可用。',
-  tun_return_route_verify_failed: 'TUN 已启动，但 IPv6 回程路由校验未通过；IPv6 出站可能不可用。',
-  tun6_address_query_failed: '无法读取 KanoTun 的 IPv6 地址；请确认 TUN 接口已创建且 IPv6 已开启。',
-  tun6_address_parse_failed: 'KanoTun 的 IPv6 地址无法解析；请检查接口地址是否异常。',
-  tun6_route_query_failed: '无法查询 IPv6 路由表；请检查设备 ip 命令与权限。',
-  unzip_missing: '安装未执行：设备缺少解压程序。',
-  archive_list_failed: '无法读取 ZIP 目录；请重新上传有效的组件包。',
-  unsafe_archive_path: '组件包包含越界路径，已拒绝解压。',
-  archive_symlink: '组件包包含符号链接；安装已停止，现有组件未替换。',
-  unzip_failed: '组件包解压失败或超时；旧组件尚未替换。',
-  missing_controller: '组件包缺少控制器；旧组件尚未替换。',
-  missing_core: '全新安装需要包含 Mihomo 内核的组件包；当前组件包不含内核。',
-  controller_not_executable: '控制器无法执行；请检查设备架构与执行权限。',
-  core_not_executable: 'Mihomo 内核无法执行；请检查设备架构与执行权限。',
-  yaml_parser_not_executable: '配置解析组件（yq）无法执行；请检查设备架构与执行权限。',
-  secret_write_failed: '控制密钥写入失败；原配置未被替换。',
-  secret_ensure_failed: '控制密钥补全失败；核心未启动。',
-  panel_config_write_failed: 'Zashboard 配置写入失败；核心未启动。',
-  service_script_invalid: 'Clash.Service 存在 Shell 语法错误；旧组件尚未替换。',
-  service_script_failed: 'Clash.Service 无法调用控制器；旧组件尚未替换。',
-  controller_protocol_mismatch: '控制器与当前页面的接口版本不兼容；请使用配套的 JS 与组件包。',
-  service_protocol_mismatch: '服务脚本与控制器版本不配套；请使用同一套组件包。',
-  panel_candidate_rejected: '组件包中的面板不是有效的 Zashboard；已保留原面板。',
-  panel_postcheck_failed: 'Zashboard 替换后校验未通过；已回滚本次安装。',
-  missing_service_wrapper: '组件包缺少启动包装器 Clash.Service；安装已停止。',
-  service_patch_failed: '启动组件更新失败；请重新安装组件包。',
-  invalid_subscription: '订阅地址未配置或无效；请填写不含账号信息的 HTTP 或 HTTPS 订阅地址。',
-  invalid_config: '用户配置格式错误；请修正 YAML/JSON 后重试，原配置未被覆盖。',
-  configuration_missing: '组件包不含初始配置；原安装未改动。',
-  old_environment_inspection_failed: '旧运行环境检查失败；安装已停止。',
-  old_environment_cleanup_failed: '旧运行环境清理失败；安装已停止，现有组件未替换。',
-  finalization_failed: '安装事务收尾失败；请查看“状态与日志”确认最终状态。',
-  installation_busy: '另一个安装事务仍在进行；本次安装未执行，现有安装未改动。',
-  preserve_user_data_failed: '未能保留用户配置；安装已取消。',
-  commit_failed: '组件目录替换失败；请查看回滚结果。',
-  network_apply_failed: '网络接管规则应用失败；请查看具体的防火墙或路由错误。',
-  service_finalize_failed: '核心已启动，但 Service 收尾失败；请查看面板重载诊断。',
-  service_failed: '服务脚本执行失败；请查看“状态与日志”。',
-  unsupported_proxy_type: '当前 Mihomo 核心不支持配置中的节点类型。',
-  start_timeout: '启动失败：等待核心启动超时；请查看“状态与日志”。',
-  activation_unverified: '启动失败：服务未返回启动结果。',
-  activation_failed: '新组件启动失败；请查看后端返回的具体原因。',
-  interrupted: '安装失败：任务已中断。',
-  transaction_interrupted: '安装失败：安装事务被中断；请查看“状态与日志”。',
-  config_probe_failed: '配置读取超时或解析组件执行失败；用户配置未被覆盖。',
-  process_respawned: '停止核心后仍检测到猫猫进程；安装已停止。',
-  process_table_unreadable: '无法读取进程表；后续操作已停止。',
-  journal_restore_incomplete: '网络参数或配置事务恢复失败；安装已停止。',
-  network_rules_remain: '猫猫网络规则仍有残留；安装已停止。',
-  owned_route_table_still_used_by_foreign_rule: '猫猫路由表仍被其他规则引用；未删除共享路由。',
-};
-const F50_CURL_ERRORS = { 6: '域名解析失败', 7: '无法连接下载服务器', 22: '下载服务器返回错误状态', 28: '下载超时', 35: 'SSL 握手失败', 47: '重定向次数过多', 56: '接收下载数据中断', 60: '下载服务器 SSL 证书无效' };
-function f50Diagnostic(content, fallback = '操作失败') {
-  const safe = sanitizeSubscriptionSecrets(String(content || ''))
-    .replace(/(?:https?|ss|ssr|vmess|vless|trojan|tuic|hysteria2?):\/\/[^\s"'<>]+/gi, '[URL_REDACTED]')
-    .split(/\r?\n/).map(line => /["']?(?:password|passwd|secret|token|authorization|access_token)["']?\s*[:=]/i.test(line) ? '[SENSITIVE_ERROR_REDACTED]' : line).join('\n');
-  const lines = safe.split(/\r?\n/);
-  const get = key => { const row = lines.find(s => s.startsWith(key + '=')); return row ? row.slice(key.length + 1).trim() : ''; };
-  const code = get('F50_INSTALL_CODE') || get('F50_START_CODE') || get('F50_CLEAN_ERROR') || get('KANO_INSTALL_ERROR');
-  const backend = get('F50_INSTALL_CAUSE') || get('F50_ERROR');
-  const unsupportedProxyType = code === 'service_failed' && /^provider .+: node validation failed:/.test(backend)
-    && /\bproxy \d+: unsupport(?:ed)? proxy type:/.test(safe);
-  const cleanup = get('F50_CLEAN_ERROR');
-  const cause = backend || cleanup || code;
-  const labels = F50_DIAGNOSTIC_LABELS;
-  let summary = labels[code] || labels[cause] || cause || lines.find(line => line.trim()) || fallback;
-  if (/^F50_OPERATION_BUSY$/m.test(safe)) summary = '设备操作锁被上次未完成的操作占用；已自动尝试恢复未成功，请稍后重试或执行“恢复网络”。';
-  if (/^F50_OPERATION_RECOVERY_BUSY$/m.test(safe)) summary = '设备任务记录锁被占用；请稍后重试，持续占用时执行“恢复网络”。';
-  const downloadFailure = safe.match(/^ARCHIVE_DOWNLOAD_FAILED=(\d+)$/m);
-  if (downloadFailure) {
-    summary = '组件包下载失败：' + (F50_CURL_ERRORS[Number(downloadFailure[1])] || ('curl 退出码 ' + downloadFailure[1])) + '；已依次尝试全部下载源，详见下方日志。';
-  }
-  if (code === 'old_environment_cleanup_failed' && cleanup) summary += ' ' + (labels[cleanup] || cleanup);
-  if (!downloadFailure && !code && /timeout|timed out|超时/i.test(safe)) summary = '操作失败：设备命令超时；请查看“状态与日志”。';
-  if (/subscription URL must (?:be HTTPS without userinfo|use HTTP\(S\), no userinfo)|empty provider URL/i.test(cause)) summary = labels.invalid_subscription;
-  else if (cause === 'original_config_invalid') {
-    const detail = lines.find(line => /^F50_CONFIG_TEST_DETAIL=.*(?:level=["']?(?:error|fatal)|parse config|yaml:)/i.test(line)) || lines.find(line => line.startsWith('F50_CONFIG_TEST_DETAIL='));
-    summary = '用户配置恢复后未通过核心校验' + (detail ? '：' + detail.slice('F50_CONFIG_TEST_DETAIL='.length).trim() : '；详见下方校验详情。');
-  }
-  else if (/CONFIG_TEST_FAILED|configuration is not a YAML mapping|yq parse failed|rules must be a list/i.test(cause)) summary = '配置校验未通过；请检查配置格式与策略引用。';
-  else if (/policy|iptables|ip6tables|route|downstream|network|TUN|listener/i.test(cause) && code === 'activation_failed') summary = '网络接管规则应用失败：' + cause;
-  else if (unsupportedProxyType) summary = labels.unsupported_proxy_type;
-  else if (['activation_failed','service_failed','network_apply_failed'].includes(code) && backend) summary = '启动失败：' + backend;
-  const serviceRc = (lines.filter(line => line.startsWith('START_SERVICE_RC=')).pop() || '').slice('START_SERVICE_RC='.length).trim();
-  if (!backend && (serviceRc === '124' || serviceRc === '137')) summary = '启动失败：等待核心启动超时；请查看“状态与日志”。';
-  const rollback = get('F50_ROLLBACK');
-  if (rollback && !['restored', 'restored_stopped'].includes(rollback)) summary += '；回滚失败：' + rollback;
-  else if (rollback === 'restored') summary += '；已恢复安装前状态。';
-  const componentsInstalled = get('F50_INSTALL_COMPONENTS_OK') === '1';
-  const transactionState = get('F50_INSTALL_TRANSACTION_STATE') || 'unknown';
-  if (componentsInstalled && transactionState !== 'complete') {
-    const installed = get('F50_INSTALL_STATUS') === 'installed_running'
-      ? '组件已安装并启动' : '组件已安装，核心保持停止';
-    const warning = lines.filter(line => /^F50_INSTALL_WARNING=(?!previous_components_retained$)/.test(line)).pop() || '';
-    const reason = warning.slice('F50_INSTALL_WARNING='.length) || code || transactionState;
-    summary = installed + '；事务收尾失败（' + reason + '），组件未回滚。';
-  }
-  const keyLines = lines.filter(line => /^(F50_(?:INSTALL_[A-Z_]+|CONFIG_STATE|BACKUP_LEFT|ERROR|START_(?:CODE|OK)|ROLLBACK|RECOVERY_[A-Z_]+)|KANO_INSTALL_OK|START_SERVICE_RC|START_STATE)=/.test(line));
-  const details = safe.length <= 6000 ? safe : keyLines.slice(0, 12).join('\n').slice(0, 2500) + '\n[OUTPUT_TRUNCATED]\n' + safe.slice(-3500);
-  return {code, summary: summary.slice(0, 280), details, serviceRc, rollback, componentsInstalled, transactionState,
-    ...(unsupportedProxyType ? {unsupportedProxyType: true} : {}), ok: false};
-}
-function f50Error(content) { return f50Diagnostic(content).summary; }
-
-// 反馈截图只使用固定文案、已知错误码和数值，原始设备输出留在“状态与日志”。
-function f50InstallReport(diagnostic, phase) {
-  const {details = '', componentsInstalled, rollback, serviceRc} = diagnostic;
-  let code = Object.hasOwn(F50_DIAGNOSTIC_LABELS, diagnostic.code) ? diagnostic.code : '';
-  const archiveError = [...details.matchAll(/^ARCHIVE_(?:DOWNLOAD_FAILED|VERIFY_FAILED)=(\d{1,3}|unzip_missing|zip)$/gm)].pop()?.[1];
-  const curl = /^\d+$/.test(archiveError) ? archiveError : '';
-  const space = details.match(/^F50_SPACE_KB=available:(\d+) required:(\d+)$/m);
-  const http = details.match(/^HTTP (\d{3})$/m)?.[1];
-  const busy = details.match(/^F50_OPERATION_(?:RECOVERY_)?BUSY$/m)?.[0];
-  const cleanup = details.match(/^F50_CLEAN_ERROR=(ip6?tables_(?:missing|snapshot_failed|(?:nat|mangle|filter)_unreadable)|route_snapshot_failed|journal_restore_incomplete|network_rules_remain|process_table_unreadable|process_respawned|tun_ownership_unverified|owned_route_table_still_used_by_foreign_rule)$/m)?.[1];
-  if (/^ARCHIVE_SPACE_LOW=/m.test(details)) code = 'data_space_low';
-  if (archiveError === 'unzip_missing') code = 'unzip_missing';
-  if (archiveError === 'zip') code = 'archive_list_failed';
-  let stage = '执行安装', reason = F50_DIAGNOSTIC_LABELS[code]?.split('；')[0], action = '打开“状态与日志”查看最近一次安装详情，确认设备空闲后重试。';
-  if (/^F50_ERROR=device_completion_unknown$/m.test(details)) {
-    stage = '确认设备执行结果'; code = 'device_completion_unknown';
-    reason = '页面没有收到执行回执，设备可能仍在安装。';
-    action = '先重新连接 F50，查看“状态与日志”。确认任务已结束后再执行“恢复网络”。';
-  } else if (/^F50_ERROR=gist_transaction_pending$/m.test(details)) {
-    stage = '检查同步任务'; code = 'gist_transaction_pending';
-    reason = '上次 Gist 同步尚未完成。'; action = '先在 Gist 加密同步中确认上次同步结果，完成恢复后再安装。';
-  } else if (busy || code === 'installation_busy' || code === 'install_transaction_pending') {
-    stage = '获取安装锁'; code = busy || code;
-    reason = '设备上仍有任务或上次安装留下的操作锁。';
-    action = '等待其他页面的任务结束。确认没有安装或更新在运行后，点“恢复网络”再重试。';
-  } else if (code.startsWith('data_space_') || /No space left on device/i.test(details)) {
-    stage = '检查存储空间';
-    if (space) reason = '设备 /data 可用 ' + Math.floor(space[1]/1024) + ' MiB，本次安装需要 ' + Math.ceil(space[2]/1024) + ' MiB。';
-    else if (/No space left on device/i.test(details)) { code = 'data_space_low'; reason = '设备写入文件时空间不足。'; }
-    action = code === 'data_space_unknown' ? '检查 /data 是否正常挂载，确认管理页有读取权限。' : '清理设备上的无用文件，腾出足够空间后重试。无需删除订阅配置。';
-  } else if (code === 'uploaded_package_cleanup_failed') {
-    stage = '清理上次上传的组件包'; action = '确认其他安装已结束，检查 UFI 上传目录的写入权限后重试。';
-  } else if (phase === '上传组件包' && !code) {
-    stage = phase; code = http ? 'HTTP ' + http : 'upload_failed';
-    reason = http === '413' ? '上传的组件包超过了服务端大小限制。' : http ? '设备拒绝了上传请求。' : '未收到有效的上传结果。';
-    action = http === '413' ? '改用“在线安装/更新”。' : '重新连接 F50 管理页后再上传，或改用“在线安装/更新”。';
-  } else if (phase === '检查本地组件包') {
-    stage = phase; code = details.includes('不是 ZIP') ? 'invalid_zip' : 'file_unreadable';
-    reason = code === 'invalid_zip' ? '所选文件不是有效的 ZIP 组件包。' : '浏览器无法读取所选文件。';
-    action = '将完整组件包下载到本机，直接选择 ZIP 文件，不要解压。';
-  } else if (/^(archive_|zip_|unzip_|unsafe_archive|invalid_package_root)/.test(code)) {
-    stage = code === 'unzip_failed' ? '解压组件包' : '校验组件包';
-    action = code === 'unzip_missing' ? '先在设备上恢复 unzip 工具，再重新安装。' : '重新下载完整 ZIP 包，用“导入组件包”安装，避免复用原缓存。';
-  } else if (/^F50_ERROR=curl_executable_unavailable$/m.test(details) && !code) {
-    stage = '准备下载组件包'; code = 'curl_executable_unavailable';
-    reason = '设备上没有可用的 curl 下载工具。'; action = '在手机或电脑上下载完整 ZIP 包，再点“导入组件包”。';
-  } else if (curl || (/^下载组件包|^下载并校验组件包/.test(phase) && !code)) {
-    stage = '下载组件包'; code = curl ? 'curl ' + curl : 'download_failed';
-    reason = curl ? (F50_CURL_ERRORS[curl] || '下载请求未完成') + '，未能获取完整组件包。' : '设备未能下载完整组件包。';
-    action = '检查 F50 的' + (curl === '6' ? ' DNS 和联网状态' : '联网状态和系统时间') + '，也可以手动下载 ZIP 后点“导入组件包”。';
-  } else if (cleanup || /^old_environment_|^process_|^network_rules_remain|^journal_restore/.test(code)) {
-    stage = code === 'old_environment_cleanup_failed' ? '停止旧服务并恢复网络' : '检查旧运行环境';
-    if (cleanup) {
-      code = cleanup;
-      reason = F50_DIAGNOSTIC_LABELS[cleanup]?.split('；')[0] || (cleanup.startsWith('ip') ? '无法读取设备防火墙规则。' : cleanup === 'tun_ownership_unverified' ? '无法确认 KanoTun 接口归属。' : '无法读取设备路由表。');
-    }
-    action = '检查管理页的 root 权限，执行“恢复网络”。确认旧服务停止后再安装。';
-  } else if (componentsInstalled || code === 'finalization_failed') {
-    stage = '安装收尾'; code = details.match(/^F50_INSTALL_WARNING=(lock_cleanup_failed|staging_cleanup_failed)$/m)?.[1] || code || 'finalization_failed';
-    reason = code === 'lock_cleanup_failed' ? '安装锁未能删除。' : code === 'staging_cleanup_failed' ? '安装临时目录清理失败。' : '组件已写入，但收尾未完成。';
-    action = '先在“状态与日志”确认核心状态。若仍提示任务占用，确认设备空闲后点“恢复网络”。';
-  } else if (/^(controller_|core_|yaml_parser_|service_(script|protocol|patch)|missing_|panel_(candidate|postcheck)|unexpected_panel|template_|executable_)/.test(code)) {
-    stage = code.startsWith('panel_') ? '校验面板文件' : code.startsWith('template_') ? '校验配置模板' : '检查组件和启动脚本';
-    action = /executable|permission/.test(code) ? '确认设备为 ARM64 架构，且 /data 允许执行程序。' : '重新获取与插件配套的完整组件包，用“导入组件包”安装。';
-  } else if (/^(invalid_config|invalid_subscription|config|secret_|panel_config|user_data_|preserve_|gist_)/.test(code)) {
-    stage = '迁移和校验配置';
-    action = code === 'invalid_subscription' ? '检查订阅地址，使用不含账号密码的 HTTP 或 HTTPS 链接。' : '备份现有配置，检查 YAML 格式及配置目录的读写权限后重试。';
-  } else if (diagnostic.unsupportedProxyType) {
-    stage = '启动并验证核心';
-    reason = F50_DIAGNOSTIC_LABELS.unsupported_proxy_type;
-    action = '请升级 Mihomo 核心，或使用包含兼容核心的组件包重试。';
-  } else if (/^(network_apply|tun|service_failed|service_finalize|start_timeout|activation_)/.test(code)) {
-    stage = code === 'network_apply_failed' ? '应用网络接管规则' : '启动并验证核心';
-    const cause = details.match(/^F50_(?:INSTALL_CAUSE|ERROR)=(ip6?tables_apply_failed|policy_apply_failed|core_start_failed|curl_executable_unavailable)$/m)?.[1];
-    if (cause) {
-      code = cause;
-      reason = cause.startsWith('ip') ? '无法写入 ' + cause.split('_')[0] + ' 防火墙规则。'
-        : cause === 'core_start_failed' ? 'Mihomo 核心未能启动。' : cause === 'policy_apply_failed' ? '代理策略应用失败。' : '设备缺少可用的 curl 工具。';
-    }
-    action = '执行“恢复网络”，检查设备联网状态和端口占用，再重试安装。';
-  } else if (/^(backup_|commit_|target_|stale_|stopped_|patch_merge)/.test(code)) {
-    stage = '替换组件目录'; action = '保留原目录和备份，检查 /data 可用空间和写入权限后重试。';
-  } else if (/^(stage_create|package_directory|lock_write)/.test(code)) {
-    stage = '准备安装目录'; action = '检查设备 /data 的可用空间和写入权限。';
-  } else if (['检查旧运行环境','检查缓存组件包','获取安装锁','解压、校验并安装组件','清理旧环境并安装组件'].includes(phase)) stage = phase;
-  const state = componentsInstalled ? '组件已安装，未回滚' : rollback === 'restored' ? '已恢复安装前状态'
-    : rollback === 'restored_stopped' ? '已回滚，核心已停止' : rollback ? '回滚未完成' : '';
-  if (rollback && !['restored','restored_stopped'].includes(rollback)) action = '请保留备份，暂停重装。先到“状态与日志”检查回滚详情。';
-  return {stage, reason:reason || '未收到明确的失败原因。', action, state,
-    reference:(code || 'unknown') + (/^\d{1,3}$/.test(serviceRc) ? ' · 服务退出码 ' + serviceRc : '')};
-}
-
-// @f50-section:end diagnostic_block
-function f50StartResult(response = {}, fallback = '') {
-  const diagnostic=f50Diagnostic(response.content || fallback);
-  const text=diagnostic.details, lines=text.split(/\r?\n/);
-  const last=(name)=>{const value=lines.filter(line=>line.startsWith(name+'=')).pop();return value?value.slice(name.length+1):'';};
-  const ok=response.success===true && last('F50_START_OK')==='1' && last('START_STATE')==='started_verified_process' && !/^F50_ERROR=/m.test(text);
-  const panelFailed=last('F50_HEALTH_PANEL')==='failed';
-  const coreStarted=last('START_STATE')==='started_verified_process';
-  return {...response,ok,success:ok,code:last('F50_START_CODE') || diagnostic.code || (ok?'started':'start_result_unknown'),
-    detail:text,content:text,panelFailed,coreStarted,finalized:ok,summary:ok ? (panelFailed?'核心已启动；Zashboard 面板暂不可用':'核心已启动；代理连通性未测试') : diagnostic.summary,
-    serviceRc:diagnostic.serviceRc,transportOk:response.success===true};
-}
-const rotateClashLogCmd = () => `if [ -f '/data/clash/Proxy/Clash.log' ]; then
-  kano_log_size=$(wc -c < '/data/clash/Proxy/Clash.log' 2>/dev/null || echo 0)
-  case "$kano_log_size" in ''|*[!0-9]*) ;; *) [ "$kano_log_size" -gt 5242880 ] && mv -f '/data/clash/Proxy/Clash.log' '/data/clash/Proxy/Clash.log.1' 2>/dev/null || true ;; esac
-fi
-`;
-const dataSpaceGuardCmd = (onLow = 'exit 1') => `kano_data_avail_kb=$(df -k /data 2>/dev/null | awk 'NR==2 {print $4}')
-case "$kano_data_avail_kb" in ''|*[!0-9]*) ;; *) [ "$kano_data_avail_kb" -ge 51200 ] || { ${onLow}; } ;; esac
-`;
-function buildF50StartScript(action) {
-  if (!['start', 'restart'].includes(action)) throw new Error('invalid_start_action');
-  return rotateClashLogCmd() + buildF50MaintenanceFunctions('start') + '\nf50_start_service ' + shellQuote(action) + ' 85\n';
-}
-function f50UninstallVerdict(response = {}) {
-  const detail = f50Diagnostic(response.content || '').details;
-  const remains = detail.split(/\r?\n/).filter(line => line.startsWith('F50_REMAINS='));
-  const unknown = /^F50_CHECK_UNKNOWN=|^F50_UNINSTALL_STATE=unknown$/m.test(detail);
-  const clean = /^F50_UNINSTALL_STATE=clean$/m.test(detail) && /^UNINSTALL_VERIFIED$/m.test(detail);
-  if (remains.length) return {ok:false, code:'residual', detail, remains};
-  if (clean && !unknown && response.success !== false) return {ok:true, code:'clean', detail, remains};
-  return {ok:false, code:'unknown', detail, remains};
-}
-async function performF50Uninstall() {
-  const diagnostics = [];
-  const stages = buildUninstallStages();
-  let operationBlocked = false;
-  let failedStage = '', failedStageIndex = -1;
-  const recoverIdleLease = async () => (await recoverF50IdleLease(true, stages.length + 1, diagnostics))?.released;
-  if (deviceTaskUncertain && !(await recoverIdleLease())) operationBlocked = true;
-  for (let i=0; i<stages.length; i++) {
-    if (operationBlocked) break;
-    operationStage(stages[i].title, i, stages.length+1);
-    try {
-      let response = await runShellWithRoot(stages[i].script, stages[i].timeout);
-      if (i === 0 && /^F50_OPERATION_(?:RECOVERY_)?BUSY$/m.test(String(response?.content || ''))) {
-        if (await recoverIdleLease()) {
-          operationStage(stages[i].title, i, stages.length+1);
-          response = await runShellWithRoot(stages[i].script, stages[i].timeout);
-        }
-      }
-      operationBlocked = /^F50_OPERATION_(?:RECOVERY_)?BUSY$/m.test(String(response?.content || ''));
-      diagnostics.push({stage:stages[i].title, transportOk:response?.success === true,
-        detail:f50Diagnostic(response?.content || 'F50_STAGE_ERROR=empty_response').details});
-      if (!response?.success) { failedStage = stages[i].title; failedStageIndex = i; break; }
-    } catch (error) {
-      if (error?.name === 'OperationCancelled') throw error;
-      diagnostics.push({stage:stages[i].title, transportOk:false,
-        detail:f50Diagnostic(error?.message || String(error)).details});
-      failedStage = stages[i].title;
-      failedStageIndex = i;
-      break;
-    }
-  }
-  let uploadRemains = false;
-  if (!operationBlocked && !failedStage) {
-    try { await cleanupF50UploadedPackage(); }
-    catch (error) {
-      if (error?.name === 'OperationCancelled') throw error;
-      uploadRemains = true;
-      diagnostics.push({stage:'清理临时上传包', transportOk:false, detail:f50Diagnostic(error?.message || String(error)).details});
-    }
-  }
-  operationStage('复查卸载结果', stages.length, stages.length+1);
-  let finalResponse;
-  try {
-    // Independent read-only proof: no new cancellable worker or plugin directory is created by the wrapper.
-    finalResponse = f50ShellReply(await hostRunShellWithRoot.call(globalThis, buildF50FinalCheckScript(), 25000));
-  } catch (error) {
-    finalResponse = {success:false, content:'F50_CHECK_UNKNOWN=final_transport\n' + f50Diagnostic(error?.message || String(error)).details};
-  }
-  if (uploadRemains) finalResponse.content += '\nF50_REMAINS=uploaded_package';
-  const verdict = f50UninstallVerdict(finalResponse);
-  const ok = verdict.ok && !operationBlocked && !failedStage;
-  const details = diagnostics.map(item => 'STAGE=' + item.stage + '\nTRANSPORT_OK=' + Number(item.transportOk) + '\n' + item.detail).join('\n')
-    + '\nFINAL_TRANSPORT_OK=' + Number(finalResponse?.success === true) + '\n' + verdict.detail;
-  const summary = ok ? '猫猫及全部组件数据已卸载'
-    : operationBlocked ? '卸载失败：设备操作锁检查未通过；请查看“状态与日志”'
-    : failedStage ? '卸载失败：' + failedStage + '失败' + (failedStageIndex === 1
-      ? '；核心已停止、组件仍在，可重试卸载' : '；请查看“状态与日志”')
-    : uploadRemains ? '卸载未完成：临时上传包清理失败，请重试卸载。详情见“状态与日志”'
-    : verdict.code === 'residual' ? '卸载失败：仍有猫猫残留；残留项见“状态与日志”'
-    : '卸载失败：无法读取最终状态；请检查设备连接后重试';
-  const result = {...verdict, ok, code:operationBlocked ? 'operation_busy' : failedStage ? 'stage_failed' : verdict.code, summary, details};
-  lastInstallDiagnostic = {...result, diagnostics};
-  return result;
-}
-
-// @f50-section:start install_lease
-async function recoverF50IdleLease(forUninstall, totalStages, diagnostics) {
-  const op = activeCriticalOperation;
-  if (!op || op.leaseOwned || op.uncertain || op.token.cancelled || op.requests) return null;
-  if (forUninstall) operationStage('检查并恢复闲置操作锁', 0, totalStages);
-  let response;
-  try {
-    const script = buildF50EmergencyScript('', true, true, forUninstall);
-    response = f50ShellReply(await hostRunShellWithRoot.call(globalThis, script, 120000));
-  } catch (error) { throw f50UnknownCompletion(op, error?.message || String(error)); }
-  const content = String(response?.content || '');
-  diagnostics?.push({ stage: '恢复闲置操作锁', transportOk: response?.success === true,
-    detail: f50Diagnostic(content || 'F50_RECOVERY_STATE=check_unconfirmed').details });
-  if (!response?.success || !/^F50_LEASE_RELEASED=1$/m.test(content)) return { released: false, content };
-  if (op !== activeCriticalOperation || op.token.cancelled) throw operationCancelled();
-  op.leasePromise = null;
-  deviceTaskUncertain = false;
-  return { released: true };
-}
-
-// @f50-section:end install_lease
-async function f50Command(action, timeout = 60000, args = []) {
-  if (!(await ensureCompatBackend())) return { success: false, content: 'F50_BACKEND_REQUIRED' };
-  if (/^(?:stop|recover|restart)$/.test(action) && !(await ensureOriginalSubscriptionService())) {
-    return { success: false, content: 'F50_ERROR=tun_rule_cleanup_patch_failed' };
-  }
-  return runShellWithRoot('sh ' + [CLASH_SERVICE, action, ...args].map(shellQuote).join(' '), timeout);
-}
-let f50PackageInput = null;
-function buildF50ZashboardValidationFunction() { return `
-f50_validate_zashboard() {
-  ui_dir=$1
-  [ -s "$ui_dir/index.html" ] || { echo F50_PANEL_CODE=missing_index; return 1; }
-  grep -Eiq '<title>[[:space:]]*zashboard[[:space:]]*</title>' "$ui_dir/index.html" || { echo F50_PANEL_CODE=wrong_identity; return 1; }
-  scripts=$(tr "\\047" '"' < "$ui_dir/index.html" | grep -Eo '<script[^>]*src="[^"]+"' | sed 's/.*src="//;s/"$//')
-  [ -n "$scripts" ] || { echo F50_PANEL_CODE=missing_main_asset; return 1; }
-  for asset in $scripts; do
-    case "$asset" in https://*|http://*) continue ;; esac
-    asset=\${asset%%[?#]*}; asset=\${asset#./}; asset=\${asset#/}
-    [ -s "$ui_dir/$asset" ] || { echo F50_PANEL_CODE=missing_main_asset; return 1; }
-  done
-  echo F50_PANEL_VALIDATED=1
-}
-`; }
-function buildF50MaintenanceFunctions(operation = 'all', stagedPatch) {
-  const base = buildF50ShellBase;
-  const core = [base, () => buildF50ProcessHelpers(operation !== 'install'), buildF50NetworkHelpers];
-  const compat = () => buildF50NetworkCompatHelpers(operation === 'all');
-  const start = () => buildF50StartHelpers(stagedPatch);
-  const inspect = [...core, buildF50InspectHelpers];
-  const cleanup = [...inspect, buildF50CleanupHelpers];
-  const artifacts = [...core, buildF50ArtifactHelpers];
-  const sections = {
-    inspect, cleanup,
-    start: [base, buildF50PanelHelpers, compat, start],
-    install: [...cleanup, buildF50PanelHelpers, compat, start, buildF50InstallHelpers],
-    final: [...artifacts, buildF50FinalProbeHelpers],
-    remove: [...artifacts, buildF50RemovalHelpers],
-    all: [...core, compat, buildF50InspectHelpers, buildF50CleanupHelpers, buildF50ArtifactHelpers,
-      buildF50InstallHelpers, buildF50RemovalHelpers, buildF50FinalProbeHelpers, buildF50PanelHelpers, start],
-  }[operation];
-  if (!Array.isArray(sections)) throw new Error('invalid_maintenance_operation');
-  return sections.map((build) => {
-    const script = build();
-    // 安装命令经过多层 shell 引用。只压缩固定脚本段，保留 Service 迁移匹配的原文。
-    return operation === 'install' && build !== start
-      ? script.replace(/^ +/gm, '').replace(/^# [^\n]*\n/gm, '') : script;
-  }).join('\n');
-}
-function buildF50ShellBase() { return `# Shared bootstrap maintenance: no installed helper is required.
-F50_ROOT=\${F50_ROOT:-/data/clash}
-F50_PROC=\${F50_PROC:-/proc}
-F50_SYSNET=\${F50_SYSNET:-/sys/class/net}
-F50_DATA=\${F50_ROOT%/*}
-F50_BOOT=\${F50_BOOT:-/sdcard/ufi_tools_boot.sh}
-F50_TASK=\${KANO_TPROXY_TASK:-}
-umask 077
-f50_limit() {
-  f50_seconds=$1; shift
-  # Some Android timeout builds accept -k but return zero on child failure.
-  f50_probe=0
-  timeout -k 2 1 sh -c 'exit 9' >/dev/null 2>&1 || f50_probe=$?
-  if [ "$f50_probe" = 9 ]; then
-    timeout -k 2 "$f50_seconds" "$@"
-  else
-    "$@" & f50_child=$!
-    (
-      # The timer can still have this shell's TERM handler before exec.
-      trap 'kill -KILL "$!"; wait "$!"; exit 0' TERM
-      sleep "$f50_seconds" & wait "$!" || exit 1
-      kill -TERM "$f50_child" || exit 1
-      sleep 2 & wait "$!" || exit 1
-      kill -KILL "$f50_child"
-    ) >/dev/null 2>&1 & f50_guard=$!
-    f50_rc=0
-    wait "$f50_child" || f50_rc=$?
-    kill "$f50_guard" 2>/dev/null || :
-    wait "$f50_guard" 2>/dev/null || :
-    case "$f50_rc" in 143) return 124 ;; esac
-    return "$f50_rc"
-  fi
-}
-${buildF50RedactFunction()}
-`; }
-function buildF50ProcessHelpers(includeInstallLock = true) { return `f50_stat() {
-  F50_STAT_START=; F50_STAT_PARENT=; F50_STAT_STATE=
-  { IFS= read -r ps_stat < "$F50_PROC/$1/stat"; } 2>/dev/null || return 1
-  ps_stat=\${ps_stat##*) }
-  set -f; set -- $ps_stat; set +f
-  [ "$#" -ge 20 ] || return 1
-  F50_STAT_STATE=$1; F50_STAT_PARENT=$2
-  shift 19; F50_STAT_START=$1
-  case "$F50_STAT_START:$F50_STAT_PARENT" in *[!0-9:]*) return 1 ;; esac
-}
-f50_owned_exe() {
-  case "$1" in
-    "$F50_ROOT"/*|"$F50_ROOT".rollback-*/*|"$F50_ROOT".rollback.*/*|"$F50_ROOT".stage-*/*|"$F50_ROOT".stage.*/*|"$F50_ROOT".before_install.*/*|"$F50_ROOT".before_repair.*/*|"$F50_ROOT".failed_repair.*/*|"$F50_DATA"/kano_tproxy_tools/*|"$F50_DATA"/kano_yq_runtime/*) return 0 ;;
-  esac
-  return 1
-}
-f50_scan() {
-  # Only candidate comm values incur readlink/tr. Ancestors and read-only probes are excluded.
-  [ -r "$F50_PROC" ] && [ -x "$F50_PROC" ] || { echo F50_CLEAN_ERROR=process_table_unreadable; return 1; }
-  ps_out=$1; ps_graph="$ps_out.graph"; ps_protected=" 1 $$ "
-  ps_parent=$$
-  while f50_stat "$ps_parent"; do
-    ps_parent=$F50_STAT_PARENT
-    case "$ps_parent" in ''|0|1) break ;; esac
-    case "$ps_protected" in *" $ps_parent "*) break ;; esac
-    ps_protected="$ps_protected$ps_parent "
-  done
-  : > "$ps_graph" || return 1
-  for ps_dir in "$F50_PROC"/[0-9]*; do
-    ps_pid=\${ps_dir##*/}; ps_owned=0; ps_kind=child; ps_excluded=0
-    { IFS= read -r ps_name < "$ps_dir/comm"; } 2>/dev/null || continue
-    f50_stat "$ps_pid" || continue
-    case "$ps_protected" in *" $ps_pid "*) ps_excluded=1 ;; esac
-    case "$F50_STAT_STATE" in Z|X) ps_excluded=1 ;; esac
-    if [ "$ps_excluded" = 0 ]; then
-      case "$ps_name" in
-        ${F50_MANAGED_COMMS})
-          ps_exe=$(readlink "$ps_dir/exe" 2>/dev/null)
-          ps_exe=\${ps_exe% (deleted)}
-          if f50_owned_exe "$ps_exe"; then
-            ps_owned=1; ps_kind=binary
-            case "\${ps_exe##*/}" in Clash.Core|mihomo) ps_kind=core ;; esac
-          fi
-          case "\${ps_exe##*/}" in
-            clashctl*|kano-gist-sync|Clash.*|sh|bash|dash|mksh|toybox|busybox|inotifyd)
-              ps_args=$(tr '\\000' '\\n' < "$ps_dir/cmdline" 2>/dev/null)
-              ps_index=0; ps_script=0; ps_action=
-              while IFS= read -r ps_arg; do
-                if [ "$ps_kind" = core ]; then case "$ps_arg" in -t|--test) ps_kind=config_test ;; esac; fi
-                if [ "$ps_index" = 1 ]; then
-                  case "\${ps_exe##*/}" in clashctl*|kano-gist-sync) ps_action=$ps_arg ;; esac
-                fi
-                [ "$ps_script" = 2 ] && { ps_action=$ps_arg; ps_script=3; }
-                case "$ps_arg" in
-                  -c) break ;;
-                  */Scripts/Clash.Service|*/Scripts/Clash.GistSync|*/Scripts/Clash.Inotify|*/Scripts/Clash.KanoStart|*/Scripts/Clash.PolicyTools|*/Scripts/Clash.MacBypass)
-                    if f50_owned_exe "$ps_arg"; then ps_owned=1; ps_kind=service; ps_script=2; fi ;;
-                esac
-                ps_index=$((ps_index+1))
-              done <<EOF_F50_ARGS
-$ps_args
-EOF_F50_ARGS
-              case "$ps_action" in snapshot|status|version|--version|help|--help|profile|job|verify-clean|verify-stopped) ps_owned=0; ps_excluded=1 ;; esac
-              ;;
-          esac
-          if [ "$ps_owned:$ps_excluded" = 0:0 ]; then
-            case "\${ps_exe##*/}" in sh|ash|bash|dash|mksh|toybox|busybox|age|curl|wget|unzip|tar|gzip|xz|timeout|cp|mv|rm|awk|sed|tee|dd|base64)
-              ps_env=$(tr '\\000' '\\n' < "$ps_dir/environ" 2>/dev/null)
-              while IFS= read -r ps_var; do
-                case "$ps_var" in KANO_TPROXY_TASK=mm_*)
-                  ps_tag=\${ps_var#KANO_TPROXY_TASK=}
-                  [ "$ps_tag" = "$F50_TASK" ] || { ps_owned=1; ps_kind=worker; }
-                  break ;;
-                esac
-              done <<EOF_F50_ENV
-$ps_env
-EOF_F50_ENV
-              ;;
-            esac
-          fi
-          ;;
-      esac
-    fi
-    printf '%s %s %s %s %s %s\\n' "$ps_pid" "$F50_STAT_PARENT" "$F50_STAT_START" "$ps_owned" "$ps_excluded" "$ps_kind" >> "$ps_graph"
-  done
-  awk '{par[$1]=$2; start[$1]=$3; own[$1]=$4; skip[$1]=$5; kind[$1]=$6}
-    END{ do {changed=0; for(p in par) if(!skip[p]&&!own[p]&&own[par[p]]&&!skip[par[p]]){own[p]=1;changed=1}}while(changed);
-      for(p in par)if(own[p]&&!skip[p])print p,start[p],kind[p] }' "$ps_graph" > "$ps_out"
-  ps_rc=$?; rm -f "$ps_graph"; return "$ps_rc"
-}
-f50_same_process() {
-  f50_stat "$1" || return 1
-  [ "$F50_STAT_START" = "$2" ] || return 1
-  case "$F50_STAT_STATE" in Z|X) return 1 ;; esac
-}
-${includeInstallLock ? `f50_install_lock_block() {
-  f50_install_lock_reason=$1
-  printf 'F50_INSTALL_LOCK_REASON=%s\\n' "$1"
-  [ -z "$f50_install_lock_pid" ] || printf 'F50_INSTALL_LOCK_PID=%s\\n' "$f50_install_lock_pid"
-  return 1
-}
-f50_install_lock_idle() {
-  install_lock="$F50_DATA/clash.install.lock.d"
-  f50_install_lock_pid=
-  [ -e "$install_lock" ] || [ -L "$install_lock" ] || return 0
-  [ -d "$install_lock" ] && [ ! -L "$install_lock" ] || { f50_install_lock_block unsafe_lock_path; return 1; }
-  install_pid=; install_start=; install_extra=
-  if [ -f "$install_lock/pid" ] && [ ! -L "$install_lock/pid" ]; then read -r install_pid install_start install_extra < "$install_lock/pid"; fi
-  case "$install_pid" in ''|0|*[!0-9]*) install_pid=;; *) f50_install_lock_pid="$install_pid";; esac
-  if [ -n "$install_pid" ]; then
-    [ -z "$install_extra" ] || { f50_install_lock_block invalid_lock_record; return 1; }
-    [ -r "$F50_PROC" ] && [ -x "$F50_PROC" ] || { f50_install_lock_block process_table_unreadable; return 1; }
-    if [ -d "$F50_PROC/$install_pid" ]; then
-      # 旧格式只有 pid，无法判断是否被复用，保守视为进行中。
-      [ -n "$install_start" ] || { f50_install_lock_block legacy_lock_record; return 1; }
-      if f50_stat "$install_pid" && [ "$F50_STAT_START" = "$install_start" ]; then f50_install_lock_block installer_running; return 1; fi
-    fi
-  fi
-  # 安装器先建锁目录再写 pid；任务仍存活时不能回收这个初始化中的锁。
-  if [ -z "$install_pid" ]; then
-    for install_task in "\${F50_TASK_DIR:-/dev/kano_tproxy_tasks}"/*; do
-      [ -f "$install_task" ] && [ ! -L "$install_task" ] || continue
-      case "$install_task" in *.output|*.receipt) continue ;; esac
-      read -r install_format install_tag install_request install_worker install_worker_start install_manager install_manager_start install_state install_rc install_extra < "$install_task" || continue
-      [ "$install_format" = F50_TASK_V2 ] && [ "$install_state" = running ] || continue
-      [ "$install_worker" != "$$" ] || continue
-      for install_identity in "$install_worker:$install_worker_start" "$install_manager:$install_manager_start"; do
-        install_process=\${install_identity%:*}; install_process_start=\${install_identity#*:}
-        case "$install_identity" in *[!0-9:]*|:*|*:) f50_install_lock_block invalid_lock_record; return 1 ;; esac
-        if [ -d "$F50_PROC/$install_process" ]; then
-          f50_stat "$install_process" || { f50_install_lock_block process_table_unreadable; return 1; }
-          if [ "$F50_STAT_START" = "$install_process_start" ]; then
-            case "$F50_STAT_STATE" in Z|X) ;; *) f50_install_lock_pid=$install_process; f50_install_lock_block installer_running; return 1 ;; esac
-          fi
-        fi
-      done
-    done
-  fi
-  for install_entry in "$install_lock"/* "$install_lock"/.[!.]* "$install_lock"/..?*; do
-    [ -e "$install_entry" ] || [ -L "$install_entry" ] || continue
-    [ "$install_entry" = "$install_lock/pid" ] || [ "\${1:-}" = clear ] || { f50_install_lock_block extra_lock_entry; return 1; }
-  done
-  if [ "\${1:-}" = clear ]; then
-    rm -rf "$install_lock" || { f50_install_lock_block lock_not_removable; return 1; }
-  else
-    rm -f "$install_lock/pid" 2>/dev/null
-    rmdir "$install_lock" 2>/dev/null || { f50_install_lock_block lock_not_removable; return 1; }
-  fi
-  return 0
-}
-` : ''}f50_stop_recorded() {
-  ps_list=$1
-  [ -s "$ps_list" ] || { echo PROCESSES_STOPPED; return 0; }
-  while read -r ps_pid ps_start ps_kind; do
-    f50_same_process "$ps_pid" "$ps_start" && kill -TERM "$ps_pid" 2>/dev/null
-  done < "$ps_list"
-  sleep 1
-  ps_killed=0
-  while read -r ps_pid ps_start ps_kind; do
-    if f50_same_process "$ps_pid" "$ps_start"; then
-      kill -KILL "$ps_pid" 2>/dev/null; ps_killed=1
-    fi
-  done < "$ps_list"
-  [ "$ps_killed" = 0 ] || sleep 1
-  ps_remaining=0
-  while read -r ps_pid ps_start ps_kind; do
-    if f50_same_process "$ps_pid" "$ps_start"; then
-      printf 'PROCESS_REMAINS=%s\\n' "$ps_pid"; ps_remaining=1
-    fi
-  done < "$ps_list"
-  [ "$ps_remaining" = 0 ] || return 1
-  echo PROCESSES_STOPPED
-}
-`; }
 function buildF50NetworkHelpers() { return `${buildF50TableProbe()}f50_save() {
   fw_ipt=$1; fw_out=$2; fw_save="\${fw_ipt}-save"
   if command -v "$fw_save" >/dev/null 2>&1; then
@@ -2012,7 +1700,6 @@ f50_execute_plan() {
   [ "$plan_bad" = 0 ]
 }
 `; }
-// @f50-section:start network_blocks
 // @f50-section:start network_compat
 function buildF50NetworkCompatHelpers() {
   const includeFullDns = arguments[0] !== false;
@@ -2052,6 +1739,54 @@ f50_drop_detached_tun_rules() {
 }
 ${dnsCompat}`; }
 // @f50-section:end network_compat
+  const buildOwnedCoreFunctions = () => `
+CORE=${shellQuote(CLASH_CORE)}
+kano_is_owned_core() (
+  case "$1" in ''|*[!0-9]*) exit 1 ;; esac
+  exe="$(readlink "/proc/$1/exe" 2>/dev/null)"
+  case "$exe" in "$CORE"|"$CORE (deleted)") ;; *) exit 1 ;; esac
+  if [ "$2" != all ]; then
+    cmd="$(tr '\\0' ' ' < "/proc/$1/cmdline" 2>/dev/null)"
+    case " $cmd " in *" -t "*|*" --test "*) exit 1 ;; esac
+  fi
+)
+kano_core_pids() (
+  found=0
+  candidates="$(pidof Clash.Core 2>/dev/null) $(pidof mihomo 2>/dev/null)"
+  for pid in $candidates; do
+    if kano_is_owned_core "$pid" "$1"; then printf '%s\\n' "$pid"; found=1; fi
+  done
+  [ "$found" = 0 ] || exit 0
+  for p in /proc/[0-9]*; do
+    IFS= read -r name < "$p/comm" 2>/dev/null || continue
+    case "$name" in Clash.Core|mihomo) ;; *) continue ;; esac
+    pid="\${p##*/}"
+    kano_is_owned_core "$pid" "$1" && printf '%s\\n' "$pid"
+  done
+  exit 0
+)
+find_runtime_pid() {
+  kano_core_pids runtime | head -n 1
+}
+`;
+
+
+
+
+  const removePluginOwnedArtifactsCmd = () => `(
+  cleanup_rc=0
+  for lock in /dev/kano_boot_write.lock /dev/kano_clash_boot.lock /dev/kano_policy_apply.lock; do
+    [ -d "$lock" ] || continue
+    owner="$(cat "$lock/pid" 2>/dev/null)"
+    case "$owner" in
+      ''|*[!0-9]*) rm -rf "$lock" || cleanup_rc=1 ;;
+      *) if kill -0 "$owner" 2>/dev/null; then echo "UNINSTALL_LOCK_BUSY:$lock"; cleanup_rc=1
+         else rm -rf "$lock" || cleanup_rc=1; fi ;;
+    esac
+  done
+  [ "$cleanup_rc" -eq 0 ] || { echo KANO_ERROR_STAGE=uninstall_artifact_cleanup; echo KANO_ERROR_CODE=artifact_remains; }
+  exit "$cleanup_rc"
+)`;
 // @f50-section:start tun_compat
 function buildF50Tun6CompatFunctions() {
   const [major, minor, patch] = F50_MIPS_MIN_VERSION.split('.').map(Number);
@@ -2810,8 +2545,514 @@ elif f50_table_absent "$probe"; then echo F50_IPV6_NAT=0
 else echo F50_IPV6_NAT=unknown; fi`; }
 // @f50-section:end table_probe
 // @f50-section:end ipv6_dns_compat
-// @f50-section:end network_blocks
-// @f50-section:start inspect_helpers
+  const gistBootBlockCmd = (snapshot = '') => `awk -v saved=${shellQuote(snapshot)} '
+    function insert( line, rc) {
+      while ((rc = (getline line < saved)) > 0) print line
+      close(saved)
+      if (rc < 0) exit 1
+    }
+    { key=$0; sub(/\\r$/, "", key) }
+    saved != "" && NR == 1 {
+      if (key ~ /^#!/) { print; insert(); next }
+      insert()
+    }
+    key == "# KANO_GIST_SYNC_BEGIN" {
+      if (seen++) { bad=1; exit 1 }
+      inside=1
+      if (saved != "") next
+    }
+    saved == "" && inside { print }
+    key == "# KANO_GIST_SYNC_END" {
+      if (!inside) { bad=1; exit 1 }
+      inside=0
+      next
+    }
+    saved != "" && !inside { print }
+    END {
+      if (inside || bad) exit 1
+      if (saved != "" && NR == 0) insert()
+    }' "$BOOT_SOURCE"`;
+
+  const removeBootLinesCmd = ({ enable = false, removeGist = false, restoreGistFrom = '' } = {}) => `
+        (
+          set -e
+          BOOT_LOCK=/dev/kano_boot_write.lock
+          if ! mkdir "$BOOT_LOCK" 2>/dev/null; then
+            mkdir "$BOOT_LOCK/recover" 2>/dev/null || { echo BOOT_WRITE_BUSY; exit 1; }
+            owner=$(cat "$BOOT_LOCK/pid" 2>/dev/null || true)
+            case "$owner" in
+              ''|*[!0-9]*)
+                sleep 1
+                owner=$(cat "$BOOT_LOCK/pid" 2>/dev/null || true)
+                case "$owner" in ''|*[!0-9]*) ;; *) rmdir "$BOOT_LOCK/recover"; echo BOOT_WRITE_BUSY; exit 1 ;; esac
+                rm -f "$BOOT_LOCK/pid"
+                rmdir "$BOOT_LOCK/recover"; rmdir "$BOOT_LOCK" 2>/dev/null || { echo BOOT_WRITE_BUSY; exit 1; } ;;
+              *)
+                if kill -0 "$owner" 2>/dev/null; then
+                  rmdir "$BOOT_LOCK/recover"
+                  echo BOOT_WRITE_BUSY; exit 1
+                fi
+                rm -f "$BOOT_LOCK/pid"
+                rmdir "$BOOT_LOCK/recover"
+                rmdir "$BOOT_LOCK" || exit 1
+                ;;
+            esac
+            mkdir "$BOOT_LOCK" 2>/dev/null || { echo BOOT_WRITE_BUSY; exit 1; }
+          fi
+          printf '%s\\n' "$$" > "$BOOT_LOCK/pid" || exit 1
+          BOOT_TMP=${shellQuote(`${BOOT_FILE}.kano`)}.$$
+          trap 'rm -f "$BOOT_TMP" "$BOOT_LOCK/pid"; rmdir "$BOOT_LOCK"' EXIT
+          trap 'exit 1' HUP INT TERM
+          BOOT_SOURCE=${shellQuote(BOOT_FILE)}
+          ${restoreGistFrom ? '[ ! -L "$BOOT_SOURCE" ] || exit 1\n          ' : ''}[ -f "$BOOT_SOURCE" ] || BOOT_SOURCE=/dev/null
+          ${restoreGistFrom ? `${gistBootBlockCmd(restoreGistFrom)} > "$BOOT_TMP" || exit 1
+          if cmp -s "$BOOT_SOURCE" "$BOOT_TMP"; then exit 0; fi` : `awk \
+            -v remove_gist=${removeGist ? 1 : 0} \
+            -v async=${shellQuote(BOOT_ASYNC_LINE)} \
+            -v cleanup=${shellQuote(BOOT_CLEANUP_LINE)} \
+            -v runtime=${shellQuote(LEGACY_BOOT_SERVICE_LINE)} \
+            -v service=${shellQuote(BOOT_SERVICE_LINE)} \
+            -v legacy_wrapper=${shellQuote(LEGACY_BOOT_FIX_WRAPPER_LINE)} \
+            -v legacy_inotify=${shellQuote(LEGACY_BOOT_INOTIFY_LINE)} \
+            -v inotify=${shellQuote(BOOT_INOTIFY_LINE)} \
+            -v legacy_policy=${shellQuote(LEGACY_BOOT_POLICY_TOOLS_LINE)} \
+            -v policy=${shellQuote(BOOT_POLICY_TOOLS_LINE)} \
+            -v mac=${shellQuote(LEGACY_BOOT_MAC_BYPASS_LINE)} \
+            '{ sub(/\\r$/, ""); line=$0; gsub(/^[ \t]+|[ \t]+$/, "", line);
+               if(remove_gist && line == "# KANO_GIST_SYNC_BEGIN") { if(gist) exit 1; gist=1; next }
+               if(remove_gist && line == "# KANO_GIST_SYNC_END") { if(!gist) exit 1; gist=0; next }
+               if(remove_gist && gist) next;
+               if(line != "/data/clash/Scripts/Clash.Service start" && line != async && line != cleanup && line != runtime && line != service && line != legacy_wrapper && line != legacy_inotify && line != inotify && line != legacy_policy && line != policy && line != mac) print }
+             END { if(remove_gist && gist) exit 1 }' \
+           "$BOOT_SOURCE" > "$BOOT_TMP" || exit 1`}
+          ${enable ? `printf '%s\\n' ${shellQuote(BOOT_ASYNC_LINE)} >> "$BOOT_TMP" || exit 1` : ''}
+          sh -n "$BOOT_TMP" || exit 1
+          mv "$BOOT_TMP" ${shellQuote(BOOT_FILE)} || exit 1
+        ) || exit $?
+        `;
+
+  // 策略脚本仍保留为高级功能，但不再成为基础开机自启的必需项。
+
+
+  const syncSafePolicyFilesCmd = () => `
+        mkdir -p ${shellQuote(CLASH_POLICY_DIR)} ${shellQuote(CLASH_SAFE_POLICY_DIR)} || exit 1
+        sync_policy_file() {
+          src="$1"; dst="$2"; staged="$dst.kano_sync.$$"
+          [ ! -L "$src" ] && [ ! -L "$dst" ] || return 1
+          [ -f "$src" ] || printf '# empty\\n' > "$src" || return 1
+          if ! cp "$src" "$staged" || ! chmod 600 "$staged" || ! mv -f "$staged" "$dst"; then
+            rm -f "$staged"; echo F50_ERROR=policy_copy_failed; return 1
+          fi
+          chmod 600 "$src" || return 1
+        }
+        sync_policy_file ${shellQuote(CLASH_REJECT_DOMAIN_FILE)} ${shellQuote(CLASH_SAFE_REJECT_DOMAIN_FILE)} || exit 1
+        sync_policy_file ${shellQuote(CLASH_DIRECT_DOMAIN_FILE)} ${shellQuote(CLASH_SAFE_DIRECT_DOMAIN_FILE)} || exit 1
+        sync_policy_file ${shellQuote(CLASH_DIRECT_IP_FILE)} ${shellQuote(CLASH_SAFE_DIRECT_IP_FILE)} || exit 1
+        sync_policy_file ${shellQuote(CLASH_PROXY_DOMAIN_FILE)} ${shellQuote(CLASH_SAFE_PROXY_DOMAIN_FILE)} || exit 1
+        `;
+
+
+  const prepareYqRuntimeCmd = () => `
+        KANO_YQ_RUNTIME=/data/kano_yq_runtime
+        KANO_YQ_TMP="$KANO_YQ_RUNTIME/tmp"
+        KANO_YQ_HOME="$KANO_YQ_RUNTIME/home"
+        mkdir -p "$KANO_YQ_TMP" "$KANO_YQ_HOME" || {
+          echo "YQ_RUNTIME_PREPARE_FAILED: cannot create $KANO_YQ_RUNTIME"
+          exit 1
+        }
+        chmod 700 "$KANO_YQ_RUNTIME" "$KANO_YQ_TMP" "$KANO_YQ_HOME" 2>/dev/null || true
+        export TMPDIR="$KANO_YQ_TMP"
+        export TMP="$KANO_YQ_TMP"
+        export TEMP="$KANO_YQ_TMP"
+        export HOME="$KANO_YQ_HOME"
+        export XDG_CONFIG_HOME="$KANO_YQ_HOME"
+        `;
+
+  const pruneKanoBackupsCmd = (keep = 8) => `
+        prune_kano_backup_series() {
+          base="$1"
+          max_keep="$2"
+          count=0
+          ls -1t "\${base}".before_* 2>/dev/null | while IFS= read -r stale; do
+            case "$stale" in *.source|*.source.absent) continue ;; esac
+            count=$((count + 1))
+            [ "$count" -le "$max_keep" ] || rm -f "$stale" "$stale.source" "$stale.source.absent" 2>/dev/null || true
+          done
+        }
+        prune_kano_backup_series ${shellQuote(CLASH_CONFIG)} ${shellQuote(String(keep))}
+        prune_kano_backup_series ${shellQuote(CLASH_TEMPLATE)} ${shellQuote(String(keep))}
+        prune_kano_backup_series ${shellQuote(CLASH_TEMPLATE_BASE)} ${shellQuote(String(keep))}
+        `;
+
+  const addBootLinesCmd = () => `
+        [ -x ${shellQuote(CLASH_SERVICE)} ] && grep -qxF ${shellQuote(`# KANO_SERVICE_WRAPPER_VERSION=${CLASH_SERVICE_WRAPPER_VERSION}`)} ${shellQuote(CLASH_SERVICE)} || exit 1
+        ${removeBootLinesCmd({ enable: true })}
+        `;
+  const parseKeyValueOutput = (content = '') => {
+    const values = {};
+    String(content || '').split(/\r?\n/).forEach((line) => {
+      const separator = line.indexOf('=');
+      if (separator <= 0) return;
+      values[line.slice(0, separator).trim()] = line.slice(separator + 1).trim();
+    });
+    return values;
+  };
+
+
+  const ensureServiceWrapper = async () => { const ok=await ensureCompatBackend(); return {success:ok,content:ok?'F50_CONTROLLER='+F50_COMPAT_VERSION:'F50_BACKEND_REQUIRED'}; };
+
+  const parseRuntimePreflightResult = (result = {}) => {
+    const values = parseKeyValueOutput(result.content || '');
+    const state = ['not_installed', 'damaged', 'installed_stopped', 'running_api_unavailable', 'healthy']
+      .includes(values.PREFLIGHT_STATE)
+      ? values.PREFLIGHT_STATE
+      : 'damaged';
+    return {
+      state,
+      corePid: values.CORE_PID || '',
+      message: values.MESSAGE || '',
+    };
+  };
+
+  const classifyMihomoApiError = ({ corePid = '', curlStatus = 0, statusCode = 0, responseText = '' } = {}) => {
+    if (!String(corePid || '').trim()) return { errorType: 'core_not_running', message: '核心未运行' };
+    if (statusCode == 401 || statusCode == 403) return { errorType: 'auth_failed', message: `控制 API 鉴权失败（HTTP ${statusCode}）` };
+    if (Number(curlStatus) == 7) return { errorType: 'connection_refused', message: '控制 API 拒绝连接' };
+    if (Number(curlStatus) == 28) return { errorType: 'timeout', message: '控制 API 连接超时' };
+    if (statusCode >= 400) return { errorType: 'http_error', message: `控制 API 返回 HTTP ${statusCode}` };
+    const lower = String(responseText || '').toLowerCase();
+    if (lower.includes('connection refused')) return { errorType: 'connection_refused', message: '控制 API 拒绝连接' };
+    if (lower.includes('timed out') || lower.includes('timeout')) return { errorType: 'timeout', message: '控制 API 连接超时' };
+    return { errorType: 'unavailable', message: '控制 API 不可用' };
+  };
+
+  const deriveRuntimeState = (preflight = {}, apiResult = null) => {
+    if (preflight.state == 'not_installed' || preflight.state == 'damaged') return preflight.state;
+    if (!preflight.corePid) return 'installed_stopped';
+    return apiResult && apiResult.success ? 'healthy' : 'running_api_unavailable';
+  };
+
+  const runtimePreflight = async ({ freshController = true, run = runShellWithRoot } = {}) => {
+    // Basic preflight must stay non-invasive. In particular, never run `Clash.Core -t`
+    // from page/status refresh: on some F50 builds a slow config-test process can outlive
+    // the UFI root-shell request and then be mistaken for the real proxy core.
+    const shellResult = await run(`
+      set +e
+      SERVICE=${shellQuote(CLASH_SERVICE)}
+      CORE=${shellQuote(CLASH_CORE)}
+      CONFIG=${shellQuote(CLASH_CONFIG)}
+      [ -e "$SERVICE" ] || {
+        echo "PREFLIGHT_STATE=not_installed"
+        echo "CORE_PID="
+        echo "MESSAGE=未找到 Clash.Service"
+        exit 0
+      }
+      if [ ! -x "$CORE" ] || [ ! -s "$CONFIG" ]; then
+        echo "PREFLIGHT_STATE=damaged"
+        echo "CORE_PID="
+        echo "MESSAGE=Core 缺失或无执行权限，或配置文件缺失"
+        exit 0
+      fi
+
+      ${buildOwnedCoreFunctions()}
+      pid="$(find_runtime_pid)"
+      state=installed_stopped
+      [ -z "$pid" ] || state=running_api_unavailable
+      echo "PREFLIGHT_STATE=$state"
+      echo "CORE_PID=$pid"
+      echo "MESSAGE=基础文件已就绪；未执行配置有效性测试"
+      exit 0
+    `, 15 * 1000);
+    const preflight = parseRuntimePreflightResult(shellResult);
+    if (preflight.state != 'running_api_unavailable') return preflight;
+    const controllerInfo = await buildControllerInfo({ fresh: freshController });
+    const api = await callMihomoApi('/version', 'GET', null, controllerInfo, 3, { corePid: preflight.corePid });
+    return { ...preflight, state: deriveRuntimeState(preflight, api), api };
+  };
+
+  const parseBootIntegrationResult = (result = {}) => {
+    const values = parseKeyValueOutput(result.content || '');
+    const rawState = String(values.BOOT_STATE || '').trim();
+    const state = ['disabled', 'direct', 'managed', 'manager_damaged', 'incomplete'].includes(rawState)
+      ? rawState
+      : 'unknown';
+    return {
+      state,
+      rawState,
+      enabled: state != 'disabled' && state != 'unknown',
+      managerVersion: values.MANAGER_VERSION || '',
+      formatCurrent: values.BOOT_FORMAT_CURRENT == '1',
+      message: values.BOOT_MESSAGE || (state == 'unknown' && rawState ? `检测到未识别的自启状态：${rawState}` : ''),
+      content: String(result.content || ''),
+    };
+  };
+
+  const inspectBootIntegration = async (run = runShellWithRoot) => {
+    const result = await run(`
+      BOOT=${shellQuote(BOOT_FILE)}
+      if [ ! -f "$BOOT" ]; then
+        echo "BOOT_STATE=disabled"
+        echo "BOOT_MESSAGE=猫猫未写入开机启动命令"
+        exit 0
+      fi
+      if grep -qxF ${shellQuote(BOOT_ASYNC_LINE)} "$BOOT"; then
+        if sh -n "$BOOT" && [ -x ${shellQuote(CLASH_SERVICE)} ] &&
+            grep -qxF ${shellQuote(`# KANO_SERVICE_WRAPPER_VERSION=${CLASH_SERVICE_WRAPPER_VERSION}`)} ${shellQuote(CLASH_SERVICE)} &&
+            sh -n ${shellQuote(CLASH_SERVICE)} && [ -x ${shellQuote(CLASH_POLICY_SCRIPT)} ] &&
+            [ -r ${shellQuote(`${CLASH_DIR}/Scripts/Clash.Inotify`)} ]; then
+          echo "BOOT_STATE=direct"
+          echo "BOOT_FORMAT_CURRENT=1"
+          echo "BOOT_MESSAGE=原生后台自启；启动结果见日志 kano_policy_boot.log"
+        else
+          echo "BOOT_STATE=incomplete"
+          echo "BOOT_MESSAGE=自启组件缺失或脚本校验失败，请修复"
+        fi
+        exit 0
+      fi
+      if grep -qxF ${shellQuote(BOOT_SERVICE_LINE)} "$BOOT"; then
+        if ! grep -qxF ${shellQuote(BOOT_POLICY_TOOLS_LINE)} "$BOOT" ||
+            ! { grep -qxF ${shellQuote(BOOT_INOTIFY_LINE)} "$BOOT" || grep -qxF ${shellQuote(LEGACY_BOOT_INOTIFY_LINE)} "$BOOT"; }; then
+          echo "BOOT_STATE=incomplete"
+          echo "BOOT_MESSAGE=旧版自启项不完整，请修复"
+          exit 0
+        fi
+        echo "BOOT_STATE=direct"
+        echo "BOOT_MESSAGE=UFI 原生开机启动（Clash.Service start）"
+        exit 0
+      fi
+      if grep -qxF ${shellQuote(LEGACY_BOOT_SERVICE_LINE)} "$BOOT" || grep -qxF ${shellQuote(LEGACY_BOOT_FIX_WRAPPER_LINE)} "$BOOT"; then
+        echo "BOOT_STATE=managed"
+        echo "BOOT_MESSAGE=检测到旧版接管式自启；下次重新开启自启时会自动恢复为 UFI 原生方式"
+        exit 0
+      fi
+      echo "BOOT_STATE=disabled"
+      echo "BOOT_MESSAGE=猫猫未写入开机启动命令"
+    `, 10 * 1000);
+    if (!result.success || !/(^|\n)BOOT_STATE=/.test(String(result.content || ''))) {
+      throw new Error('无法读取开机自启状态；请重试');
+    }
+    return parseBootIntegrationResult(result);
+  };
+
+
+  // @f50-section:start download_archive
+  const downloadCoreArchive = async () => {
+    // Keep the device download independent of the host request window.
+    const sources = [CLASH_PACKAGE_PRIMARY_URL, CLASH_PACKAGE_URL, CLASH_PACKAGE_REPO_URL].filter(Boolean);
+    const errors = [];
+    for (const packageUrl of sources) {
+      const mirror = sources.indexOf(packageUrl) + 1;
+      const part = DOWNLOAD_ZIP + '.new.mirror' + mirror;
+      const stage = '下载并校验组件包：来源 ' + mirror + '/' + sources.length;
+      operationStage(stage);
+      const result = await runShellWithRoot(`
+        set +e
+        ZIP=${shellQuote(DOWNLOAD_ZIP)}
+        LOG=${shellQuote(DOWNLOAD_LOG)}
+        ${getCurlBinCmd()}
+        command -v unzip >/dev/null 2>&1 || { echo "ARCHIVE_VERIFY_FAILED=unzip_missing"; exit 1; }
+        ${dataSpaceGuardCmd('echo "ARCHIVE_SPACE_LOW=$kano_data_avail_kb"; exit 1')}
+        printf 'TRY_PACKAGE_URL=%s\\n' ${shellQuote(packageUrl)} > "$LOG" || exit 1
+        (
+        umask 077
+        NEW=${shellQuote(part)}
+        url=${shellQuote(packageUrl)}
+        trap 'worker_rc=$?; rm -f "$NEW.headers"; if [ "$worker_rc" -ne 0 ]; then echo "ARCHIVE_WORKER_FAILED=$worker_rc"; fi' EXIT
+        trap '' HUP
+        # 只续传同源且有校验标识的文件。重定向时只读取最终响应头。
+        for attempt in 1 2 3 4; do
+          set --
+          if [ -s "$NEW" ] && [ "$(sed -n '1p' "$NEW.resume" 2>/dev/null)" = "$url" ]; then
+            validator=$(sed -n '2p' "$NEW.resume")
+            [ -z "$validator" ] || set -- -C - -H "If-Range: $validator"
+          fi
+          if [ "$#" = 0 ]; then rm -f "$NEW" "$NEW.resume" || exit 1; fi
+          echo "ARCHIVE_ATTEMPT=$attempt"
+          "$CURL_BIN" -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 90 --retry 0 \
+            -D "$NEW.headers" "$@" "$url" -o "$NEW"
+          download_rc=$?
+          if [ "$download_rc" = 0 ]; then
+            if [ -s "$NEW" ] && unzip -t "$NEW" >/dev/null 2>&1; then break; fi
+            rm -f "$NEW" "$NEW.resume"
+            [ "$#" != 0 ] && [ "$attempt" != 4 ] && continue
+            echo ARCHIVE_VERIFY_FAILED=zip; exit 1
+          fi
+          echo "ARCHIVE_DOWNLOAD_FAILED=$download_rc"
+          case "$download_rc" in
+            33|36) rm -f "$NEW" "$NEW.resume" ;;
+            22) status=$(awk '/^HTTP\\//{code=$2} END{print code}' "$NEW.headers")
+                case "$status" in
+                  416) [ "$#" != 0 ] || exit 1; rm -f "$NEW" "$NEW.resume" ;;
+                  408|429|5??) : ;;
+                  *) exit 1 ;;
+                esac ;;
+            5|6|7|16|18|28|35|52|55|56|92)
+              if [ -s "$NEW" ] && [ "$#" = 0 ]; then
+                validator=$(tr -d '\\r' < "$NEW.headers" | awk '
+                  /^HTTP\\// {etag=modified=""}
+                  tolower($1)=="etag:" && $2~/^".*"$/ {etag=$2}
+                  tolower($1)=="last-modified:" {sub(/^[^ ]+ +/,"");modified=$0}
+                  END {print etag!=""?etag:modified}')
+                if [ -n "$validator" ]; then printf '%s\\n%s\\n' "$url" "$validator" > "$NEW.resume"
+                else rm -f "$NEW"; fi
+              fi ;;
+            *) exit 1 ;;
+          esac
+          [ "$attempt" != 4 ] || exit 1
+          sleep $((attempt * 4))
+        done
+        size=$(wc -c < "$NEW") || exit 1
+        # v7.3.4 FINAL: do not reject an otherwise valid ZIP by exact internal path names here.
+        # Package-root/component discovery happens after extraction, where nested/case-varied layouts can be normalized.
+        mv -f "$NEW" "$ZIP" || exit 1
+        # source 文件仅供人工排查（无程序读取方）；写失败不应作废已下载并通过校验的包。
+        printf '%s\n' ${shellQuote(packageUrl)} > ${shellQuote(DOWNLOAD_SOURCE_FILE)} || true
+        chmod 600 ${shellQuote(DOWNLOAD_SOURCE_FILE)} 2>/dev/null || true
+        printf 'ARCHIVE_SOURCE=%s\\n' ${shellQuote(packageUrl)}
+        echo "ARCHIVE_BYTES=$size"
+        rm -f "$NEW.headers" "$NEW.resume" 2>/dev/null || true
+        trap - EXIT
+        echo "ARCHIVE_READY=downloaded"
+        ) >>"$LOG" 2>&1 < /dev/null &
+        echo "ARCHIVE_DOWNLOAD_STARTED=1"
+      `, 10 * 1000);
+      let content = String(result.content || '');
+      if (result.deviceCompleted === false) return { ok: false, stage: 'lease', source: '', message: content, content };
+      if (result.success && /^ARCHIVE_DOWNLOAD_STARTED=1$/m.test(content)) {
+        let deadline = Date.now() + 900000, lastBytes = 0;
+        let finished = false;
+        while (Date.now() < deadline) {
+          if (activeCriticalOperation?.token.cancelled) throw operationCancelled();
+          const log = await hostRunShellWithRoot.call(globalThis, 'tail -n 100 ' + shellQuote(DOWNLOAD_LOG) +
+            ' || exit 1; part=' + shellQuote(part) + '; if [ -f "$part" ]; then echo "ARCHIVE_PROGRESS=$(wc -c < "$part")"; fi', 5000)
+            .then(f50ShellReply).catch(error => ({ success: false, content: error?.message || String(error) }));
+          content = String(log.content || '');
+          if (log.success && /^ARCHIVE_READY=downloaded$/m.test(content)) {
+            return { ok: true, stage: 'ready', source: packageUrl, message: '', content };
+          }
+          if (log.success && /^ARCHIVE_WORKER_FAILED=/m.test(content)) { finished = true; break; }
+          const bytes = Number(content.match(/^ARCHIVE_PROGRESS=\s*(\d+)$/m)?.[1] || 0);
+          if (log.success && bytes && bytes !== lastBytes) {
+            lastBytes = bytes;
+            deadline = Date.now() + 900000;
+            operationStage(stage + '，已下载 ' + (bytes / 1048576).toFixed(1) + ' MB');
+          }
+          // 64MB 级下载每秒轮询只增加 root 往返；2.5 秒粒度足够及时看到完成或失败。
+          await new Promise(resolve => setTimeout(resolve, 2500));
+        }
+        // An unconfirmed worker must retain its lease and block installation.
+        if (!finished) throw f50UnknownCompletion(activeCriticalOperation, content);
+      }
+      errors.push(`[${packageUrl}]\n${content || 'download failed'}`);
+    }
+    const content = errors.join('\n---\n');
+    return {
+      ok: false,
+      stage: /ARCHIVE_DOWNLOAD_FAILED/.test(content) ? 'download' : 'archive_verify',
+      source: '',
+      message: '所有组件包下载源均下载或校验失败',
+      content,
+    };
+  };
+
+
+
+
+  // @f50-section:end download_archive
+  // 检测是否开机自启
+  const checkIsBootUp = async () => {
+    const state = await inspectBootIntegration();
+    return state.enabled;
+  };
+
+  let runtimePreflightCache = null;
+  let runtimePreflightCacheExpiresAt = 0;
+  let runtimePreflightLoadPromise = null;
+  const checkInstallState = async ({ fresh = false, run = runShellWithRoot } = {}) => {
+    if (!fresh && runtimePreflightCache && runtimePreflightCacheExpiresAt > Date.now()) {
+      return runtimePreflightCache;
+    }
+    if (!fresh && runtimePreflightLoadPromise) return runtimePreflightLoadPromise;
+    const loadPromise = runtimePreflight({ run });
+    runtimePreflightLoadPromise = loadPromise;
+    try {
+      const state = await loadPromise;
+      if (runtimePreflightLoadPromise == loadPromise) {
+        runtimePreflightCache = state;
+        runtimePreflightCacheExpiresAt = Date.now() + 1500;
+      }
+      return state;
+    } finally {
+      if (runtimePreflightLoadPromise == loadPromise) runtimePreflightLoadPromise = null;
+    }
+  };
+
+  // 监测是否已经安装过了
+
+  const ensureInstalled = async () => await ensureCompatBackend();
+
+  const ensureReady = async (options = {}) =>
+    (await ensureAdvanced()) && (options.readOnly === true || (await ensureInstalled()));
+const rotateClashLogCmd = () => `if [ -f '/data/clash/Proxy/Clash.log' ]; then
+  kano_log_size=$(wc -c < '/data/clash/Proxy/Clash.log' 2>/dev/null || echo 0)
+  case "$kano_log_size" in ''|*[!0-9]*) ;; *) [ "$kano_log_size" -gt 5242880 ] && mv -f '/data/clash/Proxy/Clash.log' '/data/clash/Proxy/Clash.log.1' 2>/dev/null || true ;; esac
+fi
+`;
+const dataSpaceGuardCmd = (onLow = 'exit 1') => `kano_data_avail_kb=$(df -k /data 2>/dev/null | awk 'NR==2 {print $4}')
+case "$kano_data_avail_kb" in ''|*[!0-9]*) ;; *) [ "$kano_data_avail_kb" -ge 51200 ] || { ${onLow}; } ;; esac
+`;
+function buildF50StartScript(action) {
+  if (!['start', 'restart'].includes(action)) throw new Error('invalid_start_action');
+  return rotateClashLogCmd() + buildF50MaintenanceFunctions('start') + '\nf50_start_service ' + shellQuote(action) + ' 85\n';
+}
+async function f50Command(action, timeout = 60000, args = []) {
+  if (!(await ensureCompatBackend())) return { success: false, content: 'F50_BACKEND_REQUIRED' };
+  if (/^(?:stop|recover|restart)$/.test(action) && !(await ensureOriginalSubscriptionService())) {
+    return { success: false, content: 'F50_ERROR=tun_rule_cleanup_patch_failed' };
+  }
+  return runShellWithRoot('sh ' + [CLASH_SERVICE, action, ...args].map(shellQuote).join(' '), timeout);
+}
+let f50PackageInput = null;
+function buildF50ZashboardValidationFunction() { return `
+f50_validate_zashboard() {
+  ui_dir=$1
+  [ -s "$ui_dir/index.html" ] || { echo F50_PANEL_CODE=missing_index; return 1; }
+  grep -Eiq '<title>[[:space:]]*zashboard[[:space:]]*</title>' "$ui_dir/index.html" || { echo F50_PANEL_CODE=wrong_identity; return 1; }
+  scripts=$(tr "\\047" '"' < "$ui_dir/index.html" | grep -Eo '<script[^>]*src="[^"]+"' | sed 's/.*src="//;s/"$//')
+  [ -n "$scripts" ] || { echo F50_PANEL_CODE=missing_main_asset; return 1; }
+  for asset in $scripts; do
+    case "$asset" in https://*|http://*) continue ;; esac
+    asset=\${asset%%[?#]*}; asset=\${asset#./}; asset=\${asset#/}
+    [ -s "$ui_dir/$asset" ] || { echo F50_PANEL_CODE=missing_main_asset; return 1; }
+  done
+  echo F50_PANEL_VALIDATED=1
+}
+`; }
+function buildF50MaintenanceFunctions(operation = 'all', stagedPatch) {
+  const base = buildF50ShellBase;
+  const core = [base, () => buildF50ProcessHelpers(operation !== 'install'), buildF50NetworkHelpers];
+  const compat = () => buildF50NetworkCompatHelpers(operation === 'all');
+  const start = () => buildF50StartHelpers(stagedPatch);
+  const inspect = [...core, buildF50InspectHelpers];
+  const cleanup = [...inspect, buildF50CleanupHelpers];
+  const artifacts = [...core, buildF50ArtifactHelpers];
+  const sections = {
+    inspect, cleanup,
+    start: [base, buildF50PanelHelpers, compat, start],
+    install: [...cleanup, buildF50PanelHelpers, compat, start, buildF50InstallHelpers],
+    final: [...artifacts, buildF50FinalProbeHelpers],
+    remove: [...artifacts, buildF50RemovalHelpers],
+    all: [...core, compat, buildF50InspectHelpers, buildF50CleanupHelpers, buildF50ArtifactHelpers,
+      buildF50InstallHelpers, buildF50RemovalHelpers, buildF50FinalProbeHelpers, buildF50PanelHelpers, start],
+  }[operation];
+  if (!Array.isArray(sections)) throw new Error('invalid_maintenance_operation');
+  return sections.map((build) => {
+    const script = build();
+    // 安装命令经过多层 shell 引用。只压缩固定脚本段，保留 Service 迁移匹配的原文。
+    return operation === 'install' && build !== start
+      ? script.replace(/^ +/gm, '').replace(/^# [^\n]*\n/gm, '') : script;
+  }).join('\n');
+}
 function buildF50InspectHelpers() { return `f50_inspect() {
   f50_scan "$F50_WORK/pids" || return 1
   f50_network_snapshot "$F50_WORK/net" || return 1
@@ -3535,276 +3776,3210 @@ exit 0
 `;
   return buildF50MaintenanceFunctions('install', staged) + '\nZIP=' + shellQuote(uploaded) + '\n' + transaction.replace(/^ +/gm, '');
 }
-// 安装/卸载由页面驱动、设备端执行：页面一旦消失，设备上的任务仍在跑，新页面却看不到任何痕迹，
-// 用户只能凭感觉重试，然后被设备租约拒绝。用短时效标记把这件事记下来，让后面的面板能开口提醒。
-// @f50-section:start install_core
-const F50_OPERATION_MARK = 'kano_f50_operation_inflight';
-const F50_OPERATION_MARK_TTL = 15 * 60 * 1000;
-function markF50OperationInFlight(label) {
-  try { localStorage.setItem(F50_OPERATION_MARK, JSON.stringify({label, at: Date.now()})); } catch (_) {}
+function buildF50ConfigTxRecoverLoop(onFail) {
+  return `for config_target in "$F50_ROOT/Proxy/config.yaml" "$F50_ROOT/Tools/template.yaml" "$F50_ROOT/Tools/template.base.yaml"; do
+  config_source_file="$F50_ROOT/Tools/config_source.conf"
+  if [ "$config_target" = "$F50_ROOT/Tools/template.yaml" ] && [ -f "$config_target.kano_tx/with_base" ]; then config_source_file="$F50_ROOT/Tools/template.base.yaml"; fi
+  f50_config_tx_recover "$config_target" "$config_source_file" || ${onFail}
+done`;
 }
-function clearF50OperationInFlight() {
-  try { localStorage.removeItem(F50_OPERATION_MARK); } catch (_) {}
+function buildF50EmergencyScript(resumeTag = '', requireIdle = false, releaseIdleOnly = false, forUninstall = releaseIdleOnly) {
+  return buildF50MaintenanceFunctions('cleanup') + buildF50RecoveryEligibilityFunctions(forUninstall) + buildF50ConfigTransactionFunctions() + '\nF50_RESUME_TAG=' + shellQuote(resumeTag) + '\n' + `F50_SKIP_NATIVE_RECOVERY=1
+F50_OPERATION_LOCK=\${F50_OPERATION_LOCK:-/dev/kano_tproxy_operation.lock}
+F50_RECOVERY_LOCK=\${F50_RECOVERY_LOCK:-/dev/kano_tproxy_recovery.lock}
+F50_WORK=$(mktemp -d "$F50_DATA/.f50-clean.XXXXXX") || exit 1
+F50_RECOVERY_BODY_OK=0
+f50_emergency_finish() {
+  emergency_rc=$?
+  trap - EXIT HUP INT TERM
+  if ! rm -rf "$F50_WORK" || [ -e "$F50_WORK" ] || [ -L "$F50_WORK" ]; then
+    echo F50_CLEAN_ERROR=recovery_work_cleanup_failed
+    [ "$emergency_rc" != 0 ] || emergency_rc=1
+  fi
+  if [ "\${emergency_locked:-0}" = 1 ]; then
+    if ! rm -f "$F50_RECOVERY_LOCK/owner" || ! rmdir "$F50_RECOVERY_LOCK" || [ -e "$F50_RECOVERY_LOCK" ] || [ -L "$F50_RECOVERY_LOCK" ]; then
+      echo F50_CLEAN_ERROR=recovery_lock_cleanup_failed
+      [ "$emergency_rc" != 0 ] || emergency_rc=1
+    fi
+  fi
+  if [ "$F50_RECOVERY_BODY_OK" = 1 ]; then
+    if [ "$emergency_rc" = 0 ]; then echo ${releaseIdleOnly ? 'F50_LEASE_RELEASED=1' : 'RECOVERY_VERIFIED'}
+    else echo F50_RECOVERY_PARTIAL=1; fi
+  fi
+  exit "$emergency_rc"
 }
-function readF50OperationInFlight() {
-  try {
-    const value = JSON.parse(localStorage.getItem(F50_OPERATION_MARK) || 'null');
-    if (!value || typeof value.at !== 'number' || Date.now() - value.at > F50_OPERATION_MARK_TTL) {
-      clearF50OperationInFlight();
-      return null;
-    }
-    return value;
-  } catch (_) { return null; }
-}
-let activeUiConfirm = null;
-async function confirmWithDialog(id, title, bodyHtml, messageFallback, ok = '确认', cancel = '取消', opener = null, options = {}) {
-  if (typeof activeUiConfirm === 'function') {
-    const resolvedOpener = opener || (typeof document !== 'undefined' ? document.activeElement : null);
-    return activeUiConfirm(id, title, bodyHtml, ok, cancel, resolvedOpener, options);
-  }
-  return typeof window !== 'undefined' && typeof window.confirm === 'function' ? window.confirm(messageFallback) : false;
-}
-async function confirmF50OperationNotInFlight(opener = null) {
-  const pending = readF50OperationInFlight();
-  if (!pending) return true;
-  const started = new Date(pending.at).toLocaleTimeString();
-  const label = String(pending.label || '操作');
-  const plainMsg = `上次${label}（${started} 开始）可能仍在设备上执行。\n继续会被设备租约拒绝。仍要继续？`;
-  if (typeof activeUiConfirm !== 'function') {
-    return typeof window !== 'undefined' && typeof window.confirm === 'function' ? window.confirm(plainMsg) : false;
-  }
-  const htmlMsg = `上次${escapeHtml(label)}（${escapeHtml(started)} 开始）可能仍在设备上执行。<br>继续会被设备租约拒绝，确认仍要继续？`;
-  return confirmWithDialog('mm_operation_inflight_confirm', '检测到未结束的操作', htmlMsg, plainMsg, '仍要继续', '取消', opener);
-}
-// @f50-section:end install_core
-// @f50-section:start install_at_device
-async function installF50PackageAtDevicePath(uploaded) {
-  lastInstallDiagnostic = null;
-  try {
-    operationStage('检查旧运行环境');
-    const checked = await runShellWithRoot(buildF50InspectScript(true), 25000);
-    const text = String(checked?.content || '');
-    if (!checked?.success || !text.includes('F50_INSPECT_OK=1')) {
-      throw new Error(text || 'F50_INSTALL_CODE=old_environment_inspection_failed');
-    }
-    const hasOld = /^F50_OLD_FOUND=1$/m.test(text);
-    operationStage(hasOld ? '清理旧环境并安装组件' : '解压、校验并安装组件');
-    // 解包 35s、启动 85s、清理与复制用户数据串行执行，150s 在慢盘上不够用。
-    const result = await runShellWithRoot(buildF50InstallScript(uploaded, text), 240000);
-    const output = String(result?.content || '');
-    const componentsInstalled = /^F50_INSTALL_COMPONENTS_OK=1$/m.test(output);
-    if (componentsInstalled) {
-      pluginArtifactsRemoved = false; f50BackendReady = false;
-      invalidateStatusSnapshot(); invalidateBinarySnapshot(); runtimePreflightCache = null;
-    }
-    if (!result?.success || result.deviceCompleted !== true || result.deviceExitCode !== 0 ||
-        !componentsInstalled || !/^F50_INSTALL_TRANSACTION_STATE=complete$/m.test(output) || !/^KANO_INSTALL_OK=1$/m.test(output)) {
-      throw new Error(output || 'F50_INSTALL_CODE=transaction_interrupted');
-    }
-    const state = (output.match(/^F50_INSTALL_STATUS=(.+)$/m) || [])[1];
-    const configState = (output.match(/^F50_CONFIG_STATE=(.+)$/m) || [])[1];
-    let message = state === 'installed_running' ? '组件已安装并启动，网络接管规则已生效'
-      : state === 'installed_waiting_network' ? '组件已安装，联网启动失败，核心保持停止。网络恢复后点“启动”即可，无需重新下载'
-      : state === 'installed_stopped' ? '组件已更新；核心保持停止，接管规则未下发'
-      : configState === 'invalid_subscription' ? '组件已安装，但订阅地址无效；请填写不含账号信息的 HTTP 或 HTTPS 订阅地址后启动'
-      : configState === 'invalid_config' ? '组件已安装，但原配置格式有误；请修正后启动'
-      : '组件已安装；尚未配置订阅，核心未启动';
-    const warning = (output.match(/^F50_INSTALL_WARNING=(.+)$/m) || [])[1];
-    const recoveredWithFallback = /^F50_CLEAN_WARNING=/m.test(output);
-    if (recoveredWithFallback) message += '；旧环境恢复曾报错，已通过兜底清理复查';
-    if (warning) message += warning === 'previous_components_retained' ? '；旧组件回滚目录已保留' : '；安装告警：' + warning;
-    lastInstallDiagnostic = {...f50Diagnostic(output), summary: message, ok: true};
-    if (refreshBootButtonState) await refreshBootButtonState();
-    clearF50OperationInFlight();
-    operationFinish(true, message);
-    createToast(safeTextToHtml(message), warning || recoveredWithFallback || state === 'installed_waiting_network' ? 'yellow' : 'green', 9000);
-    return true;
-  } catch (error) {
-    if (error?.name === 'OperationCancelled') return false;
-    // 设备已经给出明确结局（成功或缺内核这类硬错误）才清标记；用户中止时设备可能还在执行，保留提示。
-    clearF50OperationInFlight();
-    lastInstallDiagnostic = f50Diagnostic(error?.message || String(error), '安装失败：未获取到具体原因');
-    operationFinish(false, lastInstallDiagnostic.summary);
-    return false;
-  }
-}
-
-// @f50-section:end install_at_device
-async function ensureF50InstallLease() {
-  const ready = deviceTaskUncertain ? { success: false, content: 'F50_OPERATION_BUSY', deviceCompleted: false }
-    : await runShellWithRoot(':', 5000);
-  if (!/^F50_OPERATION_(?:RECOVERY_)?BUSY$/m.test(String(ready.content || ''))) return ready;
-  const recovery = await recoverF50IdleLease(false);
-  if (!recovery) return ready;
-  return recovery.released ? runShellWithRoot(':', 5000) : { ...ready, content: ready.content + '\n' + recovery.content };
-}
-
-const F50_UPLOAD_MARK = 'kano_f50_uploaded_package';
-async function cleanupF50UploadedPackage(uploaded = '') {
-  if (!uploaded) {
-    try { uploaded = localStorage.getItem(F50_UPLOAD_MARK) || ''; } catch (_) { return; }
-  }
-  if (!uploaded) return;
-  if (!uploaded.startsWith(F50_FILES_DIR + '/uploads/') || uploaded.includes('..')) {
-    try { localStorage.removeItem(F50_UPLOAD_MARK); } catch (_) {}
-    return;
-  }
-  const removed = await runShellWithRoot('rm -f ' + shellQuote(uploaded), 5000);
-  if (!removed?.success) throw new Error('F50_INSTALL_CODE=uploaded_package_cleanup_failed');
-  try { localStorage.removeItem(F50_UPLOAD_MARK); } catch (_) {}
-}
-
-// @f50-section:start cached_archive
-async function offerCachedArchive() {
-  // 设备上可能躺着上一次没装完的整包（67MB）。只有「完整 + 与当前插件配套」才谈复用，
-  // 而且必须让用户自己选：三个下载源都是可变地址，缓存包不保证是最新的。
-  const probe = await runShellWithRoot(`set +e
-ZIP=${shellQuote(DOWNLOAD_ZIP)}
-[ -s "$ZIP" ] || { echo CACHE_ABSENT=1; exit 0; }
-command -v unzip >/dev/null 2>&1 || { echo CACHE_ABSENT=1; exit 0; }
-unzip -t "$ZIP" >/dev/null 2>&1 || { echo CACHE_INVALID=1; exit 0; }
-prefix=
-manifest=$(unzip -p "$ZIP" Tools/components.json 2>/dev/null)
-if [ -z "$manifest" ]; then
-  entry=$(unzip -l "$ZIP" 2>/dev/null | awk '/^[[:space:]]*[0-9]+[[:space:]]+[-0-9]+[[:space:]]+[0-9:]+[[:space:]]+/ {sub(/^[[:space:]]*[0-9]+[[:space:]]+[-0-9]+[[:space:]]+[0-9:]+[[:space:]]+/, ""); if ($0 ~ /\\/Tools\\/components\\.json$/) {entry=$0; count++}} END {if (count==1) print entry}')
-  [ -n "$entry" ] || { echo CACHE_INVALID=1; exit 0; }
-  prefix=\${entry%Tools/components.json}
-  manifest=$(unzip -p "$ZIP" "$entry" 2>/dev/null)
+trap f50_emergency_finish EXIT
+trap 'exit 130' HUP INT TERM
+[ ! -L "$F50_ROOT" ] && [ ! -L "$F50_OPERATION_LOCK" ] && [ ! -L "$F50_RECOVERY_LOCK" ] || { echo F50_CLEAN_ERROR=recovery_symlink; exit 1; }
+if ! mkdir "$F50_RECOVERY_LOCK" 2>/dev/null; then
+  read -r emergency_pid emergency_start < "$F50_RECOVERY_LOCK/owner" 2>/dev/null || { echo F50_CLEAN_ERROR=recovery_busy; exit 1; }
+  case "$emergency_pid:$emergency_start" in *[!0-9:]*|:*) echo F50_CLEAN_ERROR=recovery_busy; exit 1 ;; esac
+  if f50_same_process "$emergency_pid" "$emergency_start"; then echo F50_CLEAN_ERROR=recovery_busy; exit 1; fi
+  rm -f "$F50_RECOVERY_LOCK/owner" && rmdir "$F50_RECOVERY_LOCK" && mkdir "$F50_RECOVERY_LOCK" || { echo F50_CLEAN_ERROR=recovery_busy; exit 1; }
 fi
-manifest=$(printf '%s' "$manifest" | tr -d '[:space:]')
-printf '%s' "$manifest" | grep -qF '"plugin":"${F50_COMPAT_VERSION}"' || { echo CACHE_INVALID=1; exit 0; }
-printf '%s' "$manifest" | grep -qF '"controller":"${F50_COMPAT_VERSION}"' || { echo CACHE_INVALID=1; exit 0; }
-echo CACHE_OK=1
-echo "CACHE_CORE_VERSION=$(unzip -p "$ZIP" "$prefix"Tools/mihomo.version 2>/dev/null | head -n 1)"
-echo "CACHE_BYTES=$(wc -c < "$ZIP" | tr -d ' ')"
-`, 25000);
-  const text = String(probe?.content || '');
-  if (!/^CACHE_OK=1$/m.test(text)) {
-    // 不可用的缓存只会白占 67MB，顺手清掉；页面中断留下的日志一并带走。
-    if (/^CACHE_(?:ABSENT|INVALID)=1$/m.test(text)) {
-      await runShellWithRoot('rm -f ' + shellQuote(DOWNLOAD_ZIP) + ' ' + shellQuote(DOWNLOAD_LOG), 5000).catch(() => {});
-    }
-    return false;
-  }
-  const coreVersion = (text.match(/^CACHE_CORE_VERSION=(.+)$/m) || [])[1] || '未知版本';
-  const bytes = Number((text.match(/^CACHE_BYTES=(\d+)$/m) || [])[1] || 0);
-  const sizeText = bytes > 0 ? `，约 ${Math.round(bytes / 1048576)} MB` : '';
-  const plainPrompt = `设备上有一份上次没装完的组件包（内核 ${coreVersion}${sizeText}），与当前插件版本匹配。\n\n`
-    + '确定：直接安装它，不重新下载\n取消：重新下载最新包';
-  if (typeof confirmWithDialog === 'function' && typeof activeUiConfirm === 'function') {
-    const esc = typeof escapeHtml === 'function' ? escapeHtml : (v) => String(v);
-    const htmlPrompt = `设备上有一份上次没装完的组件包（内核 <strong>${esc(coreVersion)}</strong>${esc(sizeText)}），与当前插件版本匹配。<br><br>选择“安装缓存包”可省去重新下载；如需最新组件包请选择“重新下载”。`;
-    return confirmWithDialog('mm_cached_archive_confirm', '复用上次下载的组件包？', htmlPrompt, plainPrompt, '安装缓存包', '重新下载');
-  }
-  return window.confirm(plainPrompt);
+emergency_locked=1
+${requireIdle || releaseIdleOnly ? 'f50_recovery_eligible || exit 1' : ''}
+f50_stat "$$" || { echo F50_CLEAN_ERROR=recovery_identity_failed; exit 1; }
+printf '%s %s\\n' "$$" "$F50_STAT_START" > "$F50_RECOVERY_LOCK/owner" || exit 1
+f50_install_lock_idle || { echo F50_CLEAN_ERROR=installation_active_or_invalid; exit 1; }
+${releaseIdleOnly ? `if [ -d "$F50_OPERATION_LOCK" ]; then
+  rm -f "$F50_OPERATION_LOCK/frontend" "$F50_OPERATION_LOCK/owner" "$F50_OPERATION_LOCK/cancelled" && rmdir "$F50_OPERATION_LOCK" || exit 1
+fi
+F50_RECOVERY_BODY_OK=1
+exit 0` : ''}
+if [ -d "$F50_DATA/clash.install.lock.d" ]; then
+  rm -f "$F50_DATA/clash.install.lock.d/pid" && rmdir "$F50_DATA/clash.install.lock.d" || exit 1
+fi
+if [ -n "$F50_RESUME_TAG" ]; then
+  [ -d "$F50_OPERATION_LOCK" ] && [ ! -L "$F50_OPERATION_LOCK/owner" ] && [ ! -e "$F50_OPERATION_LOCK/cancelled" ] &&
+    [ "$(cat "$F50_OPERATION_LOCK/owner" 2>/dev/null)" = "$F50_RESUME_TAG" ] || { echo F50_CLEAN_ERROR=resume_lease_owner_changed; exit 1; }
+fi
+if mkdir "$F50_OPERATION_LOCK" 2>/dev/null; then
+  printf 'rescue_%s\\n' "$$" > "$F50_OPERATION_LOCK/owner" || exit 1
+fi
+[ -d "$F50_OPERATION_LOCK" ] && [ ! -L "$F50_OPERATION_LOCK/owner" ] && [ ! -L "$F50_OPERATION_LOCK/cancelled" ] || exit 1
+printf 'recovery\\n' > "$F50_OPERATION_LOCK/cancelled" || exit 1
+${requireIdle ? 'f50_recovery_eligible || exit 1' : ''}
+# The fence is visible before any process is stopped. A cancelled browser is not a stopped worker.
+if [ -d "$F50_ROOT/Policy" ] || [ -s "$F50_ROOT/Scripts/Clash.Service" ] || [ -s "$F50_ROOT/Proxy/Clash.Core" ]; then
+  mkdir -p "$F50_ROOT/Policy" && printf 'emergency recovery\\n' > "$F50_ROOT/Policy/stopped" || { echo F50_CLEAN_ERROR=stop_latch_failed; exit 1; }
+fi
+f50_scan "$F50_WORK/pids" || exit 1
+f50_stop_recorded "$F50_WORK/pids" || exit 1
+f50_scan "$F50_WORK/after.pids" || exit 1
+[ ! -s "$F50_WORK/after.pids" ] || { echo F50_CLEAN_ERROR=process_respawned; exit 1; }
+config_recovery_failed=0
+if [ -d "$F50_ROOT/Tools/gist-sync/activation" ]; then
+  [ -x "$F50_ROOT/Tools/kano-gist-sync" ] && "$F50_ROOT/Tools/kano-gist-sync" recover-stopped >/dev/null 2>&1 || config_recovery_failed=1
+fi
+${buildF50ConfigTxRecoverLoop('config_recovery_failed=1')}
+[ "$config_recovery_failed" = 0 ] || echo F50_RECOVERY_CONFIG_FAILED=1
+for recovery_backup in "$F50_DATA/"kano_subscription_save_* "$F50_DATA/"kano_network_save_* "$F50_DATA/"kano_sub_persist.* "$F50_DATA/"kano_policy_save.*; do
+  [ -d "$recovery_backup" ] && [ ! -f "$recovery_backup/committed" ] || continue
+  printf 'F50_RECOVERY_BACKUP=%s\\n' "$recovery_backup"
+done
+${!requireIdle ? 'if [ "$config_recovery_failed" = 0 ] && [ -z "$F50_RESUME_TAG" ]; then F50_RECOVERY_PREEMPT=1 f50_recovery_eligible || exit 1; fi' : ''}
+# Service rejects the cancelled lease; restore native journals after its workers have stopped.
+for emergency_journal in ${F50_PROTECTED_JOURNALS}; do
+  [ -s "$F50_ROOT/Policy/$emergency_journal" ] || continue
+  case "$(getprop ro.product.cpu.abi 2>/dev/null) $(uname -m 2>/dev/null)" in
+    *arm64*|*aarch64*|*armv8*) emergency_binary="$F50_ROOT/Scripts/clashctl_arm64" ;;
+    *armeabi*|*armv7*) emergency_binary="$F50_ROOT/Scripts/clashctl_armv7" ;;
+    *) emergency_binary="$F50_ROOT/Scripts/clashctl" ;;
+  esac
+  emergency_detail=$(PATH="/system/bin:/system/xbin:/vendor/bin:/data/kano_tproxy_tools/bin:$PATH" CLASH_ROOT="$F50_ROOT" f50_limit 35 "$emergency_binary" recover 2>&1); emergency_native_rc=$?
+  printf 'F50_NATIVE_RECOVERY_RC=%s\\n' "$emergency_native_rc"
+  printf '%s\\n' "$emergency_detail" | f50_redact
+  break
+done
+if f50_clean_environment && [ "$config_recovery_failed" = 0 ]; then
+  # Only the known lease files are removed; an unexpected file prevents release.
+  emergency_owner=$(cat "$F50_OPERATION_LOCK/owner" 2>/dev/null)
+  if [ -n "$F50_RESUME_TAG" ] && [ "$emergency_owner" = "$F50_RESUME_TAG" ]; then
+    rm -f "$F50_OPERATION_LOCK/cancelled" || exit 1
+  else
+    rm -f "$F50_OPERATION_LOCK/frontend" "$F50_OPERATION_LOCK/owner" "$F50_OPERATION_LOCK/cancelled" || exit 1
+    rmdir "$F50_OPERATION_LOCK" || { echo F50_CLEAN_ERROR=operation_lease_not_empty; exit 1; }
+  fi
+  F50_RECOVERY_BODY_OK=1
+  exit 0
+fi
+f50_scan "$F50_WORK/partial.pids" || exit 1
+[ ! -s "$F50_WORK/partial.pids" ] || { echo F50_CLEAN_ERROR=process_respawned; exit 1; }
+# One unreadable family must not prevent removing verified hooks in the other.
+# This is deliberately partial recovery: it never claims restored journals or unverified routes.
+for emergency_bin in iptables ip6tables; do
+  emergency_save="$F50_WORK/$emergency_bin.partial"
+  emergency_plan="$emergency_save.plan"
+  if f50_save "$emergency_bin" "$emergency_save" && f50_firewall_plan "$emergency_bin" "$emergency_save" "$emergency_plan"; then
+    f50_execute_plan "$emergency_plan" || true
+    if f50_save "$emergency_bin" "$emergency_save" && f50_firewall_plan "$emergency_bin" "$emergency_save" "$emergency_plan" && [ ! -s "$emergency_plan" ]; then
+      printf 'F50_RECOVERY_FIREWALL_%s=clean\\n' "$emergency_bin"
+    fi
+  fi
+done
+for emergency_family in 4 6; do
+  emergency_rules="$F50_WORK/partial.rules$emergency_family"
+  emergency_routes="$F50_WORK/partial.routes$emergency_family"
+  if f50_ip_snapshot "$emergency_rules" -"$emergency_family" rule show && f50_ip_snapshot "$emergency_routes" -"$emergency_family" route show table all; then
+    printf '\\n' >> "$emergency_rules"
+    if f50_routes_plan -"$emergency_family" "$emergency_rules" "$emergency_routes" "$F50_WORK/partial.routes.plan"; then
+      f50_execute_plan "$F50_WORK/partial.routes.plan" || true
+    fi
+  fi
+done
+echo F50_RECOVERY_PARTIAL=1
+echo F50_CLEAN_ERROR=recovery_requires_review
+exit 1
+`;
 }
-// @f50-section:end cached_archive
-async function installF50PackageFromNetwork() {
-  return runCriticalOperation('安装核心', async () => {
-    if (!(await confirmF50OperationNotInFlight())) return false;
-    lastInstallDiagnostic = null;
-    operationStage('获取安装锁');
-    const ready = await ensureF50InstallLease();
-    if (!ready.success) {
-      lastInstallDiagnostic = f50Diagnostic(ready.content);
-      operationFinish(false, lastInstallDiagnostic.summary);
-      return false;
+
+function buildF50RecoveryEligibilityFunctions(forUninstall = false) { return `F50_OPERATION_LOCK=\${F50_OPERATION_LOCK:-/dev/kano_tproxy_operation.lock}
+F50_TASK_DIR=\${F50_TASK_DIR:-/dev/kano_tproxy_tasks}
+f50_recovery_block() { echo "F50_RECOVERY_STATE=$1"; echo F50_RECOVERY_ELIGIBLE=0; return 1; }
+f50_recovery_eligible() {
+  [ -r "$F50_PROC" ] && [ -x "$F50_PROC" ] || { f50_recovery_block process_table_unreadable; return 1; }
+  for recovery_path in "$F50_OPERATION_LOCK" "$F50_TASK_DIR" "$F50_OPERATION_LOCK/owner" "$F50_OPERATION_LOCK/cancelled" "$F50_OPERATION_LOCK/frontend"; do
+    [ ! -L "$recovery_path" ] || { f50_recovery_block unsafe_path; return 1; }
+  done
+  if [ -e "$F50_TASK_DIR" ]; then
+    [ -d "$F50_TASK_DIR" ] && [ -r "$F50_TASK_DIR" ] && [ -x "$F50_TASK_DIR" ] || { f50_recovery_block unknown_task_directory; return 1; }
+  fi
+  f50_install_lock_idle || { f50_recovery_block install_transaction_unresolved; return 1; }
+  recovery_owner=
+  if [ -e "$F50_OPERATION_LOCK" ]; then
+    [ -d "$F50_OPERATION_LOCK" ] && [ -r "$F50_OPERATION_LOCK/owner" ] || { f50_recovery_block unknown_owner; return 1; }
+    recovery_owner=$(cat "$F50_OPERATION_LOCK/owner") || { f50_recovery_block unknown_owner; return 1; }
+    case "$recovery_owner" in
+      mm_*) case "$recovery_owner" in *[!A-Za-z0-9_-]*) f50_recovery_block unknown_owner; return 1;; esac;;
+      rescue_*)
+        recovery_pid=\${recovery_owner#rescue_}
+        case "$recovery_pid" in ''|0|*[!0-9]*) f50_recovery_block unknown_owner; return 1;; esac
+        [ "$recovery_pid" = "$$" ] || [ ! -d "$F50_PROC/$recovery_pid" ] || { f50_recovery_block active_recovery; return 1; };;
+      *) f50_recovery_block unknown_owner; return 1;;
+    esac
+    for recovery_entry in "$F50_OPERATION_LOCK"/* "$F50_OPERATION_LOCK"/.[!.]* "$F50_OPERATION_LOCK"/..?*; do
+      [ -e "$recovery_entry" ] || [ -L "$recovery_entry" ] || continue
+      case "$recovery_entry" in "$F50_OPERATION_LOCK/owner"|"$F50_OPERATION_LOCK/cancelled"|"$F50_OPERATION_LOCK/frontend") [ -f "$recovery_entry" ] || { f50_recovery_block unknown_lease_entry; return 1; };;
+        *) f50_recovery_block unknown_lease_entry; return 1;; esac
+    done
+    case "$recovery_owner" in mm_service_*)
+      recovery_pid=\${recovery_owner#mm_service_}
+      case "$recovery_pid" in ''|*[!0-9]*) f50_recovery_block unknown_owner; return 1;; esac
+      [ ! -d "$F50_PROC/$recovery_pid" ] || [ "\${F50_RECOVERY_PREEMPT:-0}" = 1 ] || { f50_recovery_block active_service; return 1; };; esac
+  fi
+  recovery_records=
+  for recovery_entry in "$F50_TASK_DIR"/* "$F50_TASK_DIR"/.[!.]* "$F50_TASK_DIR"/..?*; do
+    [ -e "$recovery_entry" ] || [ -L "$recovery_entry" ] || continue
+    [ -f "$recovery_entry" ] && [ ! -L "$recovery_entry" ] || { f50_recovery_block unknown_task; return 1; }
+    case "$recovery_entry" in *.output|*.receipt)
+      [ -f "\${recovery_entry%.*}" ] && [ ! -L "\${recovery_entry%.*}" ] || { f50_recovery_block unknown_task; return 1; }
+      continue;; esac
+    read -r recovery_format recovery_tag recovery_request recovery_pid recovery_start recovery_manager recovery_manager_start recovery_state recovery_rc recovery_extra < "$recovery_entry" || { f50_recovery_block unknown_task; return 1; }
+    [ "$recovery_format" = F50_TASK_V2 ] && [ -z "$recovery_extra" ] || { f50_recovery_block stale_task_record; return 1; }
+    [ "$recovery_tag" = "$recovery_owner" ] && [ "$recovery_entry" = "$F50_TASK_DIR/$recovery_request" ] || { f50_recovery_block task_owner_mismatch; return 1; }
+    case "$recovery_request" in "$recovery_tag".*) recovery_sequence=\${recovery_request#"$recovery_tag".};; *) f50_recovery_block task_owner_mismatch; return 1;; esac
+    for recovery_number in "$recovery_sequence" "$recovery_pid" "$recovery_start" "$recovery_manager" "$recovery_manager_start" "$recovery_rc"; do
+      case "$recovery_number" in ''|*[!0-9]*) f50_recovery_block task_record_invalid; return 1;; esac
+    done
+    [ "$recovery_pid" -gt 0 ] && [ "$recovery_manager" -gt 0 ] && [ "$recovery_manager_start" -gt 0 ] && [ "$recovery_rc" -le 255 ] || { f50_recovery_block task_record_invalid; return 1; }
+    for recovery_identity in "$recovery_pid:$recovery_start" "$recovery_manager:$recovery_manager_start"; do
+      recovery_process=\${recovery_identity%:*}; recovery_process_start=\${recovery_identity#*:}
+      if [ -d "$F50_PROC/$recovery_process" ]; then
+        f50_stat "$recovery_process" || { f50_recovery_block task_identity_unknown; return 1; }
+        [ "$recovery_process_start" -gt 0 ] || { f50_recovery_block task_identity_unknown; return 1; }
+        if [ "$F50_STAT_START" = "$recovery_process_start" ]; then
+          case "$F50_STAT_STATE" in Z|X) ;; *) [ "\${F50_RECOVERY_PREEMPT:-0}" = 1 ] || { f50_recovery_block active_task; return 1; };; esac
+        fi
+      fi
+    done
+    [ "$recovery_state" = finished ] || { ${forUninstall ? ':' : '[ "\${F50_RECOVERY_PREEMPT:-0}" = 1 ]'} && [ "$recovery_state" = running ]; } || { f50_recovery_block task_receipt_missing; return 1; }
+    recovery_hash=$(sha256sum "$recovery_entry" | awk '{print $1}')
+    [ -n "$recovery_hash" ] || { f50_recovery_block task_receipt_unreadable; return 1; }
+    recovery_records="$recovery_records $recovery_request:$recovery_hash"
+  done
+  for recovery_proc in "$F50_PROC"/[0-9]*; do
+    [ -d "$recovery_proc" ] || continue
+    recovery_pid=\${recovery_proc##*/}
+    { IFS= read -r recovery_comm < "$recovery_proc/comm"; } 2>/dev/null || continue
+    case "$recovery_comm" in ${F50_MANAGED_COMMS}) ;; *) continue;; esac
+      [ "$recovery_pid" != "$$" ] || continue
+      f50_stat "$recovery_pid" || { f50_recovery_block process_identity_unknown; return 1; }
+      case "$F50_STAT_STATE" in Z|X) continue;; esac
+      recovery_env=$(tr '\\000' '\\n' < "$recovery_proc/environ" 2>/dev/null) || { f50_recovery_block process_identity_unknown; return 1; }
+      if printf '%s\\n' "$recovery_env" | grep -q '^KANO_TPROXY_TASK=mm_'; then
+        case "$recovery_comm" in Clash.Core|Clash|clash|mihomo)
+          recovery_exe=$(readlink "$recovery_proc/exe" 2>/dev/null)
+          recovery_exe=\${recovery_exe% (deleted)}
+          if f50_owned_exe "$recovery_exe"; then continue; fi;; esac
+        [ "\${F50_RECOVERY_PREEMPT:-0}" = 1 ] && continue
+        f50_recovery_block unreceipted_active_task; return 1
+      fi
+  done
+  case "$recovery_owner" in mm_service_*|rescue_*|'') ;; mm_*)
+    if [ ! -f "$F50_OPERATION_LOCK/frontend" ]; then
+      f50_recovery_block frontend_activity_unknown; return 1
+    else
+      read -r recovery_frontend_owner recovery_deadline recovery_extra < "$F50_OPERATION_LOCK/frontend" || { f50_recovery_block frontend_record_invalid; return 1; }
+      [ "$recovery_frontend_owner" = "$recovery_owner" ] && [ -z "$recovery_extra" ] || { f50_recovery_block frontend_owner_mismatch; return 1; }
+      case "$recovery_deadline" in ''|*[!0-9]*) f50_recovery_block frontend_record_invalid; return 1;; esac
+      read -r recovery_uptime recovery_idle < /proc/uptime || { f50_recovery_block frontend_clock_unknown; return 1; }
+      [ "$recovery_deadline" -le "\${recovery_uptime%%.*}" ] || [ "\${F50_RECOVERY_PREEMPT:-0}" = 1 ] || { f50_recovery_block active_frontend; return 1; }
+    fi;; esac
+  if [ -n "$recovery_records" ]; then
+    ${forUninstall ? '' : `if [ "\${F50_RECOVERY_PREEMPT:-0}" != 1 ]; then
+      for recovery_tx in "$F50_ROOT/Proxy/"*.kano_tx "$F50_ROOT/Tools/"*.kano_tx "$F50_DATA/"kano_subscription_save_* "$F50_DATA/"kano_network_save_* "$F50_DATA/"kano_sub_persist.* "$F50_DATA/"kano_policy_save.*; do
+        [ -e "$recovery_tx" ] || [ -L "$recovery_tx" ] || continue
+        [ -d "$recovery_tx" ] && [ ! -L "$recovery_tx" ] && [ -f "$recovery_tx/committed" ] && [ ! -L "$recovery_tx/committed" ] || { f50_recovery_block config_transaction_unresolved; return 1; }
+      done
+    fi`}
+    if [ "\${emergency_locked:-0}" = 1 ]; then
+      for recovery_record in $recovery_records; do
+        recovery_file="$F50_TASK_DIR/\${recovery_record%:*}"
+        [ ! -L "$recovery_file" ] && [ "$(sha256sum "$recovery_file" | awk '{print $1}')" = "\${recovery_record#*:}" ] && rm -f "$recovery_file" "$recovery_file.output" "$recovery_file.receipt" || { f50_recovery_block task_cleanup_failed; return 1; }
+      done
+      rmdir "$F50_TASK_DIR" || { f50_recovery_block task_directory_changed; return 1; }
+      echo F50_RECOVERY_TASKS_RECLAIMED=1
+    fi
+  fi
+  [ -z "$recovery_owner" ] && echo F50_RECOVERY_STATE=idle || echo F50_RECOVERY_STATE=quiescent_lease
+  echo F50_RECOVERY_ELIGIBLE=1
+}
+`; }
+function f50UninstallVerdict(response = {}) {
+  const detail = f50Diagnostic(response.content || '').details;
+  const remains = detail.split(/\r?\n/).filter(line => line.startsWith('F50_REMAINS='));
+  const unknown = /^F50_CHECK_UNKNOWN=|^F50_UNINSTALL_STATE=unknown$/m.test(detail);
+  const clean = /^F50_UNINSTALL_STATE=clean$/m.test(detail) && /^UNINSTALL_VERIFIED$/m.test(detail);
+  if (remains.length) return {ok:false, code:'residual', detail, remains};
+  if (clean && !unknown && response.success !== false) return {ok:true, code:'clean', detail, remains};
+  return {ok:false, code:'unknown', detail, remains};
+}
+async function performF50Uninstall() {
+  const diagnostics = [];
+  const stages = buildUninstallStages();
+  let operationBlocked = false;
+  let failedStage = '', failedStageIndex = -1;
+  const recoverIdleLease = async () => (await recoverF50IdleLease(true, stages.length + 1, diagnostics))?.released;
+  if (deviceTaskUncertain && !(await recoverIdleLease())) operationBlocked = true;
+  for (let i=0; i<stages.length; i++) {
+    if (operationBlocked) break;
+    operationStage(stages[i].title, i, stages.length+1);
+    try {
+      let response = await runShellWithRoot(stages[i].script, stages[i].timeout);
+      if (i === 0 && /^F50_OPERATION_(?:RECOVERY_)?BUSY$/m.test(String(response?.content || ''))) {
+        if (await recoverIdleLease()) {
+          operationStage(stages[i].title, i, stages.length+1);
+          response = await runShellWithRoot(stages[i].script, stages[i].timeout);
+        }
+      }
+      operationBlocked = /^F50_OPERATION_(?:RECOVERY_)?BUSY$/m.test(String(response?.content || ''));
+      diagnostics.push({stage:stages[i].title, transportOk:response?.success === true,
+        detail:f50Diagnostic(response?.content || 'F50_STAGE_ERROR=empty_response').details});
+      if (!response?.success) { failedStage = stages[i].title; failedStageIndex = i; break; }
+    } catch (error) {
+      if (error?.name === 'OperationCancelled') throw error;
+      diagnostics.push({stage:stages[i].title, transportOk:false,
+        detail:f50Diagnostic(error?.message || String(error)).details});
+      failedStage = stages[i].title;
+      failedStageIndex = i;
+      break;
     }
+  }
+  let uploadRemains = false;
+  if (!operationBlocked && !failedStage) {
     try { await cleanupF50UploadedPackage(); }
     catch (error) {
       if (error?.name === 'OperationCancelled') throw error;
-      lastInstallDiagnostic = f50Diagnostic(error?.message || String(error));
-      operationFinish(false, lastInstallDiagnostic.summary);
-      return false;
+      uploadRemains = true;
+      diagnostics.push({stage:'清理临时上传包', transportOk:false, detail:f50Diagnostic(error?.message || String(error)).details});
     }
-    // 页面中断或安装事务失败时保留完整包，下次可离线重试。
-    // 能复用就省一次 67MB 传输；不能复用（缺失/损坏/版本不配套）就地清掉。
-    operationStage('检查缓存组件包');
-    const reuseCached = await offerCachedArchive();
-    markF50OperationInFlight('安装');
-    if (reuseCached) operationStage('复用上次下载的组件包');
-    const archive = reuseCached
-      ? { ok: true, source: 'cached', message: '', content: '' }
-      : await downloadCoreArchive();
-    if (!archive.ok) {
-      if (archive.stage !== 'lease') clearF50OperationInFlight();
-      const detail = archive.content || archive.message || '组件包下载失败';
-      lastInstallDiagnostic = f50Diagnostic(detail);
-      operationFinish(false, '组件包下载失败');
-      return false;
-    }
-    const installed = await installF50PackageAtDevicePath(DOWNLOAD_ZIP);
-    if (installed) {
-      const cache = [DOWNLOAD_ZIP, DOWNLOAD_LOG, DOWNLOAD_SOURCE_FILE];
-      for (const id of [1, 2, 3]) {
-        const part = DOWNLOAD_ZIP + '.new.mirror' + id;
-        cache.push(part, part + '.resume', part + '.headers');
-      }
-      const removed = await runShellWithRoot('rm -f ' + cache.map(shellQuote).join(' '), 5000)
-        .catch(error => ({success:false, content:f50Diagnostic(error?.message || String(error)).details}));
-      if (!removed?.success && lastInstallDiagnostic) lastInstallDiagnostic.details += '\nF50_INSTALL_WARNING=download_cache_cleanup_failed';
-    }
-    return installed;
-  }, null, true);
-}
-
-async function chooseF50Package() {
-  if (!f50PackageInput) {
-    f50PackageInput = document.createElement('input');
-    f50PackageInput.type = 'file';
-    f50PackageInput.accept = '.zip,application/zip';
-    f50PackageInput.hidden = true;
-    document.body.appendChild(f50PackageInput);
-    f50PackageInput.onchange = async () => {
-      const file = f50PackageInput.files && f50PackageInput.files[0];
-    f50PackageInput.value = '';
-    if (!file) return;
-    await runCriticalOperation('安装核心', async () => {
-        if (!(await confirmF50OperationNotInFlight())) return false;
-        lastInstallDiagnostic = null;
-        let uploaded = '';
-        let startedInstall = false;
-        try {
-          operationStage('检查本地组件包');
-          const header = new Uint8Array(await file.slice(0, 4).arrayBuffer());
-          if (header.length !== 4 || header[0] !== 0x50 || header[1] !== 0x4b || header[2] !== 0x03 || header[3] !== 0x04) {
-            throw new Error('所选文件不是 ZIP 组件包；请重新选择完整的组件包。');
-          }
-          operationStage('获取安装锁');
-          const ready = await ensureF50InstallLease();
-          if (!ready.success) throw new Error(ready.content);
-          await cleanupF50UploadedPackage();
-          markF50OperationInFlight('安装');
-          operationStage('上传组件包');
-          uploaded = await uploadFileToDevice(file);
-          try { localStorage.setItem(F50_UPLOAD_MARK, uploaded); } catch (_) {}
-          startedInstall = true;
-          return await installF50PackageAtDevicePath(uploaded);
-        } catch (error) {
-          if (error?.name === 'OperationCancelled') return false;
-          if (!startedInstall) clearF50OperationInFlight();
-          lastInstallDiagnostic = f50Diagnostic(error && (error.message || String(error)));
-          operationFinish(false, lastInstallDiagnostic.summary);
-          return false;
-        } finally {
-          if (uploaded) {
-            try {
-              await cleanupF50UploadedPackage(uploaded);
-            } catch (cleanupError) {
-              if (cleanupError?.name !== 'OperationCancelled') {
-                if (lastInstallDiagnostic) lastInstallDiagnostic.details += '\nF50_INSTALL_WARNING=uploaded_package_cleanup_failed';
-                createToast('临时上传文件删除失败；安装结果未受影响。', 'yellow', 7000);
-              }
-            }
-          }
-        }
-      }, null, true);
-    };
   }
-  f50PackageInput.click();
+  operationStage('复查卸载结果', stages.length, stages.length+1);
+  let finalResponse;
+  try {
+    // Independent read-only proof: no new cancellable worker or plugin directory is created by the wrapper.
+    finalResponse = f50ShellReply(await hostRunShellWithRoot.call(globalThis, buildF50FinalCheckScript(), 25000));
+  } catch (error) {
+    finalResponse = {success:false, content:'F50_CHECK_UNKNOWN=final_transport\n' + f50Diagnostic(error?.message || String(error)).details};
+  }
+  if (uploadRemains) finalResponse.content += '\nF50_REMAINS=uploaded_package';
+  const verdict = f50UninstallVerdict(finalResponse);
+  const ok = verdict.ok && !operationBlocked && !failedStage;
+  const details = diagnostics.map(item => 'STAGE=' + item.stage + '\nTRANSPORT_OK=' + Number(item.transportOk) + '\n' + item.detail).join('\n')
+    + '\nFINAL_TRANSPORT_OK=' + Number(finalResponse?.success === true) + '\n' + verdict.detail;
+  const summary = ok ? '猫猫及全部组件数据已卸载'
+    : operationBlocked ? '卸载失败：设备操作锁检查未通过；请查看“状态与日志”'
+    : failedStage ? '卸载失败：' + failedStage + '失败' + (failedStageIndex === 1
+      ? '；核心已停止、组件仍在，可重试卸载' : '；请查看“状态与日志”')
+    : uploadRemains ? '卸载未完成：临时上传包清理失败，请重试卸载。详情见“状态与日志”'
+    : verdict.code === 'residual' ? '卸载失败：仍有猫猫残留；残留项见“状态与日志”'
+    : '卸载失败：无法读取最终状态；请检查设备连接后重试';
+  const result = {...verdict, ok, code:operationBlocked ? 'operation_busy' : failedStage ? 'stage_failed' : verdict.code, summary, details};
+  lastInstallDiagnostic = {...result, diagnostics};
+  return result;
+}
+function buildF50CleanupScript(forUninstall = false) {
+  return buildF50MaintenanceFunctions('cleanup') + (forUninstall ? buildF50ConfigTransactionFunctions() : '') + `
+F50_WORK=$(mktemp -d "$F50_DATA/.f50-clean.XXXXXX") || exit 1
+trap 'rm -rf "$F50_WORK"' EXIT
+${forUninstall ? `if ! f50_install_lock_idle; then
+  # 卸载随后会删掉整个目录，只有无法排除「真有安装在跑」的形态才挡住这条出口。
+  # extra_lock_entry 不可能是正常安装（安装只写 pid），可以安全降级为告警。
+  case "$f50_install_lock_reason" in installer_running|legacy_lock_record|process_table_unreadable|unsafe_lock_path) echo F50_CLEAN_ERROR=installation_active_or_invalid; exit 1 ;; esac
+  echo F50_CLEAN_WARNING=stale_install_lock
+fi
+if [ -e "$F50_DATA/clash.install.lock.d" ] || [ -L "$F50_DATA/clash.install.lock.d" ]; then
+  rm -rf "$F50_DATA/clash.install.lock.d" || exit 1
+fi
+if [ -d "$F50_ROOT/Tools/gist-sync/activation" ]; then
+  KANO_GIST_TRANSACTION=$(cat "$F50_ROOT/Tools/gist-sync/activation/id" 2>/dev/null)
+  export KANO_GIST_TRANSACTION
+fi
+${buildF50ConfigTxRecoverLoop('echo F50_CLEAN_WARNING=uninstall_config_restore_failed')}` : ''}
+f50_inspect || exit 1
+if [ "$F50_OLD_FOUND" = 1 ]; then
+  f50_clean_environment || exit 1
+else
+  echo F50_CLEAN_STATE=skipped_no_old_environment
+fi
+echo F50_CLEAN_OK=1
+`;
+}
+function buildF50FinalCheckScript() {
+  return buildF50MaintenanceFunctions('final') + `
+F50_WORK=$(mktemp -d "$F50_DATA/.f50-verify.XXXXXX") || { echo F50_CHECK_UNKNOWN=verify_workdir; echo F50_UNINSTALL_STATE=unknown; exit 1; }
+trap 'rm -rf "$F50_WORK"' EXIT
+f50_final_probe
+if ! rm -rf "$F50_WORK"; then echo F50_REMAINS=verification_workdir; F50_FINAL_REMAINS=1; fi
+trap - EXIT
+if [ "$F50_FINAL_REMAINS" = 1 ]; then echo F50_UNINSTALL_STATE=residual; exit 1; fi
+if [ "$F50_FINAL_UNKNOWN" = 1 ]; then echo F50_UNINSTALL_STATE=unknown; exit 1; fi
+echo F50_UNINSTALL_STATE=clean
+echo UNINSTALL_VERIFIED
+`;
+}
+function buildUninstallStages() { return [
+  {title:'停止猫猫并恢复网络', timeout:60000, script:buildF50CleanupScript(true)},
+  {title:'移除猫猫开机启动项', timeout:15000, script:`set -e
+if [ -f ${shellQuote(BOOT_FILE)} ]; then
+  ${removeBootLinesCmd({ removeGist: true })}
+fi
+if [ -f /data/f50_boot_fix/clash_boot.sh ]; then rm -f /data/f50_boot_fix/clash_boot.sh; fi
+echo F50_BOOT_REMOVED
+`},
+  {title:'删除猫猫组件和数据', timeout:45000, script:buildF50MaintenanceFunctions('remove') + `
+F50_WORK=$(mktemp -d "$F50_DATA/.f50-delete.XXXXXX") || exit 1
+trap 'rm -rf "$F50_WORK"' EXIT
+# Do not erase recoverable runtime files while owned processes or interception are demonstrably active.
+f50_runtime_guard || exit 1
+f50_remove_artifacts || exit 1
+delete_rc=0
+${removePluginOwnedArtifactsCmd()} || delete_rc=1
+[ "$delete_rc" = 0 ] && echo UNINSTALL_NO_BACKUP_DONE
+exit "$delete_rc"
+`},
+]; }
+  // 安装锁判定失败时，设备端只给出原因码；这里换成用户能照做的说明。
+  const f50InstallLockSummary = (reason, pid) => {
+    const owner = pid ? `（pid ${pid}）` : '';
+    switch (reason) {
+      case 'installer_running': return `安装或更新仍在进行${owner}，等它结束后重试`;
+      case 'legacy_lock_record': return `安装锁是旧版本留下的记录${owner}；确认没有安装在运行后，可在“检查修复”中清理安装锁`;
+      case 'extra_lock_entry': return '安装锁目录里有额外文件，无法自动回收；请在“检查修复”中清理安装锁';
+      case 'unsafe_lock_path': return '安装锁路径异常（符号链接），需要人工处理';
+      case 'lock_not_removable': return '安装锁残留但无法自动删除；请在“检查修复”中清理安装锁';
+      case 'process_table_unreadable': return '无法读取进程表，不能判断安装是否结束；请检查设备状态后重试';
+      default: return '安装事务未结束；详见“状态与日志”';
+    }
+  };
+
+  const networkRescue = async ({ showOutput = true, preempt = false, opener } = {}) => {
+  if (recoveryInProgress) return false;
+  recoveryInProgress = true;
+  const interruptedOperations = [];
+  if (preempt) {
+    try {
+      const checked = f50ShellReply(await hostRunShellWithRoot.call(globalThis,
+        buildF50ShellBase() + buildF50ProcessHelpers() + buildF50RecoveryEligibilityFunctions() + '\nF50_RECOVERY_PREEMPT=1 f50_recovery_eligible', 10000));
+      if (!checked?.success || !/^F50_RECOVERY_ELIGIBLE=1$/m.test(String(checked.content || ''))) {
+        const content = String(checked?.content || '');
+        const detail = f50Diagnostic(content || 'F50_RECOVERY_STATE=check_unconfirmed').details;
+        const lockReason = (content.match(/^F50_INSTALL_LOCK_REASON=(.+)$/m) || [])[1] || '';
+        const lockPid = (content.match(/^F50_INSTALL_LOCK_PID=(\d+)$/m) || [])[1] || '';
+        const summary = /^F50_RECOVERY_ELIGIBLE=0$/m.test(content)
+          ? '恢复失败：' + f50InstallLockSummary(lockReason, lockPid)
+          : '恢复失败：无法读取设备状态；请检查设备连接后重试';
+        createToast(summary, 'red', 12000);
+        lastInstallDiagnostic = { ...f50Diagnostic(detail), ok: false, summary };
+        recoveryInProgress = false;
+        return false;
+      }
+    } catch (error) {
+      lastInstallDiagnostic = { ...f50Diagnostic(error.message || String(error)), ok: false, summary: '恢复失败：无法读取设备状态' };
+      createToast('恢复失败：无法读取设备状态；请检查设备连接后重试', 'red', 12000);
+      recoveryInProgress = false;
+      return false;
+    }
+    for (const op of [activeCriticalOperation, transientShellOperation]) {
+      if (!op) continue;
+      interruptedOperations.push(op);
+      op.token.cancelled = true;
+      clearInterval(op.heartbeat);
+    }
+  }
+  const own = preempt || !activeCriticalOperation;
+  const progress = own ? createOperationProgress('恢复网络') : activeCriticalOperation.progress;
+  try {
+    if (progress) progress.stage('停止进程并释放接管规则');
+    let nativeDetail = '';
+    // Normal stop/rollback retains the known backend's journal restoration. Manual rescue never needs it.
+    if (!preempt && !deviceTaskUncertain) {
+      try {
+        const trusted = await runShellWithRoot(`hash=$(sha256sum ${shellQuote(CLASH_SERVICE)} 2>/dev/null | awk '{print $1}')
+case "$hash" in ${F50_TRUSTED_SERVICE_HASHES.join('|')}) echo F50_NATIVE_RECOVERY_TRUSTED=1 ;; esac`, 5000);
+        if (trusted.success && /^F50_NATIVE_RECOVERY_TRUSTED=1$/m.test(String(trusted.content || ''))) {
+          const native = await f50Command('recover', 60000);
+          nativeDetail = 'F50_NATIVE_RECOVERY_RC=' + (native.success ? '0' : '1') + '\n' + f50Diagnostic(native.content).details + '\n';
+        }
+      } catch (error) { nativeDetail = 'F50_NATIVE_RECOVERY_UNCONFIRMED=1\n' + f50Diagnostic(error.message || String(error)).details + '\n'; }
+    }
+    if (!preempt && activeCriticalOperation && !activeCriticalOperation.leaseOwned) {
+      throw new Error('未取得设备操作租约；停止操作未执行，请等待其他页面任务结束');
+    }
+    const canResume = !preempt && activeCriticalOperation?.leaseOwned && !activeCriticalOperation.uncertain &&
+      !activeCriticalOperation.token.cancelled && !activeCriticalOperation.requests;
+    const resumeTag = canResume ? f50TaskTag(activeCriticalOperation.token) : '';
+    const r = f50ShellReply(await hostRunShellWithRoot.call(globalThis, buildF50EmergencyScript(resumeTag, !preempt && !canResume), 120000));
+    const ok = !!r.success && /^RECOVERY_VERIFIED$/m.test(String(r.content || ''));
+    if (ok) {
+      for (const op of interruptedOperations) { op.recovered = true; op.leaseOwned = false; }
+      deviceTaskUncertain = false;
+    } else deviceTaskUncertain = true;
+    const confirmed = ok || /^F50_(CLEAN_ERROR=|RECOVERY_(PARTIAL=1|ELIGIBLE=0|STATE=))/m.test(String(r.content || ''));
+    const summary = ok ? (/^F50_RECOVERY_BACKUP=/m.test(r.content) ? '网络接管已释放，配置备份已保留' : '网络接管已释放')
+      : /^F50_NETWORK_RELEASED=1$/m.test(r.content) ? (/^F50_RECOVERY_CONFIG_FAILED=1$/m.test(r.content)
+        ? '网络接管已释放，但配置恢复失败；详见“状态与日志”' : '网络规则已释放，但配置恢复失败；详见“状态与日志”')
+      : confirmed ? '恢复失败；详见“状态与日志”' : '恢复失败：无法读取执行结果；请检查设备连接后重试';
+    lastInstallDiagnostic = { ...f50Diagnostic(nativeDetail + r.content), ok,
+      summary };
+    invalidateStatusSnapshot(); invalidateBinarySnapshot(); runtimePreflightCache = null;
+    const resultDetail = ok ? '已停止核心并释放网络接管' : summary;
+    if (own) { if (progress) progress.finish(ok, resultDetail); }
+    else { operationFinish(ok, resultDetail); if (progress && ok) progress.stage('网络清理完成；正在等待设备租约释放'); }
+    if (ok) renderRuntimeStatus('stopped', '猫猫 - 已停止', document.querySelector('#running_mm'));
+    const resultToast = [summary, ok ? 'green' : 'red', ok ? 5000 : 15000];
+    if (!own && ok) activeCriticalOperation.finalToast = resultToast;
+    else createToast(...resultToast);
+    if (showOutput || !ok) showInfoDialog('mm_network_rescue', ok ? (own ? '恢复完成' : '网络清理完成；正在收尾') : '恢复失败', '<pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:400px;overflow:auto">' + safeTextToHtml(sanitizeSubscriptionSecrets(r.content || '')) + '</pre>', opener);
+    return ok;
+  } catch (error) {
+    deviceTaskUncertain = true;
+    lastInstallDiagnostic = { ...f50Diagnostic(error.message || String(error)), ok: false, summary: '恢复失败：无法读取执行结果' };
+    if (own) { if (progress) progress.finish(false, '恢复失败；请检查设备连接后重试'); }
+    else operationFinish(false, '恢复失败；请检查设备连接后重试');
+    createToast('恢复失败：无法读取执行结果；请检查设备连接后重试', 'red', 12000); return false;
+  } finally { recoveryInProgress = false; syncCriticalOperationStatus(); }
+};
+
+function f50AssertSafeJsonNumbers(value) {
+  if (typeof value === 'number' && (!Number.isFinite(value) || Number.isInteger(value) && !Number.isSafeInteger(value))) throw new Error('YAML number exceeds safe JSON precision; use a quoted string');
+  if (Array.isArray(value)) value.forEach(f50AssertSafeJsonNumbers);
+  else if (value && typeof value === 'object') Object.values(value).forEach(f50AssertSafeJsonNumbers);
 }
 
+function f50HealthLayers({pid='',api={},panel={},provider={}}={}) {
+  let providers='无法读取节点来源状态';
+  // 总览不能只看请求是否成功：解析失败与部分来源读不到同样是异常，需要一并汇总。
+  let providerProblems=['节点来源读取失败'];
+  if (provider.success) {
+    try {
+      const value=JSON.parse(provider.responseText || '');
+      if (!value.providers || typeof value.providers!=='object') throw Error('invalid provider snapshot');
+      const entries=Object.values(value.providers);
+      const known=entries.filter(item=>Array.isArray(item?.proxies));
+      if (known.length===entries.length) {
+        providers=`${entries.length} 个来源，${known.reduce((n,item)=>n+item.proxies.length,0)} 个已加载节点`;
+        providerProblems=[];
+      } else {
+        providers='部分节点来源状态无法读取';
+        providerProblems=[`${entries.length-known.length} 个节点来源状态无法读取`];
+      }
+    } catch (_) { providers='响应格式不正确'; providerProblems=['节点来源响应格式不正确']; }
+  }
+  return {core:pid?'进程存在':'未检测到核心进程',
+    api:api.success?'可访问':'访问失败',
+    panel:panel.success && /F50_PANEL_HTTP_STATUS=200/.test(panel.content || '')?'可访问':'访问失败',providers,
+    providerProblems,
+    // 数据面接管与代理连通性无法从进程/API 状态推出，合并成一行说明，不再各占一行。
+    unverified:'数据面接管、代理连通性'};
+}
+let f50BackendReady = false;
+async function ensureCompatBackend() {
+  if (f50BackendReady) return true;
+  const r = await runShellWithRoot(`set -e
+${buildF50HttpSubscriptionPatchScript()} || exit 1
+sh /data/clash/Scripts/Clash.Service version`, 15000);
+  f50BackendReady = !!r.success && /^F50_CONTROLLER=\S+/m.test(String(r.content || ''));
+  if (!f50BackendReady) createToast(/controller_http_patch_/.test(String(r.content || '')) ? 'HTTP 订阅兼容修复失败；请改用配套组件包重试。' : '组件尚未就绪；请先点击“在线安装/更新”或“导入组件包”。', 'red', 9000);
+  return f50BackendReady;
+}
 
+let lastInstallDiagnostic = null;
+// @f50-section:start diagnostic_block
+const F50_DIAGNOSTIC_LABELS = {
+  gist_components_missing: '当前组件包不含 Gist 同步组件；请导入随附的 RC4 完整组件包。原组件未替换。',
+  gist_manifest_mismatch: 'Gist 组件清单版本不匹配；请重新获取配套完整组件包。',
+  gist_component_hash_mismatch: 'Gist 组件缺失或校验失败；请重新获取完整组件包。',
+  gist_runtime_probe_failed: 'Gist 程序无法在设备上执行；请检查 ARM64 架构与组件版本是否配套。',
+  gist_age_runtime_probe_failed: '完整组件中的 age 无法执行或版本不匹配；请重新导入配套完整组件包。',
+  gist_permission_failed: '安装失败：无法设置 Gist 组件的执行权限。',
+  gist_script_invalid: '安装失败：Gist 组件脚本校验未通过。',
+  gist_backup_cleanup_failed: '组件已安装，但旧同步数据副本清理失败；请按原恢复流程处理，不要重复提交任务。',
+  gist_transient_cleanup_failed: '同步临时数据清理失败；原组件未被替换。',
+  zip_missing_or_empty: '组件包不存在或内容为空；请重新上传。',
+  backup_already_exists: '安装备份目录已存在；请先在“状态与日志”确认上次安装结果。',
+  backup_rename_failed: '无法备份现有组件目录；安装已停止。',
+  controller_http_patch_failed: '控制器 HTTP 订阅兼容修复失败；请重新获取配套组件包。',
+  data_size_unknown: '无法读取现有组件大小；请检查设备存储状态后重试。',
+  data_space_unknown: '无法读取设备可用空间；请检查设备存储状态后重试。',
+  executable_permission_failed: '无法设置组件执行权限；请检查设备存储权限。',
+  gist_preserve_failed: '无法保留原 Gist 同步数据；安装已停止。',
+  invalid_package_root: '组件包目录结构无效；请重新获取配套组件包。',
+  lock_write_failed: '无法写入安装任务记录；请检查设备存储权限与空间。',
+  package_directory_failed: '无法创建组件目录；请检查设备存储权限与空间。',
+  patch_merge_failed: '增量组件合并失败；请检查可用空间或改用完整组件包。',
+  stage_create_failed: '无法创建安装临时目录；请检查设备存储权限与空间。',
+  stale_latch_remove_failed: '无法清理旧停止标记；安装已停止。',
+  stopped_latch_failed: '无法保存组件停止状态；安装已停止。',
+  target_changed_during_install: '安装期间组件目录发生变化；请确认没有其他安装任务后重试。',
+  target_symlink: '组件目录是符号链接；请检查 /data/clash 的实际位置。',
+  template_missing: '组件包缺少配置模板；请重新获取完整组件包。',
+  template_not_yaml_map: '组件包配置模板格式错误；请重新获取完整组件包。',
+  unexpected_panel_payload: '组件包包含不支持的面板；请重新获取配套组件包。',
+  user_data_symlink: '用户数据包含符号链接，无法安全保留；安装已停止。',
+  uploaded_package_cleanup_failed: '临时上传文件删除失败；请确认设备空闲后重新安装，系统会再次清理。',
+  archive_size_unknown: '安装失败：无法读取 ZIP 解压后的大小。',
+  data_space_insufficient_for_archive: '存储空间不足，无法完成解压与回滚；组件未被替换。',
+  controller_interface_incompatible: '控制器缺少所需命令接口；当前操作无法继续。',
+  config_transaction_pending: '操作失败：配置事务尚未收尾；请先执行“恢复网络”后重试。',
+  install_transaction_pending: '启动失败：上次安装事务尚未结束；请先执行“恢复网络”后重试，事务日志已保留。',
+  data_space_low: '安装未执行：设备 /data 可用空间不足 50 MB；请清理空间后重试。',
+  mips_core_version_unavailable: '无法读取 Mihomo 版本；请确认核心文件存在且可执行。',
+  tun_policy_apply_failed: 'TUN 已启动，但网络接管规则应用失败；请执行“恢复网络”后重试。',
+  tun_policy_verify_failed: 'TUN 已启动，但接管规则校验未通过；请执行“恢复网络”后重试。',
+  tun_return_route_apply_failed: 'TUN 已启动，但 IPv6 回程路由写入失败；IPv6 出站可能不可用。',
+  tun_return_route_verify_failed: 'TUN 已启动，但 IPv6 回程路由校验未通过；IPv6 出站可能不可用。',
+  tun6_address_query_failed: '无法读取 KanoTun 的 IPv6 地址；请确认 TUN 接口已创建且 IPv6 已开启。',
+  tun6_address_parse_failed: 'KanoTun 的 IPv6 地址无法解析；请检查接口地址是否异常。',
+  tun6_route_query_failed: '无法查询 IPv6 路由表；请检查设备 ip 命令与权限。',
+  unzip_missing: '安装未执行：设备缺少解压程序。',
+  archive_list_failed: '无法读取 ZIP 目录；请重新上传有效的组件包。',
+  unsafe_archive_path: '组件包包含越界路径，已拒绝解压。',
+  archive_symlink: '组件包包含符号链接；安装已停止，现有组件未替换。',
+  unzip_failed: '组件包解压失败或超时；旧组件尚未替换。',
+  missing_controller: '组件包缺少控制器；旧组件尚未替换。',
+  missing_core: '全新安装需要包含 Mihomo 内核的组件包；当前组件包不含内核。',
+  controller_not_executable: '控制器无法执行；请检查设备架构与执行权限。',
+  core_not_executable: 'Mihomo 内核无法执行；请检查设备架构与执行权限。',
+  yaml_parser_not_executable: '配置解析组件（yq）无法执行；请检查设备架构与执行权限。',
+  secret_write_failed: '控制密钥写入失败；原配置未被替换。',
+  secret_ensure_failed: '控制密钥补全失败；核心未启动。',
+  panel_config_write_failed: 'Zashboard 配置写入失败；核心未启动。',
+  service_script_invalid: 'Clash.Service 存在 Shell 语法错误；旧组件尚未替换。',
+  service_script_failed: 'Clash.Service 无法调用控制器；旧组件尚未替换。',
+  controller_protocol_mismatch: '控制器与当前页面的接口版本不兼容；请使用配套的 JS 与组件包。',
+  service_protocol_mismatch: '服务脚本与控制器版本不配套；请使用同一套组件包。',
+  panel_candidate_rejected: '组件包中的面板不是有效的 Zashboard；已保留原面板。',
+  panel_postcheck_failed: 'Zashboard 替换后校验未通过；已回滚本次安装。',
+  missing_service_wrapper: '组件包缺少启动包装器 Clash.Service；安装已停止。',
+  service_patch_failed: '启动组件更新失败；请重新安装组件包。',
+  invalid_subscription: '订阅地址未配置或无效；请填写不含账号信息的 HTTP 或 HTTPS 订阅地址。',
+  invalid_config: '用户配置格式错误；请修正 YAML/JSON 后重试，原配置未被覆盖。',
+  configuration_missing: '组件包不含初始配置；原安装未改动。',
+  old_environment_inspection_failed: '旧运行环境检查失败；安装已停止。',
+  old_environment_cleanup_failed: '旧运行环境清理失败；安装已停止，现有组件未替换。',
+  finalization_failed: '安装事务收尾失败；请查看“状态与日志”确认最终状态。',
+  installation_busy: '另一个安装事务仍在进行；本次安装未执行，现有安装未改动。',
+  preserve_user_data_failed: '未能保留用户配置；安装已取消。',
+  commit_failed: '组件目录替换失败；请查看回滚结果。',
+  network_apply_failed: '网络接管规则应用失败；请查看具体的防火墙或路由错误。',
+  service_finalize_failed: '核心已启动，但 Service 收尾失败；请查看面板重载诊断。',
+  service_failed: '服务脚本执行失败；请查看“状态与日志”。',
+  unsupported_proxy_type: '当前 Mihomo 核心不支持配置中的节点类型。',
+  start_timeout: '启动失败：等待核心启动超时；请查看“状态与日志”。',
+  activation_unverified: '启动失败：服务未返回启动结果。',
+  activation_failed: '新组件启动失败；请查看后端返回的具体原因。',
+  interrupted: '安装失败：任务已中断。',
+  transaction_interrupted: '安装失败：安装事务被中断；请查看“状态与日志”。',
+  config_probe_failed: '配置读取超时或解析组件执行失败；用户配置未被覆盖。',
+  process_respawned: '停止核心后仍检测到猫猫进程；安装已停止。',
+  process_table_unreadable: '无法读取进程表；后续操作已停止。',
+  journal_restore_incomplete: '网络参数或配置事务恢复失败；安装已停止。',
+  network_rules_remain: '猫猫网络规则仍有残留；安装已停止。',
+  owned_route_table_still_used_by_foreign_rule: '猫猫路由表仍被其他规则引用；未删除共享路由。',
+};
+const F50_CURL_ERRORS = { 6: '域名解析失败', 7: '无法连接下载服务器', 22: '下载服务器返回错误状态', 28: '下载超时', 35: 'SSL 握手失败', 47: '重定向次数过多', 56: '接收下载数据中断', 60: '下载服务器 SSL 证书无效' };
+function f50Diagnostic(content, fallback = '操作失败') {
+  const safe = sanitizeSubscriptionSecrets(String(content || ''))
+    .replace(/(?:https?|ss|ssr|vmess|vless|trojan|tuic|hysteria2?):\/\/[^\s"'<>]+/gi, '[URL_REDACTED]')
+    .split(/\r?\n/).map(line => /["']?(?:password|passwd|secret|token|authorization|access_token)["']?\s*[:=]/i.test(line) ? '[SENSITIVE_ERROR_REDACTED]' : line).join('\n');
+  const lines = safe.split(/\r?\n/);
+  const get = key => { const row = lines.find(s => s.startsWith(key + '=')); return row ? row.slice(key.length + 1).trim() : ''; };
+  const code = get('F50_INSTALL_CODE') || get('F50_START_CODE') || get('F50_CLEAN_ERROR') || get('KANO_INSTALL_ERROR');
+  const backend = get('F50_INSTALL_CAUSE') || get('F50_ERROR');
+  const unsupportedProxyType = code === 'service_failed' && /^provider .+: node validation failed:/.test(backend)
+    && /\bproxy \d+: unsupport(?:ed)? proxy type:/.test(safe);
+  const cleanup = get('F50_CLEAN_ERROR');
+  const cause = backend || cleanup || code;
+  const labels = F50_DIAGNOSTIC_LABELS;
+  let summary = labels[code] || labels[cause] || cause || lines.find(line => line.trim()) || fallback;
+  if (/^F50_OPERATION_BUSY$/m.test(safe)) summary = '设备操作锁被上次未完成的操作占用；已自动尝试恢复未成功，请稍后重试或执行“恢复网络”。';
+  if (/^F50_OPERATION_RECOVERY_BUSY$/m.test(safe)) summary = '设备任务记录锁被占用；请稍后重试，持续占用时执行“恢复网络”。';
+  const downloadFailure = safe.match(/^ARCHIVE_DOWNLOAD_FAILED=(\d+)$/m);
+  if (downloadFailure) {
+    summary = '组件包下载失败：' + (F50_CURL_ERRORS[Number(downloadFailure[1])] || ('curl 退出码 ' + downloadFailure[1])) + '；已依次尝试全部下载源，详见下方日志。';
+  }
+  if (code === 'old_environment_cleanup_failed' && cleanup) summary += ' ' + (labels[cleanup] || cleanup);
+  if (!downloadFailure && !code && /timeout|timed out|超时/i.test(safe)) summary = '操作失败：设备命令超时；请查看“状态与日志”。';
+  if (/subscription URL must (?:be HTTPS without userinfo|use HTTP\(S\), no userinfo)|empty provider URL/i.test(cause)) summary = labels.invalid_subscription;
+  else if (cause === 'original_config_invalid') {
+    const detail = lines.find(line => /^F50_CONFIG_TEST_DETAIL=.*(?:level=["']?(?:error|fatal)|parse config|yaml:)/i.test(line)) || lines.find(line => line.startsWith('F50_CONFIG_TEST_DETAIL='));
+    summary = '用户配置恢复后未通过核心校验' + (detail ? '：' + detail.slice('F50_CONFIG_TEST_DETAIL='.length).trim() : '；详见下方校验详情。');
+  }
+  else if (/CONFIG_TEST_FAILED|configuration is not a YAML mapping|yq parse failed|rules must be a list/i.test(cause)) summary = '配置校验未通过；请检查配置格式与策略引用。';
+  else if (/policy|iptables|ip6tables|route|downstream|network|TUN|listener/i.test(cause) && code === 'activation_failed') summary = '网络接管规则应用失败：' + cause;
+  else if (unsupportedProxyType) summary = labels.unsupported_proxy_type;
+  else if (['activation_failed','service_failed','network_apply_failed'].includes(code) && backend) summary = '启动失败：' + backend;
+  const serviceRc = (lines.filter(line => line.startsWith('START_SERVICE_RC=')).pop() || '').slice('START_SERVICE_RC='.length).trim();
+  if (!backend && (serviceRc === '124' || serviceRc === '137')) summary = '启动失败：等待核心启动超时；请查看“状态与日志”。';
+  const rollback = get('F50_ROLLBACK');
+  if (rollback && !['restored', 'restored_stopped'].includes(rollback)) summary += '；回滚失败：' + rollback;
+  else if (rollback === 'restored') summary += '；已恢复安装前状态。';
+  const componentsInstalled = get('F50_INSTALL_COMPONENTS_OK') === '1';
+  const transactionState = get('F50_INSTALL_TRANSACTION_STATE') || 'unknown';
+  if (componentsInstalled && transactionState !== 'complete') {
+    const installed = get('F50_INSTALL_STATUS') === 'installed_running'
+      ? '组件已安装并启动' : '组件已安装，核心保持停止';
+    const warning = lines.filter(line => /^F50_INSTALL_WARNING=(?!previous_components_retained$)/.test(line)).pop() || '';
+    const reason = warning.slice('F50_INSTALL_WARNING='.length) || code || transactionState;
+    summary = installed + '；事务收尾失败（' + reason + '），组件未回滚。';
+  }
+  const keyLines = lines.filter(line => /^(F50_(?:INSTALL_[A-Z_]+|CONFIG_STATE|BACKUP_LEFT|ERROR|START_(?:CODE|OK)|ROLLBACK|RECOVERY_[A-Z_]+)|KANO_INSTALL_OK|START_SERVICE_RC|START_STATE)=/.test(line));
+  const details = safe.length <= 6000 ? safe : keyLines.slice(0, 12).join('\n').slice(0, 2500) + '\n[OUTPUT_TRUNCATED]\n' + safe.slice(-3500);
+  return {code, summary: summary.slice(0, 280), details, serviceRc, rollback, componentsInstalled, transactionState,
+    ...(unsupportedProxyType ? {unsupportedProxyType: true} : {}), ok: false};
+}
+function f50Error(content) { return f50Diagnostic(content).summary; }
+
+// 反馈截图只使用固定文案、已知错误码和数值，原始设备输出留在“状态与日志”。
+function f50InstallReport(diagnostic, phase) {
+  const {details = '', componentsInstalled, rollback, serviceRc} = diagnostic;
+  let code = Object.hasOwn(F50_DIAGNOSTIC_LABELS, diagnostic.code) ? diagnostic.code : '';
+  const archiveError = [...details.matchAll(/^ARCHIVE_(?:DOWNLOAD_FAILED|VERIFY_FAILED)=(\d{1,3}|unzip_missing|zip)$/gm)].pop()?.[1];
+  const curl = /^\d+$/.test(archiveError) ? archiveError : '';
+  const space = details.match(/^F50_SPACE_KB=available:(\d+) required:(\d+)$/m);
+  const http = details.match(/^HTTP (\d{3})$/m)?.[1];
+  const busy = details.match(/^F50_OPERATION_(?:RECOVERY_)?BUSY$/m)?.[0];
+  const cleanup = details.match(/^F50_CLEAN_ERROR=(ip6?tables_(?:missing|snapshot_failed|(?:nat|mangle|filter)_unreadable)|route_snapshot_failed|journal_restore_incomplete|network_rules_remain|process_table_unreadable|process_respawned|tun_ownership_unverified|owned_route_table_still_used_by_foreign_rule)$/m)?.[1];
+  if (/^ARCHIVE_SPACE_LOW=/m.test(details)) code = 'data_space_low';
+  if (archiveError === 'unzip_missing') code = 'unzip_missing';
+  if (archiveError === 'zip') code = 'archive_list_failed';
+  let stage = '执行安装', reason = F50_DIAGNOSTIC_LABELS[code]?.split('；')[0], action = '打开“状态与日志”查看最近一次安装详情，确认设备空闲后重试。';
+  if (/^F50_ERROR=device_completion_unknown$/m.test(details)) {
+    stage = '确认设备执行结果'; code = 'device_completion_unknown';
+    reason = '页面没有收到执行回执，设备可能仍在安装。';
+    action = '先重新连接 F50，查看“状态与日志”。确认任务已结束后再执行“恢复网络”。';
+  } else if (/^F50_ERROR=gist_transaction_pending$/m.test(details)) {
+    stage = '检查同步任务'; code = 'gist_transaction_pending';
+    reason = '上次 Gist 同步尚未完成。'; action = '先在 Gist 加密同步中确认上次同步结果，完成恢复后再安装。';
+  } else if (busy || code === 'installation_busy' || code === 'install_transaction_pending') {
+    stage = '获取安装锁'; code = busy || code;
+    reason = '设备上仍有任务或上次安装留下的操作锁。';
+    action = '等待其他页面的任务结束。确认没有安装或更新在运行后，点“恢复网络”再重试。';
+  } else if (code.startsWith('data_space_') || /No space left on device/i.test(details)) {
+    stage = '检查存储空间';
+    if (space) reason = '设备 /data 可用 ' + Math.floor(space[1]/1024) + ' MiB，本次安装需要 ' + Math.ceil(space[2]/1024) + ' MiB。';
+    else if (/No space left on device/i.test(details)) { code = 'data_space_low'; reason = '设备写入文件时空间不足。'; }
+    action = code === 'data_space_unknown' ? '检查 /data 是否正常挂载，确认管理页有读取权限。' : '清理设备上的无用文件，腾出足够空间后重试。无需删除订阅配置。';
+  } else if (code === 'uploaded_package_cleanup_failed') {
+    stage = '清理上次上传的组件包'; action = '确认其他安装已结束，检查 UFI 上传目录的写入权限后重试。';
+  } else if (phase === '上传组件包' && !code) {
+    stage = phase; code = http ? 'HTTP ' + http : 'upload_failed';
+    reason = http === '413' ? '上传的组件包超过了服务端大小限制。' : http ? '设备拒绝了上传请求。' : '未收到有效的上传结果。';
+    action = http === '413' ? '改用“在线安装/更新”。' : '重新连接 F50 管理页后再上传，或改用“在线安装/更新”。';
+  } else if (phase === '检查本地组件包') {
+    stage = phase; code = details.includes('不是 ZIP') ? 'invalid_zip' : 'file_unreadable';
+    reason = code === 'invalid_zip' ? '所选文件不是有效的 ZIP 组件包。' : '浏览器无法读取所选文件。';
+    action = '将完整组件包下载到本机，直接选择 ZIP 文件，不要解压。';
+  } else if (/^(archive_|zip_|unzip_|unsafe_archive|invalid_package_root)/.test(code)) {
+    stage = code === 'unzip_failed' ? '解压组件包' : '校验组件包';
+    action = code === 'unzip_missing' ? '先在设备上恢复 unzip 工具，再重新安装。' : '重新下载完整 ZIP 包，用“导入组件包”安装，避免复用原缓存。';
+  } else if (/^F50_ERROR=curl_executable_unavailable$/m.test(details) && !code) {
+    stage = '准备下载组件包'; code = 'curl_executable_unavailable';
+    reason = '设备上没有可用的 curl 下载工具。'; action = '在手机或电脑上下载完整 ZIP 包，再点“导入组件包”。';
+  } else if (curl || (/^下载组件包|^下载并校验组件包/.test(phase) && !code)) {
+    stage = '下载组件包'; code = curl ? 'curl ' + curl : 'download_failed';
+    reason = curl ? (F50_CURL_ERRORS[curl] || '下载请求未完成') + '，未能获取完整组件包。' : '设备未能下载完整组件包。';
+    action = '检查 F50 的' + (curl === '6' ? ' DNS 和联网状态' : '联网状态和系统时间') + '，也可以手动下载 ZIP 后点“导入组件包”。';
+  } else if (cleanup || /^old_environment_|^process_|^network_rules_remain|^journal_restore/.test(code)) {
+    stage = code === 'old_environment_cleanup_failed' ? '停止旧服务并恢复网络' : '检查旧运行环境';
+    if (cleanup) {
+      code = cleanup;
+      reason = F50_DIAGNOSTIC_LABELS[cleanup]?.split('；')[0] || (cleanup.startsWith('ip') ? '无法读取设备防火墙规则。' : cleanup === 'tun_ownership_unverified' ? '无法确认 KanoTun 接口归属。' : '无法读取设备路由表。');
+    }
+    action = '检查管理页的 root 权限，执行“恢复网络”。确认旧服务停止后再安装。';
+  } else if (componentsInstalled || code === 'finalization_failed') {
+    stage = '安装收尾'; code = details.match(/^F50_INSTALL_WARNING=(lock_cleanup_failed|staging_cleanup_failed)$/m)?.[1] || code || 'finalization_failed';
+    reason = code === 'lock_cleanup_failed' ? '安装锁未能删除。' : code === 'staging_cleanup_failed' ? '安装临时目录清理失败。' : '组件已写入，但收尾未完成。';
+    action = '先在“状态与日志”确认核心状态。若仍提示任务占用，确认设备空闲后点“恢复网络”。';
+  } else if (/^(controller_|core_|yaml_parser_|service_(script|protocol|patch)|missing_|panel_(candidate|postcheck)|unexpected_panel|template_|executable_)/.test(code)) {
+    stage = code.startsWith('panel_') ? '校验面板文件' : code.startsWith('template_') ? '校验配置模板' : '检查组件和启动脚本';
+    action = /executable|permission/.test(code) ? '确认设备为 ARM64 架构，且 /data 允许执行程序。' : '重新获取与插件配套的完整组件包，用“导入组件包”安装。';
+  } else if (/^(invalid_config|invalid_subscription|config|secret_|panel_config|user_data_|preserve_|gist_)/.test(code)) {
+    stage = '迁移和校验配置';
+    action = code === 'invalid_subscription' ? '检查订阅地址，使用不含账号密码的 HTTP 或 HTTPS 链接。' : '备份现有配置，检查 YAML 格式及配置目录的读写权限后重试。';
+  } else if (diagnostic.unsupportedProxyType) {
+    stage = '启动并验证核心';
+    reason = F50_DIAGNOSTIC_LABELS.unsupported_proxy_type;
+    action = '请升级 Mihomo 核心，或使用包含兼容核心的组件包重试。';
+  } else if (/^(network_apply|tun|service_failed|service_finalize|start_timeout|activation_)/.test(code)) {
+    stage = code === 'network_apply_failed' ? '应用网络接管规则' : '启动并验证核心';
+    const cause = details.match(/^F50_(?:INSTALL_CAUSE|ERROR)=(ip6?tables_apply_failed|policy_apply_failed|core_start_failed|curl_executable_unavailable)$/m)?.[1];
+    if (cause) {
+      code = cause;
+      reason = cause.startsWith('ip') ? '无法写入 ' + cause.split('_')[0] + ' 防火墙规则。'
+        : cause === 'core_start_failed' ? 'Mihomo 核心未能启动。' : cause === 'policy_apply_failed' ? '代理策略应用失败。' : '设备缺少可用的 curl 工具。';
+    }
+    action = '执行“恢复网络”，检查设备联网状态和端口占用，再重试安装。';
+  } else if (/^(backup_|commit_|target_|stale_|stopped_|patch_merge)/.test(code)) {
+    stage = '替换组件目录'; action = '保留原目录和备份，检查 /data 可用空间和写入权限后重试。';
+  } else if (/^(stage_create|package_directory|lock_write)/.test(code)) {
+    stage = '准备安装目录'; action = '检查设备 /data 的可用空间和写入权限。';
+  } else if (['检查旧运行环境','检查缓存组件包','获取安装锁','解压、校验并安装组件','清理旧环境并安装组件'].includes(phase)) stage = phase;
+  const state = componentsInstalled ? '组件已安装，未回滚' : rollback === 'restored' ? '已恢复安装前状态'
+    : rollback === 'restored_stopped' ? '已回滚，核心已停止' : rollback ? '回滚未完成' : '';
+  if (rollback && !['restored','restored_stopped'].includes(rollback)) action = '请保留备份，暂停重装。先到“状态与日志”检查回滚详情。';
+  return {stage, reason:reason || '未收到明确的失败原因。', action, state,
+    reference:(code || 'unknown') + (/^\d{1,3}$/.test(serviceRc) ? ' · 服务退出码 ' + serviceRc : '')};
+}
+
+// @f50-section:end diagnostic_block
+function f50StartResult(response = {}, fallback = '') {
+  const diagnostic=f50Diagnostic(response.content || fallback);
+  const text=diagnostic.details, lines=text.split(/\r?\n/);
+  const last=(name)=>{const value=lines.filter(line=>line.startsWith(name+'=')).pop();return value?value.slice(name.length+1):'';};
+  const ok=response.success===true && last('F50_START_OK')==='1' && last('START_STATE')==='started_verified_process' && !/^F50_ERROR=/m.test(text);
+  const panelFailed=last('F50_HEALTH_PANEL')==='failed';
+  const coreStarted=last('START_STATE')==='started_verified_process';
+  return {...response,ok,success:ok,code:last('F50_START_CODE') || diagnostic.code || (ok?'started':'start_result_unknown'),
+    detail:text,content:text,panelFailed,coreStarted,finalized:ok,summary:ok ? (panelFailed?'核心已启动；Zashboard 面板暂不可用':'核心已启动；代理连通性未测试') : diagnostic.summary,
+    serviceRc:diagnostic.serviceRc,transportOk:response.success===true};
+}
+  const templateFlowMessages = [];
+  let templateFlowTimer = null;
+  let templateFlowWriting = false;
+  const flushTemplateFlowDebug = async () => {
+    templateFlowTimer = null;
+    if (pluginArtifactsRemoved || templateFlowWriting || !templateFlowMessages.length) return;
+    templateFlowWriting = true;
+    const messages = templateFlowMessages.splice(0);
+    try {
+      await runShellWithRoot(`
+        FLOW=${shellQuote(KANO_TEMPLATE_FLOW_DEBUG)}
+        if [ -f "$FLOW" ] && [ "$(wc -c < "$FLOW")" -gt 262144 ]; then
+          tail -c 131072 "$FLOW" > "$FLOW.trim.$$" && mv "$FLOW.trim.$$" "$FLOW"
+        fi
+        printf '%s\\n' ${messages.map(shellQuote).join(' ')} >> "$FLOW"
+      `, 5000);
+    } catch (e) {
+      console.error(e);
+    } finally {
+      templateFlowWriting = false;
+      if (templateFlowMessages.length && templateFlowTimer === null) {
+        templateFlowTimer = setTimeout(flushTemplateFlowDebug, 250);
+      }
+    }
+  };
+  const appendTemplateFlowDebug = (message = '') => {
+    if (pluginArtifactsRemoved || (activeCriticalOperation && activeCriticalOperation.token.cancelled)) return;
+    templateFlowMessages.push(`${new Date().toISOString()} ${sanitizeSubscriptionSecrets(String(message || '')).replace(/[\r\n]+/g, ' ').slice(0, 2000)}`);
+    if (templateFlowMessages.length > 100) templateFlowMessages.shift();
+    if (templateFlowTimer === null && !templateFlowWriting) {
+      templateFlowTimer = setTimeout(flushTemplateFlowDebug, 250);
+    }
+  };
+
+  const runDangerousShellWithRoot = async (script = '', timeout = 20 * 1000, label = 'dangerous') => {
+    appendTemplateFlowDebug(`dangerous_shell ${label}`);
+    return runShellWithRoot(script, timeout);
+  };
+
+  const escapeHtml = (value = '') =>
+    String(value).replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;',
+    }[ch]));
+
+  const textToHtml = (value = '') => escapeHtml(value).replace(/\n/g, '<br>');
+
+  const maskSubscriptionUrl = (value = '') => {
+    try {
+      const parsed = new URL(String(value || ''));
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      const safePrefix = segments.length > 0 && /^(?:api|link|sub|subscribe|subscription|client|clash|v[1-9])$/i.test(segments[0])
+        ? `/${segments[0]}`
+        : '';
+      const maskedPath = segments.length > 0 ? `${safePrefix}/***` : '/';
+      const maskedQuery = String(parsed.search || '').replace(/^\?/, '').split('&').filter(Boolean).map((item) => {
+        const separator = item.indexOf('=');
+        const key = separator >= 0 ? item.slice(0, separator) : item;
+        return `${key || 'param'}=***`;
+      });
+      return `${parsed.protocol}//${parsed.host}${maskedPath}${maskedQuery.length > 0 ? `?${maskedQuery.join('&')}` : ''}`;
+    } catch {
+      return '';
+    }
+  };
+
+  const sanitizeSubscriptionSecrets = (value = '') => String(value || '')
+    .replace(/https?:\/\/[^\s"'<>)}\]]+/gi, (url) => maskSubscriptionUrl(url) || '[订阅地址已隐藏]')
+    .replace(/\b(?!https?:)[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)}\]]+/gi, '[链接已隐藏]')
+    .replace(/\bbearer\s+[^\s,;"']+/gi, 'Bearer ***')
+    .replace(new RegExp(`(["']?(?:${F50_SENSITIVE_KEYS})["']?\\s*[=:]\\s*)(?:"[^"]*"|'[^']*'|[^\\s,;&}]+)`, 'gi'), '$1***');
+
+  const safeTextToHtml = (value = '') => textToHtml(sanitizeSubscriptionSecrets(value));
+
+  const setText = (el, value = '') => {
+    if (el) el.textContent = String(value || '');
+  };
+
+  const resetChildren = (el) => {
+    if (!el) return;
+    while (el.firstChild) el.removeChild(el.firstChild);
+  };
+
+  const isHttpUrl = (value = '') => {
+    try {
+      const url = new URL(value);
+      return url.protocol == 'http:' || url.protocol == 'https:';
+    } catch {
+      return false;
+    }
+  };
+
+  const isPrivateOrReservedIpv4 = (hostname = '') => {
+    let normalized = String(hostname || '').trim().toLowerCase();
+    if (/^(0x[0-9a-f]+|[0-9]+)$/.test(normalized)) {
+      const numeric = normalized.startsWith('0x') ? parseInt(normalized, 16) : Number(normalized);
+      if (!Number.isSafeInteger(numeric) || numeric < 0 || numeric > 4294967295) return false;
+      normalized = [(numeric >>> 24) & 255, (numeric >>> 16) & 255, (numeric >>> 8) & 255, numeric & 255].join('.');
+    }
+    const parts = normalized.split('.');
+    if (parts.length != 4 || parts.some((part) => !/^\d+$/.test(part) || Number(part) > 255)) return false;
+    const [a, b, c] = parts.map(Number);
+    return a == 0 || a == 10 || a == 127 || a >= 224
+      || (a == 100 && b >= 64 && b <= 127)
+      || (a == 169 && b == 254)
+      || (a == 172 && b >= 16 && b <= 31)
+      || (a == 192 && b == 0 && (c == 0 || c == 2))
+      || (a == 192 && b == 168)
+      || (a == 198 && (b == 18 || b == 19))
+      || (a == 198 && b == 51 && c == 100)
+      || (a == 203 && b == 0 && c == 113);
+  };
+
+  const isPrivateOrReservedIpv6 = (hostname = '') => {
+    let value;
+    try { value = new URL(`http://[${String(hostname).replace(/^\[|\]$/g, '')}]/`).hostname.slice(1, -1); }
+    catch (_) { return true; }
+    const halves = value.split('::');
+    const left = halves[0] ? halves[0].split(':') : [];
+    const right = halves[1] ? halves[1].split(':') : [];
+    const words = (halves.length === 1 ? left : [...left, ...Array(8 - left.length - right.length).fill('0'), ...right]).map(word => parseInt(word, 16));
+    const embeddedIpv4 = offset => [words[offset] >> 8, words[offset] & 255, words[offset + 1] >> 8, words[offset + 1] & 255].join('.');
+    if (words.slice(0, 5).every(word => word === 0) && words[5] === 0xffff) return isPrivateOrReservedIpv4(embeddedIpv4(6));
+    if (words[0] === 0x64 && words[1] === 0xff9b && words.slice(2, 6).every(word => word === 0)) return isPrivateOrReservedIpv4(embeddedIpv4(6));
+    if (words[0] === 0x2002) return isPrivateOrReservedIpv4(embeddedIpv4(1));
+    return words.slice(0, 6).every(word => word === 0)
+      || (words[0] & 0xfe00) === 0xfc00 || (words[0] & 0xffc0) === 0xfe80 || (words[0] & 0xff00) === 0xff00
+      || (words[0] === 0x100 && words.slice(1, 4).every(word => word === 0))
+      || (words[0] === 0x64 && words[1] === 0xff9b && words[2] === 1)
+      || (words[0] === 0x2001 && words[1] === 0xdb8);
+  };
+
+  const validateLocalSubscriptionUrl = (value = '') => {
+    let url;
+    try {
+      url = new URL(String(value || '').trim());
+    } catch {
+      return { ok: false, message: '本地转换的订阅地址无效' };
+    }
+    if (url.protocol != 'http:' && url.protocol != 'https:') {
+      return { ok: false, message: '订阅地址只允许 HTTP 或 HTTPS' };
+    }
+    if (url.username || url.password) {
+      return { ok: false, message: '订阅地址不得在 URL 中携带用户名或密码' };
+    }
+    const hostname = String(url.hostname || '').replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+    if (!hostname) {
+      return { ok: false, message: '订阅地址缺少主机名' };
+    }
+    if (
+      hostname == 'localhost'
+      || hostname.endsWith('.localhost')
+      || hostname.endsWith('.local')
+      || hostname.endsWith('.lan')
+      || hostname.endsWith('.home.arpa')
+      || isPrivateOrReservedIpv4(hostname)
+      || (hostname.includes(':') && isPrivateOrReservedIpv6(hostname))
+    ) {
+      return { ok: false, message: '本地转换拒绝回环、私网或保留地址' };
+    }
+    return { ok: true, message: '', port: url.port || (url.protocol === 'https:' ? '443' : '80') };
+  };
+
+  const getUploadedPath = (url) => {
+    const normalized = String(url || '').replace(/^\/+/, '');
+    if (!normalized || normalized.includes('..')) {
+      throw new Error('上传路径异常');
+    }
+    return `${F50_FILES_DIR}/${normalized}`;
+  };
+
+  const uploadFileToDevice = async (file) => {
+    const operation = activeCriticalOperation;
+    const formData = new FormData();
+    formData.append('file', file);
+    const response = await fetch(`${KANO_baseURL}/upload_img`, {
+      method: 'POST',
+      headers: common_headers,
+      body: formData,
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const result = await response.json();
+    if (!result || typeof result.url !== 'string' || !result.url.trim()) {
+      throw new Error((result && result.error) || '上传失败');
+    }
+    const uploadedPath = getUploadedPath(result.url);
+    if (operation && operation.token.cancelled) {
+      await hostRunShellWithRoot.call(globalThis, `rm -f ${shellQuote(uploadedPath)}`, 5000);
+      throw operationCancelled();
+    }
+    return uploadedPath;
+  };
+
+  // ===== File and boot helpers =====
+
+  // @f50-section:start config_package_files
+  const configFile = path => ({ path, label: path.split('/').pop() });
+  const configPackageBackupFiles = () => [
+    ...[CLASH_CONFIG, CLASH_TEMPLATE, CLASH_TEMPLATE_BASE, CLASH_SUB_URLS, CLASH_OVERRIDE_JS,
+      CLASH_RULE_OVERRIDE_JSON, CLASH_RULE_OVERRIDE_APPLIED_JSON, CLASH_SUB_RULE_MODE_FILE,
+      CLASH_SUB_USER_AGENT_FILE, CLASH_CONFIG_SOURCE_FILE, CLASH_POLICY_OPTIONS_FILE, CLASH_MAC_BYPASS_FILE].map(configFile),
+    ...[CLASH_DEVICE_BYPASS_FILE, CLASH_IPV6_BYPASS_SUFFIXES_FILE, CLASH_IPV6_SNAT_MAPPINGS_FILE, CLASH_DEVICE_NOTES_FILE,
+      CLASH_DIRECT_DOMAIN_FILE, CLASH_DIRECT_IP_FILE, CLASH_PROXY_DOMAIN_FILE, CLASH_REJECT_DOMAIN_FILE]
+      .map(path => ({ ...configFile(path), optional: true })),
+  ];
+
+  // @f50-section:end config_package_files
+  const editableLocalFiles = () => [
+    CLASH_CONFIG, CLASH_SUB_URLS, CLASH_TEMPLATE, CLASH_TEMPLATE_BASE, CLASH_OVERRIDE_JS,
+    CLASH_RULE_OVERRIDE_JSON, CLASH_RULE_OVERRIDE_APPLIED_JSON, CLASH_SUB_RULE_MODE_FILE,
+    CLASH_POLICY_OPTIONS_FILE, CLASH_CONFIG_SOURCE_FILE,
+  ].map(path => ({ ...configFile(path), allowEmpty: !path.endsWith('.yaml') }));
+
+  const findEditableLocalFile = (path = '') =>
+    editableLocalFiles().find((fileInfo) => fileInfo.path == path) || null;
+  const fileSnapshotHelpersCmd = (paths = [], action = 'snapshot') => `
+        snapshot_transaction_file() {
+          name="$1"
+          path="$2"
+          if [ -e "$path" ]; then
+            cp -p "$path" "$TX/$name" 2>/dev/null || cp "$path" "$TX/$name" || return 1
+            touch "$TX/$name.had" || return 1
+          else
+            touch "$TX/$name.absent" || return 1
+          fi
+        }
+        restore_transaction_file() {
+          name="$1"
+          path="$2"
+          if [ -f "$TX/$name.had" ] && [ -f "$TX/$name" ]; then
+            mkdir -p "$(dirname "$path")" || return 1
+            restored="$path.kano_restore.$$"
+            cp -p "$TX/$name" "$restored" 2>/dev/null || cp "$TX/$name" "$restored" || return 1
+            mv -f "$restored" "$path" || return 1
+          elif [ -f "$TX/$name.absent" ]; then
+            rm -f "$path" || return 1
+          else
+            return 1
+          fi
+          return 0
+        }
+${transactionFilesCmd(paths, action, 'exit 1')}`;
+
+  // 数字索引和订阅文件名沿用旧快照格式，恢复时按写入的逆序处理。
+  const transactionFilesCmd = (paths, action, onFailure) => {
+    const files = Object.entries(paths).map(([name, path]) => `${name} ${shellQuote(path)}`);
+    return action === 'restore'
+      ? files.reverse().map((file) => `restore_transaction_file ${file} || ${onFailure}`).join('\n')
+      : files.map((file) => `snapshot_transaction_file ${file}`).join('\n');
+  };
+
+  const fileTransactionHelpersCmd = (prefix, paths, kind, cleanup = '') => fileSnapshotHelpersCmd() + `
+        TX=/data/${prefix}.$$
+        restore_transaction() {
+          restore_rc=0
+          ${transactionFilesCmd(paths, 'restore', 'restore_rc=1')}
+          [ "$restore_rc" -eq 0 ]
+        }
+        recover_stale_transactions() {
+          current_tx="$TX"
+          now="$(date +%s 2>/dev/null || echo 0)"
+          for stale_tx in /data/${prefix}.*; do
+            [ -d "$stale_tx" ] || continue
+            [ "$stale_tx" = "$current_tx" ] && continue
+            stale_pid="\${stale_tx##*.}"
+            case "$stale_pid" in
+              ''|*[!0-9]*) ;;
+              *) [ -d "/proc/$stale_pid" ] && continue ;;
+            esac
+            if [ -f "$stale_tx/committed" ]; then
+              rm -rf "$stale_tx" 2>/dev/null || true
+              continue
+            fi
+            if [ -f "$stale_tx/pending" ]; then
+              pending_time="$(stat -c %Y "$stale_tx/pending" 2>/dev/null || echo 0)"
+              if [ "$now" -gt 0 ] && [ "$pending_time" -gt 0 ] && [ $((now - pending_time)) -lt 300 ]; then
+                continue
+              fi
+            fi
+            TX="$stale_tx"
+            if restore_transaction; then
+              echo "TRANSACTION_RECOVERY=restored:$stale_tx"
+              rm -rf "$stale_tx" 2>/dev/null || true
+            else
+              echo "KANO_ERROR_STAGE=transaction_recovery"
+              echo "KANO_ERROR_CODE=restore_failed"
+              TX="$current_tx"
+              return 1
+            fi
+          done
+          TX="$current_tx"
+        }
+        finish_transaction() {
+          rc=$?
+          trap - EXIT
+          if [ "$rc" -ne 0 ]; then
+            set +e
+            restore_transaction || { echo "F50_RECOVERY_${kind}=$TX"; exit 1; }
+          fi
+          ${cleanup}
+          rm -rf "$TX" 2>/dev/null || true
+          exit "$rc"
+        }
+        recover_stale_transactions
+        rm -rf "$TX" 2>/dev/null || true
+        mkdir -p "$TX"
+        trap finish_transaction EXIT
+        ${transactionFilesCmd(paths, 'snapshot')}`;
+
+  const subRuleModePersistSidecarsCmd = (mode = SUB_RULE_MODE_TEMPLATE) => `
+        KANO_MODE=${shellQuote(normalizeSubRuleModeValue(mode))}
+        mkdir -p ${shellQuote(CLASH_POLICY_DIR)} ${shellQuote(`${CLASH_DIR}/Tools`)}
+        printf 'KANO_SUB_RULE_MODE=%s\n' "$KANO_MODE" > ${shellQuote(CLASH_SUB_RULE_MODE_FILE)}
+        touch ${shellQuote(CLASH_POLICY_OPTIONS_FILE)}
+        if grep -q '^KANO_SUB_RULE_MODE=' ${shellQuote(CLASH_POLICY_OPTIONS_FILE)} 2>/dev/null; then
+          sed -i "s/^KANO_SUB_RULE_MODE=.*/KANO_SUB_RULE_MODE=$KANO_MODE/" ${shellQuote(CLASH_POLICY_OPTIONS_FILE)}
+        else
+          printf 'KANO_SUB_RULE_MODE=%s\n' "$KANO_MODE" >> ${shellQuote(CLASH_POLICY_OPTIONS_FILE)}
+        fi
+        chmod 600 ${shellQuote(CLASH_SUB_RULE_MODE_FILE)} ${shellQuote(CLASH_POLICY_OPTIONS_FILE)} 2>/dev/null || true
+        `;
+
+  const persistSubSourceState = async (
+    sources,
+    mode = SUB_RULE_MODE_TEMPLATE,
+    convertMode = SUB_CONVERT_MODE_PROVIDER,
+    { allowEmpty = false } = {},
+  ) => {
+    const cleanMode = normalizeSubRuleModeValue(mode);
+    const cleanConvertMode = normalizeSubConvertModeValue(convertMode);
+    const storedSources = normalizeStoredSubSourceList(sources);
+    if (!allowEmpty && storedSources.length == 0) return false;
+    const subUrlsText = buildSubUrlsFileText(storedSources, cleanMode, cleanConvertMode);
+    const sourceRes = await runShellWithRoot(`
+        set -e
+        SUB=${shellQuote(CLASH_SUB_URLS)}
+        ${fileTransactionHelpersCmd('kano_sub_persist', {
+          subscription: CLASH_SUB_URLS, mode: CLASH_SUB_RULE_MODE_FILE, options: CLASH_POLICY_OPTIONS_FILE,
+        }, 'SUB', 'rm -f "$SUB.kano_new.$$" 2>/dev/null || true')}
+        mkdir -p ${shellQuote(CLASH_PROXY_DIR)}
+        ${subRuleModePersistSidecarsCmd(cleanMode)}
+        SUB_NEW="$SUB.kano_new.$$"
+        printf '%s' ${shellQuote(subUrlsText)} > "$SUB_NEW"
+        chmod 600 "$SUB_NEW"
+        mv -f "$SUB_NEW" "$SUB"
+        first_line="$(sed -n '1p' "$SUB" 2>/dev/null | tr -d '\r')"
+        [ "$first_line" = ${shellQuote(`# KANO_SUB_RULE_MODE=${cleanMode}`)} ] || {
+          echo "KANO_ERROR_STAGE=subscription_commit"
+          echo "KANO_ERROR_CODE=mode_header_mismatch"
+          exit 1
+        }
+        touch "$TX/committed"
+        echo SUB_SOURCES_COMMITTED
+        trap - EXIT
+        rm -rf "$TX" 2>/dev/null || true
+        `, 20 * 1000);
+    return !!(sourceRes.success && String(sourceRes.content || '').includes('SUB_SOURCES_COMMITTED'));
+  };
+  const yamlScalar = (value) => {
+    if (value === null || value === undefined) return 'null';
+    if (typeof value == 'number' && !Number.isFinite(value)) throw new TypeError('YAML 不支持 NaN 或 Infinity');
+    if (typeof value == 'number' || typeof value == 'boolean') return String(value);
+    return JSON.stringify(String(value)).replace(/[\u0085\u2028\u2029]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+  };
+
+  const yamlKey = (key = '') => {
+    const text = String(key);
+    const reserved = /^(?:null|~|true|false|yes|no|on|off|nan|inf|-inf)$/i.test(text);
+    const numericLike = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text);
+    const dateLike = /^\d{4}-\d{1,2}-\d{1,2}(?:[Tt ].*)?$/.test(text);
+    return /^[A-Za-z_][A-Za-z0-9_.-]*$/.test(text) && !reserved && !numericLike && !dateLike
+      ? text
+      : yamlScalar(text);
+  };
+
+  const isPlainYamlObject = (value) =>
+    !!value && typeof value == 'object' && !Array.isArray(value);
+
+  // 写模板前只校验顶层容器类型：JS 覆写返回错类型时当场失败，而不是把 template.yaml 写坏、
+  // 等下一次 ensureTemplateForF50 才报错（那时用户的模板已经被覆盖一次）。子键语义交给核心 -t。
+  const TEMPLATE_ARRAY_KEYS = ['proxies', 'proxy-groups', 'rules'];
+  const TEMPLATE_MAPPING_KEYS = ['dns', 'tun', 'sniffer', 'profile', 'proxy-providers', 'rule-providers'];
+  const assertTemplateShapeForWrite = (config, label = 'template.yaml') => {
+    assertYamlRootMap(config, label);
+    for (const key of TEMPLATE_ARRAY_KEYS) {
+      if (config[key] != null && !Array.isArray(config[key])) throw new Error(`${label} 的 ${key} 必须是数组`);
+    }
+    for (const key of TEMPLATE_MAPPING_KEYS) {
+      if (config[key] != null && !isPlainYamlObject(config[key])) throw new Error(`${label} 的 ${key} 必须是映射对象`);
+    }
+    return config;
+  };
+
+  const dumpYamlValue = (value, indent = 0) => {
+    const pad = ' '.repeat(indent);
+    if (Array.isArray(value)) {
+      if (value.length == 0) return '[]';
+      return value.map((item) => {
+        if (Array.isArray(item) || isPlainYamlObject(item)) {
+          const renderedLines = dumpYamlValue(item, indent + 2).split('\n');
+          const firstLine = (renderedLines.shift() || '').trimStart();
+          return `${pad}- ${firstLine}${renderedLines.length ? `\n${renderedLines.join('\n')}` : ''}`;
+        }
+        return `${pad}- ${yamlScalar(item)}`;
+      }).join('\n');
+    }
+    if (isPlainYamlObject(value)) {
+      const entries = Object.entries(value).filter(([, item]) => item !== undefined);
+      if (entries.length == 0) return '{}';
+      return entries.map(([key, item]) => {
+        if (Array.isArray(item)) {
+          return `${pad}${yamlKey(key)}:${item.length ? `\n${dumpYamlValue(item, indent + 2)}` : ' []'}`;
+        }
+        if (isPlainYamlObject(item)) {
+          const rendered = dumpYamlValue(item, indent + 2);
+          return `${pad}${yamlKey(key)}:${rendered === '{}' ? ' {}' : `\n${rendered}`}`;
+        }
+        return `${pad}${yamlKey(key)}: ${yamlScalar(item)}`;
+      }).join('\n');
+    }
+    return yamlScalar(value);
+  };
+
+  const dumpConfigYaml = (config = {}) => `${dumpYamlValue(config, 0)}\n`;
+
+  // ===== Compatibility-first YAML JSON bridge =====
+  // yq is used only as a read-only YAML parser/validator. All mutations happen
+  // on plain JavaScript objects, then a complete YAML document is staged,
+  // validated and atomically committed beside the target file.
+  const YAML_BRIDGE_VERSION = '1';
+  const YAML_BRIDGE_MAX_BYTES = 8 * 1024 * 1024;
+  const GENERATED_TEMPLATE_MARKER = '# F50 mihomo template - generated by Kano policy tools';
+
+  const cloneJsonValue = (value) => JSON.parse(JSON.stringify(value));
+
+  const assertYamlRootMap = (value, label = 'YAML') => {
+    if (!isPlainYamlObject(value)) {
+      throw new Error(`${label} 顶层必须是映射对象`);
+    }
+    return value;
+  };
+
+
+
+  const utf8ByteLength = (text = '') => {
+    const value = String(text || '');
+    if (typeof TextEncoder != 'undefined') return new TextEncoder().encode(value).length;
+    try {
+      return unescape(encodeURIComponent(value)).length;
+    } catch (_) {
+      return value.length;
+    }
+  };
+
+
+  // yq is an advanced-feature dependency, not a prerequisite for installing/starting Mihomo.
+  // On a clean UFI environment, repair it lazily only when a YAML-backed feature is actually used.
+  const yqExecutableCheckCmd = () => `
+    [ -x "$YQ" ] || { echo "YQ_MISSING: $YQ"; exit 1; }
+  `;
+
+  // yq 是否支持 --yaml-fix-merge-anchor-to-spec 由设备上的实际版本决定；整页只探测一次。
+  let yqMergeAnchorFlag = null;
+  const yqMergeAnchorFlagCmd = async () => {
+    if (yqMergeAnchorFlag === null) {
+      const res = await runShellWithRoot(`YQ=${shellQuote(`${CLASH_DIR}/Tools/yq_linux_arm64`)}
+        if [ -x "$YQ" ] && "$YQ" --help 2>/dev/null | grep -q -- '--yaml-fix-merge-anchor-to-spec'; then echo 1; else echo 0; fi`, 10000);
+      yqMergeAnchorFlag = res?.success && String(res.content || '').trim() === '1' ? ' --yaml-fix-merge-anchor-to-spec' : '';
+    }
+    return yqMergeAnchorFlag;
+  };
+
+  const readYamlObject = async (yamlPath, label = 'YAML', { generatedMarker = false } = {}) => {
+    const res = await runShellWithRoot(`
+        set -e
+        ${buildF50ShellBase()}
+        FILE=${shellQuote(yamlPath)}
+        YQ=${shellQuote(`${CLASH_DIR}/Tools/yq_linux_arm64`)}
+        ${prepareYqRuntimeCmd()}
+        ${yqExecutableCheckCmd()}
+        [ -s "$FILE" ] || { echo "YAML_FILE_MISSING: $FILE"; exit 1; }
+        size="$(wc -c < "$FILE" 2>/dev/null || echo 0)"
+        echo "$size" | grep -Eq '^[0-9]+$' || size=0
+        [ "$size" -le ${YAML_BRIDGE_MAX_BYTES} ] || {
+          echo "YAML_FILE_TOO_LARGE: bytes=$size limit=${YAML_BRIDGE_MAX_BYTES}"
+          exit 1
+        }
+        set -- e${await yqMergeAnchorFlagCmd()}
+        yaml_read_stderr="$KANO_YQ_TMP/yq_json_read.$$.err"
+        trap 'rm -f "$yaml_read_stderr"' EXIT
+        if f50_limit 15 "$YQ" "$@" -e -o=json 'select([.. | select(tag == "!!map") | keys | select(length != (unique | length))] | length == 0)' "$FILE" 2>"$yaml_read_stderr"; then
+          :
+        else
+          yaml_read_rc=$?
+          cat "$yaml_read_stderr"
+          exit "$yaml_read_rc"
+        fi
+        ${generatedMarker ? `printf '\\nF50_YAML_GENERATED=%s\\n' "$(grep -qF ${shellQuote(GENERATED_TEMPLATE_MARKER)} "$FILE" && echo 1 || echo 0)"` : ''}
+        `, 20 * 1000);
+    if (!res.success) {
+      return {
+        ok: false,
+        value: null,
+        message: `${label} 读取或解析失败\n${res.content || ''}`.trim(),
+        shell: res,
+      };
+    }
+    try {
+      let text = String(res.content || '');
+      let generated;
+      if (generatedMarker) {
+        const at = text.indexOf('\nF50_YAML_GENERATED=');
+        if (at < 0) throw new Error('缺少模板生成标记');
+        generated = text.slice(at + '\nF50_YAML_GENERATED='.length).trim() === '1';
+        text = text.slice(0, at);
+      }
+      const value = JSON.parse(text.trim());
+      assertYamlRootMap(value, label);
+      f50AssertSafeJsonNumbers(value);
+      return { ok: true, value, generated, message: '', shell: res };
+    } catch (e) {
+      return {
+        ok: false,
+        value: null,
+        message: `${label} 转换为单个 JSON 映射失败：${e.message || e}`,
+        shell: res,
+      };
+    }
+  };
+
+  const yamlHasGeneratedMarker = async (yamlPath) => {
+    const res = await runShellWithRoot(`
+        [ -s ${shellQuote(yamlPath)} ] && grep -qF ${shellQuote(GENERATED_TEMPLATE_MARKER)} ${shellQuote(yamlPath)} && echo 1 || echo 0
+        `, 10 * 1000);
+    if (!res || !res.success) return null;
+    return String(res.content || '').trim() == '1';
+  };
+  const stageTextBesideTarget = async (targetPath, text, label = 'YAML') => {
+    const value = String(text || '');
+    const expectedBytes = utf8ByteLength(value);
+    if (expectedBytes <= 0) {
+      return { ok: false, stagePath: '', message: `${label} 输出为空，已拒绝写入` };
+    }
+    if (expectedBytes > YAML_BRIDGE_MAX_BYTES) {
+      return {
+        ok: false,
+        stagePath: '',
+        message: `${label} 输出过大：${expectedBytes} bytes，限制 ${YAML_BRIDGE_MAX_BYTES} bytes`,
+      };
+    }
+    const token = `${Date.now()}_${createRandomString(8)}`;
+    const stagePath = `${targetPath}.kano_stage_${token}`;
+    let uploadedPath = '';
+    try {
+      uploadedPath = await uploadFileToDevice(
+        new File([value], `kano_yaml_stage_${token}.yaml`, { type: 'text/yaml' }),
+      );
+    } catch (e) {
+      return {
+        ok: false,
+        stagePath: '',
+        message: `${label} 上传暂存失败：${e && e.message ? e.message : e}`,
+      };
+    }
+
+    const stageRes = await runShellWithRoot(`
+        set -e
+        TARGET=${shellQuote(targetPath)}
+        STAGE=${shellQuote(stagePath)}
+        UPLOADED=${shellQuote(uploadedPath)}
+        DIR=${shellQuote(stagePath.replace(/\/[^/]*$/, ''))}
+        expected=${expectedBytes}
+        cleanup_yaml_upload() {
+          rc=$?
+          rm -f "$UPLOADED" 2>/dev/null || true
+          if [ "$rc" -ne 0 ]; then rm -f "$STAGE" 2>/dev/null || true; fi
+          trap - EXIT
+          exit "$rc"
+        }
+        trap cleanup_yaml_upload EXIT
+        [ -d "$DIR" ] || { echo "YAML_STAGE_DIR_MISSING: $DIR"; exit 1; }
+        [ ! -L "$TARGET" ] || { echo "YAML_TARGET_SYMLINK_REJECTED: $TARGET"; exit 1; }
+        [ -s "$UPLOADED" ] || { echo "YAML_UPLOAD_MISSING: $UPLOADED"; exit 1; }
+        uploaded_size="$(wc -c < "$UPLOADED" 2>/dev/null || echo 0)"
+        [ "$uploaded_size" = "$expected" ] || {
+          echo "YAML_UPLOAD_SIZE_MISMATCH: expected=$expected actual=$uploaded_size"
+          exit 1
+        }
+        umask 077
+        mv -f "$UPLOADED" "$STAGE" || { echo "YAML_STAGE_MOVE_FAILED: $STAGE"; exit 1; }
+        staged_size="$(wc -c < "$STAGE" 2>/dev/null || echo 0)"
+        [ "$staged_size" = "$expected" ] || {
+          echo "YAML_STAGE_SIZE_MISMATCH: expected=$expected actual=$staged_size"
+          exit 1
+        }
+        echo "YAML_STAGE_BYTES=$staged_size"
+        `, 20 * 1000, 3);
+    if (!stageRes.success) {
+      return { ok: false, stagePath: '', message: stageRes.content || `${label} 上传暂存提交失败` };
+    }
+    return { ok: true, stagePath, message: stageRes.content || '' };
+  };
+
+  const commitStagedYaml = async ({targetPath, stagePath, label = 'YAML', backup = true,
+  backupTag = 'yaml_bridge', configSource = null, preserveSecret = true, sourceStagePath = null, removeSource = false,
+  baseStagePath = null, basePath = null}) => {
+  const withBase = baseStagePath !== null;
+  const withSource = withBase || configSource !== null || sourceStagePath !== null || removeSource;
+  if (withBase && (typeof baseStagePath !== 'string' || typeof basePath !== 'string' || targetPath === CLASH_CONFIG || configSource !== null || sourceStagePath !== null || removeSource)
+    || !withBase && withSource && targetPath !== CLASH_CONFIG || configSource !== null && !['template.yaml','subscription_original','uploaded_config'].includes(configSource) || sourceStagePath !== null && typeof sourceStagePath !== 'string' || removeSource && sourceStagePath !== null) {
+    return {ok:false,content:'F50_ERROR=invalid_config_source'};
+  }
+  const safeTag = String(backupTag || 'yaml_bridge').replace(/[^A-Za-z0-9_.-]+/g, '_');
+  const script = `set -e
+umask 077
+TARGET=${shellQuote(targetPath)}
+STAGE=${shellQuote(stagePath)}
+SOURCE_FILE=${shellQuote(withBase ? basePath : CLASH_CONFIG_SOURCE_FILE)}
+SOURCE_VALUE=${shellQuote(configSource || '')}
+WITH_SOURCE=${withSource ? 1 : 0}
+SOURCE_STAGE=${shellQuote(baseStagePath || sourceStagePath || '')}
+SOURCE_DELETE=${removeSource ? 1 : 0}
+PROTECT_SECRET=${targetPath === CLASH_CONFIG && preserveSecret ? 1 : 0}
+BACKUP_REQUESTED=${backup ? 1 : 0}
+BACKUP_TAG=${shellQuote(safeTag)}
+YQ=${shellQuote(`${CLASH_DIR}/Tools/yq_linux_arm64`)}
+${buildF50YamlCommitBody(withBase)}
+`;
+  const res = await runShellWithRoot(script, 45000);
+  if (res.success) invalidateStatusSnapshot();
+  const content = String(res.content || '');
+  const field = (name) => (content.split(/\r?\n/).find(line => line.startsWith(name + '=')) || '').slice(name.length + 1);
+  return {ok:res.success === true && /^YAML_COMMIT_(?:OK|UNCHANGED)=1$/m.test(content),
+    unchanged:/^YAML_COMMIT_UNCHANGED=1$/m.test(content), backupPath:field('YAML_BACKUP'),
+    oldHash:field('YAML_OLD_HASH'),newHash:field('YAML_NEW_HASH'),content,shell:res};
+};
+
+
+  const kprBaseWriteYamlObjectAtomic = async (yamlPath, objectValue, {
+    label = 'YAML',
+    marker = '',
+    backup = true,
+    backupTag = 'yaml_bridge',
+    configSource = null,
+    preserveSecret = true,
+  } = {}) => {
+    try {
+      assertYamlRootMap(objectValue, label);
+      if (yamlPath !== CLASH_CONFIG) assertTemplateShapeForWrite(objectValue, label);
+      f50AssertSafeJsonNumbers(objectValue);
+    } catch (e) {
+      return { ok: false, content: e.message || String(e), shell: null };
+    }
+    const yamlBody = dumpConfigYaml(objectValue);
+    const text = marker ? `${marker}\n${yamlBody}` : yamlBody;
+    const staged = await stageTextBesideTarget(yamlPath, text, label);
+    if (!staged.ok) return { ok: false, content: staged.message || '', shell: null };
+    return commitStagedYaml({
+      targetPath: yamlPath,
+      stagePath: staged.stagePath,
+      label,
+      backup,
+      backupTag,
+      configSource,
+      preserveSecret,
+    });
+  };
+  function validateSubscriptionMode(sources, mode) {
+    if (normalizeSubRuleModeValue(mode) !== SUB_RULE_MODE_TEMPLATE) {
+      throw new Error('订阅原配置模式已停用；请迁移到本地模板，原配置不会自动覆盖');
+    }
+    const stored = normalizeStoredSubSourceList(sources);
+    return { stored, enabled: enabledSubSources(stored) };
+  }
+
+  let currentProviderUserAgent = KANO_PROVIDER_USER_AGENT;
+  let providerUserAgentLoaded = false;
+
+  const normalizeProviderUserAgent = (value = '') => {
+    const normalized = String(value || '').trim();
+    if (!normalized) return '';
+    if (/[\x00-\x1f\x7f]/.test(normalized)) throw new Error('User-Agent 不能包含控制字符');
+    if (normalized.length > 512) throw new Error('User-Agent 不能超过 512 个字符');
+    return normalized;
+  };
+
+  const parseStoredProviderUserAgent = (value = '') => {
+    let normalized = String(value || '').replace(/\r/g, '').split('\n')[0].trim();
+    const legacyMatch = normalized.match(/^KANO_SUB_USER_AGENT\s*=\s*(.*)$/);
+    if (legacyMatch) normalized = legacyMatch[1].trim();
+    if (
+      normalized.length >= 2 &&
+      ((normalized.startsWith("'") && normalized.endsWith("'")) ||
+        (normalized.startsWith('"') && normalized.endsWith('"')))
+    ) {
+      normalized = normalized.slice(1, -1).trim();
+    }
+    return normalizeProviderUserAgent(normalized);
+  };
+
+  const loadProviderUserAgent = async ({ fresh = false } = {}) => {
+    if (!fresh && providerUserAgentLoaded) return currentProviderUserAgent;
+    const res = await hostRunShellWithRoot.call(globalThis, `
+        if [ -f ${shellQuote(CLASH_SUB_USER_AGENT_FILE)} ]; then
+          sed -n '1p' ${shellQuote(CLASH_SUB_USER_AGENT_FILE)}
+        fi
+        `, 10 * 1000).then(f50ShellReply);
+    if (!res.success) throw new Error('读取订阅 User-Agent 失败，未继续更新');
+    try {
+      currentProviderUserAgent =
+        parseStoredProviderUserAgent(res.content || '') ||
+        KANO_PROVIDER_USER_AGENT;
+    } catch {
+      currentProviderUserAgent = KANO_PROVIDER_USER_AGENT;
+    }
+    providerUserAgentLoaded = true;
+    return currentProviderUserAgent;
+  };
+
+  const persistProviderUserAgent = async (value = '') => {
+    let customValue = '';
+    try {
+      customValue = normalizeProviderUserAgent(value);
+    } catch (e) {
+      return { ok: false, value: currentProviderUserAgent, message: e.message || String(e) };
+    }
+    const res = await runShellWithRoot(`
+        set -e
+        TARGET=${shellQuote(CLASH_SUB_USER_AGENT_FILE)}
+        mkdir -p ${shellQuote(`${CLASH_DIR}/Tools`)}
+        if [ -z ${shellQuote(customValue)} ]; then
+          rm -f "$TARGET"
+        else
+          NEW="$TARGET.kano_new.$$"
+          trap 'rm -f "$NEW" 2>/dev/null || true' EXIT
+          printf '%s\\n' ${shellQuote(customValue)} > "$NEW"
+          chmod 600 "$NEW"
+          mv -f "$NEW" "$TARGET"
+          trap - EXIT
+          stored="$(sed -n '1p' "$TARGET" 2>/dev/null | tr -d '\\r')"
+          [ "$stored" = ${shellQuote(customValue)} ] || { echo "USER_AGENT_WRITE_VERIFY_FAILED"; exit 1; }
+        fi
+        echo USER_AGENT_SAVED
+        `, 15 * 1000);
+    if (!res.success) {
+      return { ok: false, value: currentProviderUserAgent, message: res.content || '写入失败' };
+    }
+    currentProviderUserAgent = customValue || KANO_PROVIDER_USER_AGENT;
+    providerUserAgentLoaded = true;
+    return { ok: true, value: currentProviderUserAgent, custom: !!customValue, message: '' };
+  };
+  const providerNameFor = (index = 0) => `Provider${index + 1}`;
+  let subscriptionPreferences = null;
+
+  const loadSubscriptionPreferences = async () => {
+    const settings = await f50GistExec(['subscription-status']);
+    if (!settings.ok) {
+      if (['invalid_command', 'components_missing'].includes(settings.code)) { subscriptionPreferences = null; return null; }
+      throw Error(f50GistMessage(settings.code));
+    }
+    subscriptionPreferences = settings;
+    return settings;
+  };
+
+  const readExistingSubscriptionNodes = async () => {
+    const config = await readYamlObject(CLASH_CONFIG, 'config.yaml');
+    if (!config.ok) throw Error('无法读取现有配置中的节点');
+    const available = [];
+    const append = (provider, nodes) => {
+      for (const node of Array.isArray(nodes) ? nodes : []) {
+        if (node?.name && node.type && node.server && !node['dialer-proxy']) available.push({ provider, node });
+      }
+    };
+    append('配置内节点', config.value.proxies);
+    for (const [name, provider] of Object.entries(config.value['proxy-providers'] || {})) {
+      let nodes = provider.payload;
+      // Mihomo stores an HTTP provider without an explicit path under proxies/<URL MD5>.
+      const path = provider.path || (provider.type === 'http' && provider.url && typeof CryptoJS !== 'undefined' ? 'proxies/' + CryptoJS.MD5(provider.url).toString() : '');
+      if (provider.type !== 'inline' && path) {
+        const cached = await readYamlObject(path.startsWith('/') ? path : `${CLASH_DIR}/Proxy/${path.replace(/^\.\//, '')}`, '订阅节点缓存');
+        if (cached.ok) nodes = cached.value.proxies;
+      }
+      append(name, nodes);
+    }
+    return available;
+  };
+
+  // 受管订阅槽位：名字与缓存路径必须成对匹配，手工 provider 不能混进订阅更新/模式判定。
+  const isManagedProviderEntry = (name = '', provider = null) =>
+    /^Provider[1-9]\d*$/.test(name) && !!provider && provider.path === `./proxies/${name}.yaml`;
+
+  const normalizeSubUrl = (value = '') =>
+    String(value).trim();
+
+  const normalizeStoredSubSourceList = (sources = []) => {
+    const rows = [];
+    const seen = new Set();
+    (sources || []).forEach((source) => {
+      const url = normalizeSubUrl(typeof source === 'string' ? source : source?.url || '');
+      if (!url || seen.has(url)) return;
+      seen.add(url);
+      rows.push({ url, name: providerNameFor(rows.length), enabled: source?.enabled !== false });
+    });
+    return rows;
+  };
+
+  const enabledSubSources = (stored) => stored.filter((source) => source.enabled)
+    .map(({ url }, index) => ({ url, name: providerNameFor(index) }));
+  const normalizeSubSourceList = (sources) => enabledSubSources(normalizeStoredSubSourceList(sources));
+
+  const buildSubUrlsFileText = (
+    sources = [],
+    mode = SUB_RULE_MODE_TEMPLATE,
+    convertMode = SUB_CONVERT_MODE_PROVIDER,
+  ) => {
+    const storedSources = normalizeStoredSubSourceList(sources);
+    const cleanMode = normalizeSubRuleModeValue(mode);
+    const cleanConvertMode = normalizeSubConvertModeValue(convertMode);
+    let activeIndex = 0;
+    return [
+      `# KANO_SUB_RULE_MODE=${cleanMode}`,
+      `# KANO_SUB_CONVERT_MODE=${cleanConvertMode}`,
+      ...storedSources.map((source) => source.enabled
+        ? `${source.url} ${providerNameFor(activeIndex++)}`
+        : `${SUB_DISABLED_MARKER}${source.url}`),
+    ].join('\n') + '\n';
+  };
+
+  const providerNamesForTemplate = (sources) => normalizeSubSourceList(sources).map((source) => source.name);
+
+  const parseStoredSubSourcesFromText = (content = '') => {
+    const sources = [];
+    for (const raw of String(content || '').split('\n')) {
+      const line = raw.trim();
+      const disabled = line.startsWith(SUB_DISABLED_MARKER);
+      if (!line || (line.startsWith('#') && !disabled)) continue;
+      const entry = disabled ? line.slice(SUB_DISABLED_MARKER.length).trim() : line;
+      const [url] = entry.split(/\s+/, 1);
+      if (isHttpUrl(url)) sources.push({ url, enabled: !disabled });
+    }
+    return normalizeStoredSubSourceList(sources);
+  };
+
+  const normalizeSubRuleModeValue = (value = '') =>
+    String(value || '').trim().toLowerCase() == 'original'
+      ? 'original' : SUB_RULE_MODE_TEMPLATE;
+  const readCurrentSubRuleMode = async () => {
+    const res = await hostRunShellWithRoot.call(globalThis, `
+      if [ -f ${shellQuote(CLASH_SUB_URLS)} ]; then
+        sed -n '/^# KANO_SUB_RULE_MODE=/p' ${shellQuote(CLASH_SUB_URLS)} | head -n 1
+      fi
+    `, 10 * 1000).then(f50ShellReply);
+    if (!res.success) throw new Error('读取订阅模式失败，未修改配置');
+    return parseSubRuleModeFromText(res.content || '');
+  };
+
+  const parseSubRuleModeFromText = (content = '') => {
+    const match = String(content || '').match(/^# KANO_SUB_RULE_MODE=(\S+)\s*$/m);
+    return normalizeSubRuleModeValue(match ? match[1] : '');
+  };
+
+  const readConfigSource = async () => {
+    const res = await hostRunShellWithRoot.call(globalThis, `
+      if [ -f ${shellQuote(CLASH_CONFIG_SOURCE_FILE)} ]; then
+        sed -n 's/^KANO_CONFIG_SOURCE=//p' ${shellQuote(CLASH_CONFIG_SOURCE_FILE)} | head -n 1
+      fi
+    `, 10 * 1000).then(f50ShellReply);
+    if (!res.success) throw new Error('读取配置来源失败，未修改配置');
+    return String(res.content || '').trim();
+  };
+  const normalizeSubConvertModeValue = (value = '') =>
+    String(value || '').trim().toLowerCase() === SUB_CONVERT_MODE_LOCAL
+      ? SUB_CONVERT_MODE_LOCAL : SUB_CONVERT_MODE_PROVIDER;
+
+  const parseSubConvertModeFromText = (content = '') => {
+    const match = String(content || '').match(/^# KANO_SUB_CONVERT_MODE=(\S+)\s*$/m);
+    return normalizeSubConvertModeValue(match ? match[1] : '');
+  };
+
+  const subFileCmd = (reader = 'timeout 5s cat') => `
+    if [ -f ${shellQuote(CLASH_SUB_URLS)} ]; then ${reader} ${shellQuote(CLASH_SUB_URLS)} || exit 1; fi
+    if [ -s ${shellQuote(CLASH_CONFIG)} ]; then printf '\\nKANO_CONFIG_PRESENT=1\\n'; fi`;
+
+  const readSavedSubConvertMode = async (text) => {
+    if (text === undefined) {
+      const res = await hostRunShellWithRoot.call(globalThis, subFileCmd('cat'), 10000).then(f50ShellReply);
+      if (!res.success) throw new Error('读取订阅转换模式失败，未修改配置');
+      text = String(res.content || '');
+    }
+    const match = text.match(/^# KANO_SUB_CONVERT_MODE=(provider|local)\s*$/im);
+    if (match) return normalizeSubConvertModeValue(match[1]);
+    if (!/^KANO_CONFIG_PRESENT=1$/m.test(text)) return SUB_CONVERT_MODE_PROVIDER;
+    const read = await readYamlObject(CLASH_CONFIG, 'config.yaml');
+    if (!read.ok) throw new Error(read.message || '读取历史订阅模式失败，未修改配置');
+    const types = Object.entries(read.value['proxy-providers'] || {})
+      .filter(([name, provider]) => isManagedProviderEntry(name, provider))
+      .map(([, provider]) => provider.type);
+    return types.length > 0 && types.every((type) => type === 'file')
+      ? SUB_CONVERT_MODE_LOCAL : SUB_CONVERT_MODE_PROVIDER;
+  };
+  const readSavedSubSourcesForTemplate = async () => {
+    const res = await runShellWithRoot(subFileCmd());
+    return res.success ? enabledSubSources(parseStoredSubSourcesFromText(res.content || '')) : [];
+  };
+
+
+  const readTemplateProviderSubSources = async (
+    templateBasePath = CLASH_TEMPLATE_BASE,
+    templatePath = CLASH_TEMPLATE,
+  ) => {
+    const res = await runShellWithRoot(`
+        TEMPLATE_SOURCE=${shellQuote(templateBasePath)}
+        [ -s "$TEMPLATE_SOURCE" ] || TEMPLATE_SOURCE=${shellQuote(templatePath)}
+        YQ=${shellQuote(`${CLASH_DIR}/Tools/yq_linux_arm64`)}
+        ${prepareYqRuntimeCmd()}
+        [ -s "$TEMPLATE_SOURCE" ] || exit 0
+        if [ -x "$YQ" ]; then
+          "$YQ" e -r '[(."proxy-providers" // {})[] | (.url // "")] | .[]' "$TEMPLATE_SOURCE" 2>/dev/null |
+            grep -E '^https?://' || true
+        fi
+        `);
+    return res.success ? parseStoredSubSourcesFromText(res.content || '') : [];
+  };
+
+  const persistSubSourcesForTemplate = async (
+    sources = [],
+    mode = SUB_RULE_MODE_TEMPLATE,
+    convertMode = SUB_CONVERT_MODE_PROVIDER,
+  ) => {
+    const storedSources = normalizeStoredSubSourceList(sources);
+    if (!storedSources.some((source) => source.enabled)) return false;
+    return persistSubSourceState(storedSources, mode, convertMode);
+  };
+
+  const hasUserTemplateYaml = async () => {
+    const res = await runShellWithRoot(`
+        TEMPLATE=${shellQuote(CLASH_TEMPLATE)}
+        TEMPLATE_BASE=${shellQuote(CLASH_TEMPLATE_BASE)}
+        if [ -s "$TEMPLATE_BASE" ]; then
+          echo 1
+          exit 0
+        fi
+        if [ -s "$TEMPLATE" ] &&
+          grep -qF 'kano_reject_domain' "$TEMPLATE" 2>/dev/null &&
+          grep -qF './proxies/Provider1.yaml' "$TEMPLATE" 2>/dev/null &&
+          grep -qF 'RULE-SET,kano_proxy_domain,Proxy' "$TEMPLATE" 2>/dev/null; then
+          echo 0
+          exit 0
+        fi
+        if [ -s "$TEMPLATE" ] && ! grep -qF '# F50 mihomo template - generated by Kano policy tools' "$TEMPLATE" 2>/dev/null; then
+          echo 1
+          exit 0
+        fi
+        echo 0
+        `);
+    return String(res.content || '').trim() == '1';
+  };
+
+  const ensureTemplateForF50 = async (
+    sources = [],
+    { forceDefault = false, showToast = false, templatePath = CLASH_TEMPLATE, backup = true } = {},
+  ) => {
+    // 此阶段将受管 ProviderN 绑定为本地缓存；保留已有字段，写运行配置时再加载订阅 UA。
+    const cleanSources = normalizeSubSourceList(sources);
+    const storage = await ensurePolicyStorage();
+    if (!storage.ok) {
+      createToast(`准备模板目录失败<br>${safeTextToHtml(storage.content || '')}`, 'red', 9000);
+      return false;
+    }
+
+    const existsRes = await runShellWithRoot(`[ -s ${shellQuote(templatePath)} ] && echo 1 || echo 0`, 10 * 1000);
+    if (!existsRes.success) {
+      createToast('模板状态探测失败；操作已中止，原模板未改写。', 'red', 9000);
+      return false;
+    }
+    const exists = String(existsRes.content || '').trim() == '1';
+    let generated = !!forceDefault || !exists;
+    let baseObject = null;
+
+    if (generated) {
+      const controllerInfo = await buildControllerInfo();
+      baseObject = buildF50TemplateObject(cleanSources, {
+        controller: controllerInfo.externalController,
+        secret: controllerInfo.secretSet ? controllerInfo.secret : F50_DEFAULT_SECRET,
+      });
+    } else {
+      const read = await readYamlObject(templatePath, 'template.yaml', { generatedMarker: true });
+      if (!read.ok) {
+        createToast(`模板自动处理失败<br>${safeTextToHtml(read.message || '')}`, 'red', 10000);
+        return false;
+      }
+      baseObject = read.value;
+      generated = read.generated;
+    }
+
+    let normalized;
+    try {
+      normalized = normalizeManagedTemplateObject(baseObject, cleanSources, {
+        generated,
+        emptyProviderUrls: true,
+      });
+    } catch (e) {
+      createToast(`模板结构不兼容；原文件未改写<br>${safeTextToHtml(e.message || e)}`, 'red', 10000);
+      return false;
+    }
+
+    const write = await writeYamlObjectAtomic(templatePath, normalized.config, {
+      label: 'template.yaml',
+      marker: generated ? GENERATED_TEMPLATE_MARKER : '',
+      backup: backup && exists,
+      backupTag: 'f50_template',
+    });
+    if (!write.ok) {
+      createToast(`模板自动处理失败；原文件未被覆盖<br>${safeTextToHtml(write.content || '')}`, 'red', 10000);
+      return false;
+    }
+
+    if (showToast) {
+      createToast(
+        `模板已转换为 F50 可用格式，共 ${normalized.providerNames.length} 个节点来源`,
+        'green',
+        7000,
+      );
+    }
+    return true;
+  };
+  const ensurePolicyStorage = async () => {
+    const res = await runShellWithRoot(`
+        set -e
+        mkdir -p ${shellQuote(`${CLASH_DIR}/Tools`)} ${shellQuote(`${CLASH_PROXY_DIR}/proxies`)} ${shellQuote(CLASH_POLICY_DIR)} ${shellQuote(CLASH_SAFE_POLICY_DIR)}
+        for POLICY_FILE in ${shellQuote(CLASH_REJECT_DOMAIN_FILE)} ${shellQuote(CLASH_DIRECT_DOMAIN_FILE)} ${shellQuote(CLASH_DIRECT_IP_FILE)} ${shellQuote(CLASH_PROXY_DOMAIN_FILE)}; do
+          [ -f "$POLICY_FILE" ] || printf '# empty\\n' > "$POLICY_FILE"
+          chmod 600 "$POLICY_FILE" 2>/dev/null || true
+        done
+        ${syncSafePolicyFilesCmd()}
+        echo "POLICY_STORAGE_READY"
+        `, 20 * 1000);
+    return { ok: !!res.success, content: res.content || '', shell: res };
+  };
+
+  // TProxy 端口属于受控集合：iptables、DNS nat 与启动校验都按固定值下发，不从 options 读取。
+  const buildManagedProxyProviders = (
+    sources = [],
+    { emptyUrls = false, localFiles = false } = {},
+  ) => {
+    let cleanSources = normalizeSubSourceList(sources);
+    // A template without configured sources is an empty mapping, never a live URL placeholder.
+    const providers = {};
+    cleanSources.forEach((source) => {
+      const provider = {
+        type: localFiles || emptyUrls ? 'file' : 'http',
+        path: `./proxies/${source.name}.yaml`,
+        'health-check': {
+          enable: true,
+          url: 'https://www.gstatic.com/generate_204',
+          interval: 900,
+        },
+      };
+      if (!localFiles && !emptyUrls) {
+        provider.url = source.url;
+        provider.interval = subscriptionPreferences?.configured
+          ? (subscriptionPreferences.auto ? subscriptionPreferences.intervalHours * 3600 : 0) : 86400;
+        provider.header = {
+          'User-Agent': [currentProviderUserAgent],
+        };
+      }
+      providers[source.name] = provider;
+    });
+    return providers;
+  };
+
+  const buildManagedRuleProviders = () => ({
+    kano_reject_domain: {
+      type: 'file',
+      behavior: 'classical',
+      path: CLASH_SAFE_REJECT_DOMAIN_FILE,
+      format: 'text',
+    },
+    kano_direct_domain: {
+      type: 'file',
+      behavior: 'classical',
+      path: CLASH_SAFE_DIRECT_DOMAIN_FILE,
+      format: 'text',
+    },
+    kano_direct_ip: {
+      type: 'file',
+      behavior: 'classical',
+      path: CLASH_SAFE_DIRECT_IP_FILE,
+      format: 'text',
+    },
+    kano_proxy_domain: {
+      type: 'file',
+      behavior: 'classical',
+      path: CLASH_SAFE_PROXY_DOMAIN_FILE,
+      format: 'text',
+    },
+  });
+
+  const buildManagedFallbackRules = (proxyGroup = 'Proxy') => [
+    'RULE-SET,kano_reject_domain,REJECT',
+    'RULE-SET,kano_direct_domain,DIRECT',
+    'RULE-SET,kano_direct_ip,DIRECT',
+    `RULE-SET,kano_proxy_domain,${proxyGroup}`,
+    'GEOSITE,private,DIRECT',
+    'GEOSITE,cn,DIRECT',
+    'GEOIP,cn,DIRECT,no-resolve',
+    'GEOSITE,apple@cn,DIRECT',
+    'GEOSITE,microsoft@cn,DIRECT',
+    'GEOSITE,steam@cn,DIRECT',
+    `GEOSITE,geolocation-!cn,${proxyGroup}`,
+    `MATCH,${proxyGroup}`,
+  ];
+
+  const applyManagedDashboardFields = (config, { preserveConfig = false } = {}) => {
+    assertYamlRootMap(config, '配置');
+    // unified-delay 不参与接管、路由与面板校验，仅在用户未设置时补默认值。
+    const needsUnifiedDelay = !preserveConfig && !Object.prototype.hasOwnProperty.call(config, 'unified-delay');
+    const changed = config['external-ui'] == null
+      || Object.prototype.hasOwnProperty.call(config, 'external-ui-name')
+      || config['external-ui-url'] == null
+      || needsUnifiedDelay;
+    config['external-ui'] ??= ZASHBOARD_UI_DIR;
+    config['external-ui-url'] ??= ZASHBOARD_UI_URL;
+    if (needsUnifiedDelay) config['unified-delay'] = true;
+    delete config['external-ui-name'];
+    return changed;
+  };
+
+  const applyRequiredF50Fields = (config, {
+    preservedSecret = '',
+    preserveConfig = false,
+  } = {}) => {
+    assertYamlRootMap(config, '配置');
+    if (typeof config['external-controller'] != 'string' || !config['external-controller'].trim()) {
+      config['external-controller'] = `0.0.0.0:${F50_PORTS.controller}`;
+    }
+    applyManagedDashboardFields(config, { preserveConfig });
+    if (typeof config.secret != 'string' || !config.secret.trim()) config.secret = preservedSecret || F50_DEFAULT_SECRET;
+    if (!Object.prototype.hasOwnProperty.call(config, 'proxies')) config.proxies = [];
+    return config;
+  };
+
+  const normalizeManagedProxyGroups = (config, providerNames = [], renamedProviders = null) => {
+    if (config['proxy-groups'] != null && !Array.isArray(config['proxy-groups'])) {
+      throw new Error('proxy-groups 必须是数组');
+    }
+    let groups = Array.isArray(config['proxy-groups']) ? cloneJsonValue(config['proxy-groups']) : [];
+    let createdFallback = false;
+    if (groups.length == 0) {
+      createdFallback = true;
+      groups = [
+        {
+          name: 'Proxy',
+          type: 'select',
+          proxies: ['Auto', 'DIRECT'],
+          use: providerNames.slice(),
+        },
+        {
+          name: 'Auto',
+          type: 'url-test',
+          url: 'https://www.gstatic.com/generate_204',
+          interval: 900,
+          tolerance: 80,
+          use: providerNames.slice(),
+        },
+      ];
+    }
+    const names = new Set();
+    groups.forEach((group, index) => {
+      if (!isPlainYamlObject(group)) throw new Error(`proxy-groups[${index}] 必须是映射对象`);
+      const name = String(group.name || '');
+      if (!name.trim()) throw new Error(`proxy-groups[${index}] 缺少非空 name`);
+      if (names.has(name)) throw new Error(`proxy-groups 存在重复组名：${name}`);
+      names.add(name);
+      group.name = name;
+      if (Object.prototype.hasOwnProperty.call(group, 'use')) {
+        if (!Array.isArray(group.use) || group.use.some(name => typeof name !== 'string')) {
+          throw new Error(`proxy-groups[${index}].use 必须是字符串数组`);
+        }
+        // 引用的 provider 被合并或删除时映射为空数组，原样保留（删掉的槽位就不该再被引用）。
+        // 只有在整个 use 被清空、组又没有 proxies 时才会被核心以 "use or proxies missing" 拒绝，
+        // 那时回落到当前全部 provider，比让整份配置校验失败好。
+        let useFallback = false;
+        group.use = group.use.flatMap(name => {
+          const mapped = renamedProviders && Object.prototype.hasOwnProperty.call(renamedProviders, name)
+            ? renamedProviders[name] : null;
+          if (mapped) return mapped;
+          if (providerNames.includes(name)) return [name];
+          useFallback = true;
+          return [];
+        });
+        if (useFallback) group.use.push(...providerNames.filter(name => !group.use.includes(name)));
+        if (!group.use.length && providerNames.length
+          && !(Array.isArray(group.proxies) && group.proxies.length)) group.use = providerNames.slice();
+      }
+    });
+    config['proxy-groups'] = groups;
+    return { groups, proxyGroup: groups[0] ? groups[0].name : 'Proxy', createdFallback };
+  };
+
+  const MANAGED_RULE_SET_PATTERN = /^RULE-SET\s*,\s*kano_(reject_domain|direct_domain|direct_ip|proxy_domain)\s*,/;
+  const removeLegacyManagedRulePrefix = (rules = [], proxyGroup = 'Proxy') => {
+    let output = rules.slice();
+    const expected = buildManagedFallbackRules(proxyGroup);
+    const legacyProxy = buildManagedFallbackRules('Proxy');
+    const prefixMatches = output.length >= expected.length && output.slice(0, expected.length).every((rule, index) => {
+      return rule === expected[index] || rule === legacyProxy[index];
+    });
+    if (prefixMatches) {
+      output = output.slice(expected.length);
+      if (output[0] === `MATCH,${proxyGroup}` || output[0] === 'MATCH,Proxy') output = output.slice(1);
+    }
+    return output.filter((rule) => !MANAGED_RULE_SET_PATTERN.test(String(rule).trim()));
+  };
+
+  const applyManagedRules = (config, { generated = false, proxyGroup = 'Proxy' } = {}) => {
+    if (config.rules != null && !Array.isArray(config.rules)) {
+      throw new Error('rules 必须是数组');
+    }
+    if (config['rule-providers'] != null && !isPlainYamlObject(config['rule-providers'])) {
+      throw new Error('rule-providers 必须是映射对象');
+    }
+    const rules = Array.isArray(config.rules) ? config.rules.slice() : [];
+    const cleaned = rules.length > 0 && !generated ? removeLegacyManagedRulePrefix(rules, proxyGroup) : [];
+    if (cleaned.length > 0) {
+      if (config['rule-providers'] != null) {
+        const providers = { ...config['rule-providers'] };
+        delete providers.kano_reject_domain;
+        delete providers.kano_direct_domain;
+        delete providers.kano_direct_ip;
+        delete providers.kano_proxy_domain;
+        if (Object.keys(providers).length > 0) config['rule-providers'] = providers;
+        else delete config['rule-providers'];
+      }
+      config.rules = cleaned;
+      return;
+    }
+    config['rule-providers'] = {
+      ...(isPlainYamlObject(config['rule-providers']) ? config['rule-providers'] : {}),
+      ...buildManagedRuleProviders(),
+    };
+    config.rules = buildManagedFallbackRules(proxyGroup);
+  };
+
+  const validateManagedConfigObject = (config, {
+    expectedProviderCount = null,
+    requireProviderUrls = false,
+  } = {}) => {
+    assertYamlRootMap(config, '配置');
+    if (!isPlainYamlObject(config['proxy-providers'])) throw new Error('proxy-providers 必须是映射对象');
+    const providerEntries = Object.entries(config['proxy-providers']);
+    if (expectedProviderCount != null && providerEntries.length != expectedProviderCount) {
+      throw new Error(`proxy-providers 数量不匹配：expected=${expectedProviderCount} actual=${providerEntries.length}`);
+    }
+    providerEntries.forEach(([name, provider]) => {
+      if (!name.trim() || !isPlainYamlObject(provider)) throw new Error(`proxy-provider ${name || '<empty>'} 格式无效`);
+      if (provider.type == 'http' && requireProviderUrls && !isHttpUrl(provider.url || '')) {
+        throw new Error(`proxy-provider ${name} 缺少有效 http/https URL`);
+      }
+      if (provider.type == 'file' && !String(provider.path || '').trim()) {
+        throw new Error(`proxy-provider ${name} 缺少本地 path`);
+      }
+      if (!['http', 'file', 'inline'].includes(provider.type)) {
+        throw new Error(`proxy-provider ${name} 类型不支持：${provider.type || '<empty>'}`);
+      }
+    });
+    if (!Array.isArray(config['proxy-groups'])) throw new Error('proxy-groups 必须是数组');
+    const names = new Set();
+    config['proxy-groups'].forEach((group, index) => {
+      if (!isPlainYamlObject(group)) throw new Error(`proxy-groups[${index}] 必须是映射对象`);
+      const name = String(group.name || '');
+      if (!name.trim()) throw new Error(`proxy-groups[${index}] 缺少 name`);
+      if (names.has(name)) throw new Error(`proxy-groups 存在重复组名：${name}`);
+      names.add(name);
+    });
+    if (!Array.isArray(config.rules)) throw new Error('rules 必须是数组');
+    if (config.rules.length == 0) throw new Error('rules 为空，拒绝生成无规则配置');
+    if (config.proxies != null && !Array.isArray(config.proxies)) throw new Error('proxies 必须是数组');
+    if (config['rule-providers'] != null && !isPlainYamlObject(config['rule-providers'])) {
+      throw new Error('rule-providers 必须是映射对象');
+    }
+    return true;
+  };
+
+  const normalizeManagedTemplateObject = (rawConfig, sources = [], {
+    generated = false,
+    emptyProviderUrls = true,
+    localProviderFiles = false,
+  } = {}) => {
+    const config = cloneJsonValue(assertYamlRootMap(rawConfig, 'template.yaml'));
+    const providerNames = providerNamesForTemplate(sources);
+    // 生成的模板统一补默认面板字段；用户已有模板则尊重其 unified-delay 设置。
+    applyRequiredF50Fields(config, { preserveConfig: !generated });
+    delete config['Proxy-Providers'];
+    delete config['proxy-Providers'];
+    delete config['Proxy-providers'];
+    const originalProviders = config['proxy-providers'] == null ? {} : config['proxy-providers'];
+    if (!isPlainYamlObject(originalProviders)) throw new Error('proxy-providers 必须是映射对象');
+    const cleanSources = normalizeSubSourceList(sources);
+    const managedFile = ([name, provider]) => provider && provider.type === 'file'
+      && /^Provider[1-9]\d*$/.test(name) && provider.path === `./proxies/${name}.yaml`;
+    const entries = Object.entries(originalProviders);
+    const managedSlot = (name) => /^Provider[1-9]\d*$/.test(name);
+    const candidates = entries.filter(entry => entry[1] && entry[1].type === 'http' || managedFile(entry));
+    const used = new Set(), bindings = new Map();
+    // 中间模板的受管 file 已有稳定身份，不能被同 URL 的 HTTP 别名替换。
+    for (const source of cleanSources) {
+      const matched = candidates.find(entry => managedFile(entry) && entry[0] === source.name);
+      if (matched) { bindings.set(source.name, matched); used.add(matched[0]); }
+    }
+    // 其余先按 URL 匹配全部来源，避免删掉首个订阅后错用它的覆写。
+    for (const source of cleanSources) {
+      if (bindings.has(source.name)) continue;
+      const matches = candidates.filter(([name, provider]) => !used.has(name) && provider.type === 'http' && provider.url === source.url);
+      const matched = matches.find(([name]) => name === source.name) || matches[0];
+      if (matched) { bindings.set(source.name, matched); used.add(matched[0]); }
+    }
+    // 只有受管槽位（ProviderN）能按位置回收给剩余来源。用户自建的其它 http provider 不参与，
+    // 否则旧订阅留下的 override/filter 会被静默套到另一个订阅上。
+    for (const source of cleanSources) {
+      if (bindings.has(source.name)) continue;
+      const matched = candidates.find(([name, provider]) => !used.has(name) && managedSlot(name) && !cleanSources.some(source => provider.url === source.url));
+      if (matched) { bindings.set(source.name, matched); used.add(matched[0]); }
+    }
+    const renamedProviders = Object.fromEntries(candidates.map(([name]) => [name, []]));
+    for (const [name, bound] of bindings) renamedProviders[bound[0]] = [name];
+    const aliases = candidates.filter(([name, provider]) => !used.has(name) && provider.type === 'http'
+      && cleanSources.some(source => provider.url === source.url));
+    // 未绑定也不是别名的槽位直接丢弃：它对应已删除的订阅，留着会继续去下载那个地址。
+    const manual = entries.filter(entry => !candidates.includes(entry)).filter(([name, provider]) => {
+      const cache = provider && provider.type === 'file' && /^\.\/proxies\/(Provider[1-9]\d*)\.yaml$/.exec(provider.path || '');
+      if (!cache || !Object.prototype.hasOwnProperty.call(renamedProviders, cache[1])) return true;
+      const target = renamedProviders[cache[1]][0];
+      if (!target) { renamedProviders[name] = []; return false; }
+      provider.path = `./proxies/${target}.yaml`;
+      return true;
+    });
+    const providers = {};
+    for (const [name, provider] of manual) {
+      let target = name;
+      while (providerNames.includes(target) || Object.prototype.hasOwnProperty.call(providers, target)
+        || target !== name && Object.prototype.hasOwnProperty.call(originalProviders, target)) target += '_alias';
+      Object.defineProperty(providers, target, { value: provider, enumerable: true, writable: true, configurable: true });
+      if (target !== name) renamedProviders[name] = [target];
+    }
+    const defaults = buildManagedProxyProviders(cleanSources, { emptyUrls: emptyProviderUrls, localFiles: localProviderFiles });
+    for (const source of cleanSources) {
+      const bound = bindings.get(source.name), previous = bound ? bound[1] : {};
+      const provider = { ...defaults[source.name], ...cloneJsonValue(previous), type: defaults[source.name].type, path: defaults[source.name].path };
+      if (provider.type === 'http') {
+        provider.url = source.url;
+        if (subscriptionPreferences?.configured) provider.interval = defaults[source.name].interval;
+        if (provider.header != null && !isPlainYamlObject(provider.header)) throw new Error(`proxy-provider ${source.name}.header 必须是映射对象`);
+        provider.header = { ...(provider.header || {}), 'User-Agent': defaults[source.name].header['User-Agent'] };
+      } else delete provider.url;
+      providers[source.name] = provider;
+      if (bound) renamedProviders[bound[0]] = [source.name];
+    }
+    for (const [name, previous] of aliases) {
+      let target = name;
+      while (Object.prototype.hasOwnProperty.call(providers, target)
+        || target !== name && Object.prototype.hasOwnProperty.call(originalProviders, target)) target += '_alias';
+      const provider = cloneJsonValue(previous);
+      if (localProviderFiles) {
+        const source = cleanSources.find(source => source.url === provider.url);
+        provider.type = 'file';
+        provider.path = `./proxies/${source.name}.yaml`;
+        delete provider.url;
+      }
+      Object.defineProperty(providers, target, { value: provider, enumerable: true, writable: true, configurable: true });
+      renamedProviders[name] = [target];
+    }
+    config['proxy-providers'] = providers;
+    const groupResult = normalizeManagedProxyGroups(config, Object.keys(providers), renamedProviders);
+    applyManagedRules(config, { generated, proxyGroup: groupResult.proxyGroup });
+    validateManagedConfigObject(config, {
+      expectedProviderCount: providerNames.length + manual.length + aliases.length,
+      requireProviderUrls: !emptyProviderUrls,
+    });
+    return {
+      config,
+      providerNames,
+      proxyGroup: groupResult.proxyGroup,
+      rulesCount: config.rules.length,
+      groupCount: config['proxy-groups'].length,
+    };
+  };
+
+  const buildF50TemplateObject = (sources = [], controllerSettings = {}) => ({
+    port: F50_PORTS.http,
+    'socks-port': F50_PORTS.socks,
+    'mixed-port': F50_PORTS.mixed,
+    'redir-port': 0,
+    'tproxy-port': F50_PORTS.tproxy,
+    'allow-lan': true,
+    'bind-address': '*',
+    mode: 'rule',
+    'log-level': 'info',
+    ipv6: false,
+    'external-controller': String(controllerSettings.controller || `0.0.0.0:${F50_PORTS.controller}`),
+    'external-ui': ZASHBOARD_UI_DIR,
+    'external-ui-url': ZASHBOARD_UI_URL,
+    'unified-delay': true,
+    secret: String(controllerSettings.secret || F50_DEFAULT_SECRET),
+    profile: {
+      'store-selected': true,
+      'store-fake-ip': false,
+    },
+    dns: {
+      enable: true,
+      listen: `0.0.0.0:${F50_PORTS.dns}`,
+      ipv6: false,
+      'enhanced-mode': 'redir-host',
+      'default-nameserver': ['223.5.5.5', '119.29.29.29'],
+      nameserver: ['https://dns.alidns.com/dns-query', 'https://doh.pub/dns-query'],
+    },
+    'proxy-providers': buildManagedProxyProviders(sources, { emptyUrls: true }),
+    'proxy-groups': [],
+    'rule-providers': {},
+    rules: [],
+    proxies: [],
+  });
+  const RULE_OVERRIDE_TYPES = new Set([
+    'DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD', 'DOMAIN-REGEX',
+    'GEOSITE', 'GEOIP', 'IP-CIDR', 'IP-CIDR6', 'SRC-IP-CIDR',
+    'DST-PORT', 'SRC-PORT', 'RULE-SET', 'PROCESS-NAME', 'PROCESS-PATH',
+  ]);
+
+  const defaultRuleOverrideConfig = () => ({
+    enabled: true,
+    rules: [],
+  });
+
+  const normalizeRuleOverrideRule = (rule = {}) => {
+    if (!rule || typeof rule != 'object' || Array.isArray(rule)) return null;
+    const type = String(rule.type || 'DOMAIN-SUFFIX').trim().toUpperCase();
+    const content = String(rule.content || '').trim();
+    const policy = String(rule.policy || 'DIRECT').trim();
+    const position = String(rule.position || 'prepend').trim() == 'append' ? 'append' : 'prepend';
+    const noResolve = !!rule.noResolve;
+    if (!RULE_OVERRIDE_TYPES.has(type) || !content || !policy) return null;
+    return { type, content, policy, position, noResolve };
+  };
+
+  const normalizeRuleOverrideConfig = (config = {}) => {
+    const source = config && typeof config == 'object' && !Array.isArray(config)
+      ? config
+      : defaultRuleOverrideConfig();
+    const rules = Array.isArray(source.rules)
+      ? source.rules.map(normalizeRuleOverrideRule).filter(Boolean)
+      : [];
+    return {
+      enabled: source.enabled !== false,
+      rules,
+    };
+  };
+
+  const hasActiveRuleOverride = (config = {}) => {
+    const normalized = normalizeRuleOverrideConfig(config);
+    return !!(normalized.enabled && normalized.rules.length > 0);
+  };
+
+  const formatRuleOverrideRule = (rule = {}) => {
+    const normalized = normalizeRuleOverrideRule(rule);
+    if (!normalized) return '';
+    const parts = [normalized.type, normalized.content, normalized.policy];
+    if (normalized.noResolve) parts.push('no-resolve');
+    return parts.join(',');
+  };
+
+  const collectRuleOverrideTexts = (...configs) => {
+    const texts = [];
+    configs.forEach((cfg) => {
+      const normalized = normalizeRuleOverrideConfig(cfg || {});
+      normalized.rules.forEach((rule) => {
+        const text = formatRuleOverrideRule(rule);
+        if (text) texts.push(text);
+      });
+    });
+    return [...new Set(texts)];
+  };
+
+  const applyUiRuleOverridesToConfig = (config = {}, overrideConfig = {}, cleanupConfig = null) => {
+    const normalized = normalizeRuleOverrideConfig(overrideConfig);
+    const out = JSON.parse(JSON.stringify(config || {}));
+    const currentRules = Array.isArray(out.rules) ? out.rules.slice() : [];
+    const prependRules = [];
+    const appendRules = [];
+    normalized.rules.forEach((rule) => {
+      const text = formatRuleOverrideRule(rule);
+      if (!text) return;
+      if (rule.position == 'append') appendRules.push(text);
+      else prependRules.push(text);
+    });
+    const cleanupSet = new Set(collectRuleOverrideTexts(normalized, cleanupConfig));
+    const middleRules = currentRules.filter((rule) => !cleanupSet.has(String(rule || '').trim()));
+    if (hasActiveRuleOverride(normalized)) {
+      const fallback = middleRules.findIndex(rule => /^\s*(?:MATCH|FINAL)\s*,/i.test(rule));
+      middleRules.splice(fallback < 0 ? middleRules.length : fallback, 0,
+        ...new Set(appendRules.filter(rule => !prependRules.includes(rule))));
+      middleRules.unshift(...new Set(prependRules));
+    }
+    out.rules = middleRules;
+    return out;
+  };
+  const updateAirportDnsTemplate = (template, policy) => {
+    const config = cloneJsonValue(assertYamlRootMap(template, '基础模板'));
+    if (config.dns != null && !isPlainYamlObject(config.dns)) throw new Error('模板中的 DNS 必须是映射对象');
+    if (!isPlainYamlObject(policy)) throw new Error('节点 DNS 策略必须是“域名 → DNS”的映射');
+    const entries = Object.entries(policy).map(([domain, value]) => {
+      const name = domain.trim();
+      if (!name || /[\s/?#]/.test(name)) throw new Error('填写节点域名或域名后缀，不要填写订阅链接');
+      const servers = Array.isArray(value) ? value : [value];
+      if (!servers.length || servers.some((server) => typeof server !== 'string' || !server.trim() || /\s/.test(server.trim()))) {
+        throw new Error('每个节点域名至少需要一个 DNS 地址，每行一个');
+      }
+      const clean = [...new Set(servers.map((server) => server.trim()))];
+      return [name, Array.isArray(value) ? clean : clean[0]];
+    });
+    config.dns = config.dns || {};
+    if (entries.length) {
+      config.dns['proxy-server-nameserver-policy'] = Object.fromEntries(entries);
+      const defaults = config.dns['proxy-server-nameserver'];
+      if (defaults == null || Array.isArray(defaults) && defaults.length === 0) {
+        config.dns['proxy-server-nameserver'] = cloneJsonValue(PROFILE_BASE.dns['proxy-server-nameserver']);
+      }
+    } else {
+      delete config.dns['proxy-server-nameserver-policy'];
+    }
+    return config;
+  };
+
+  const readAirportDnsTemplate = async () => {
+    const probe = await runShellWithRoot(`
+      if [ -s ${shellQuote(CLASH_TEMPLATE_BASE)} ]; then printf base;
+      elif [ -s ${shellQuote(CLASH_TEMPLATE)} ]; then printf current;
+      elif [ -s ${shellQuote(CLASH_CONFIG)} ]; then printf runtime; fi
+    `, 5000);
+    if (!probe.success) return { ok: false, message: '无法读取模板状态' };
+    const kind = String(probe.content || '').trim();
+    if (!['base', 'current', 'runtime'].includes(kind)) return { ok: false, message: '请先上传模板或配置文件' };
+    const path = kind === 'base' ? CLASH_TEMPLATE_BASE : kind === 'current' ? CLASH_TEMPLATE : CLASH_CONFIG;
+    const read = await readYamlObject(path, '基础模板', { generatedMarker: true });
+    if (!read.ok) return read;
+    const generated = read.generated;
+    try {
+      updateAirportDnsTemplate(read.value, read.value.dns && read.value.dns['proxy-server-nameserver-policy'] || {});
+      return { ...read, generated };
+    } catch (error) {
+      return { ok: false, message: error.message };
+    }
+  };
+
+  const saveAirportDnsPolicy = async (policy) => {
+    const read = await readAirportDnsTemplate();
+    if (!read.ok) { createToast(safeTextToHtml(read.message), 'red', 8000); return false; }
+    try {
+      const write = await writeYamlObjectAtomic(CLASH_TEMPLATE_BASE, updateAirportDnsTemplate(read.value, policy), {
+        label: '基础模板', marker: read.generated ? GENERATED_TEMPLATE_MARKER : '', backup: true, backupTag: 'airport_dns',
+      });
+      if (!write.ok) { createToast(`节点 DNS 策略保存失败<br>${safeTextToHtml(write.content || '')}`, 'red', 8000); return false; }
+      return true;
+    } catch (error) {
+      createToast(safeTextToHtml(error.message), 'red', 8000);
+      return false;
+    }
+  };
+
+  const extractAirportDnsPolicy = (value) => {
+    const source = value && value.dns || value;
+    if (!isPlainYamlObject(source)) throw new Error('请粘贴域名与 DNS 的 YAML 映射');
+    const policy = source['proxy-server-nameserver-policy'] || source;
+    const normalized = updateAirportDnsTemplate({}, policy);
+    const result = normalized.dns['proxy-server-nameserver-policy'] || {};
+    if (!Object.keys(result).length) throw new Error('没有可导入的节点 DNS 策略');
+    return result;
+  };
+
+  const parseAirportDnsText = async (text) => {
+    if (!String(text || '').trim()) throw new Error('请先粘贴节点 DNS 策略配置');
+    const staged = await stageTextBesideTarget(CLASH_TEMPLATE_BASE, text, '节点 DNS 策略');
+    if (!staged.ok) throw new Error('节点 DNS 策略暂存失败；请检查设备连接与可用空间');
+    try {
+      const read = await readYamlObject(staged.stagePath, '节点 DNS 策略');
+      if (!read.ok) throw new Error('无法解析粘贴内容；请检查 YAML 缩进与 DNS 地址');
+      return extractAirportDnsPolicy(read.value);
+    } finally {
+      await runShellWithRoot('rm -f ' + shellQuote(staged.stagePath), 5000);
+    }
+  };
+
+  const readRuleOverrideConfig = async () => {
+    const res = await runShellWithRoot(`
+        if [ -f ${shellQuote(CLASH_RULE_OVERRIDE_JSON)} ]; then timeout 5s cat ${shellQuote(CLASH_RULE_OVERRIDE_JSON)}; fi
+        `);
+    if (!res.success) throw new Error('无法读取图形规则，请重试');
+    const text = String(res.content || '').trim();
+    if (!text) return defaultRuleOverrideConfig();
+    try {
+      const parsed = JSON.parse(text);
+      if (!isPlainYamlObject(parsed)) throw new Error();
+      return normalizeRuleOverrideConfig(parsed);
+    } catch (_) {
+      throw new Error('图形规则文件无效，请在“配置文件”中修复');
+    }
+  };
+
+  const saveOverrideText = async (target, text, label) => {
+    const res = await runShellWithRoot(`
+        set -e
+        mkdir -p ${shellQuote(`${CLASH_DIR}/Tools`)}
+        TARGET=${shellQuote(target)}
+        TMP="$TARGET.kano_new.$$"
+        trap 'rm -f "$TMP" 2>/dev/null || true' EXIT
+        printf '%s' ${shellQuote(text)} > "$TMP"
+        chmod 600 "$TMP"
+        mv -f "$TMP" "$TARGET"
+        trap - EXIT
+        `);
+    if (!res.success) {
+      createToast(`保存${label}失败<br>${safeTextToHtml(res.content || '')}`, 'red', 8000);
+    }
+    return !!res.success;
+  };
+  const saveRuleOverrideConfig = async (config = {}) =>
+    saveOverrideText(CLASH_RULE_OVERRIDE_JSON, JSON.stringify(normalizeRuleOverrideConfig(config), null, 2) + '\n', '图形规则');
+
+
+
+
+
+
+
+  const buildDefaultOverrideJs = () => [
+    '/**',
+    ' * F50 JS 覆写：写法尽量贴近桌面端 mihomo/Clash Verge 覆写脚本。',
+    ' * 保存后会基于 template.base.yaml 生成 template.yaml，不会直接把整份模板替换成固定内容。',
+    ' * 常用写法：只改 config.rules，或少量改 proxy-groups。',
+    ' */',
+    'function main(config) {',
+    '  config.rules = config.rules || [];',
+    '',
+    '  // 示例 1：让某个域名直连，放到规则最前面',
+    '  // config.rules.unshift("DOMAIN-SUFFIX,apple.com,DIRECT");',
+    '',
+    '  // 示例 2：让某个域名强制走代理组 Proxy',
+    '  // config.rules.unshift("DOMAIN-SUFFIX,google.com,Proxy");',
+    '',
+    '  // 示例 3：拦截广告域名',
+    '  // config.rules.unshift("DOMAIN-SUFFIX,doubleclick.net,REJECT");',
+    '',
+    '  return config;',
+    '}',
+    '',
+  ].join('\n');
+
+  const normalizeOverrideJs = (code = '') => String(code || '')
+    .replace(/export\s+default\s+function\s+main\s*\(/g, 'function main(')
+    .replace(/export\s+default\s+function\s*\(/g, 'function main(')
+    // 其余 `export default (config) => ...` / `export default {...}` 统一转成 CommonJS 形式。
+    .replace(/\bexport\s+default\s+/g, 'module.exports = ');
+
+  // 静态层只拦"能在 Worker 内重新获得执行能力"的写法。浏览器/网络能力（fetch、WebSocket、
+  // importScripts、document、location 等）由 Worker 运行时逐个 defineProperty 成 undefined，
+  // 静态层再拦它们只会误伤正常内容：规则里的 `.top` 域名、注释里的 document/fetch 都会被判违规。
+  const OVERRIDE_JS_MAX_BYTES = 60000;
+  const validateOverrideJsSafety = (code = '') => {
+    const safeCode = normalizeOverrideJs(code);
+    const blockedPattern = /\b(eval|Function|WebAssembly|import|importScripts|self|globalThis|constructor|__proto__|prototype|runShellWithRoot|KANO_baseURL|common_headers)\b/;
+    if (utf8ByteLength(safeCode.trim() ? safeCode.trimEnd() + '\n' : '') > OVERRIDE_JS_MAX_BYTES) {
+      throw new Error('JS 覆写内容超过 60,000 字节，请精简后保存');
+    }
+    const decoded = safeCode.replace(/\\(?:u([0-9a-fA-F]{4})|u\{([0-9a-fA-F]{1,6})\}|x([0-9a-fA-F]{2}))/g,
+      (match, utf16, point, byte) => {
+        const value = parseInt(utf16 || point || byte, 16);
+        return value <= 0x10ffff ? String.fromCodePoint(value) : match;
+      });
+    if (blockedPattern.test(decoded)) {
+      throw new Error('JS 覆写包含被禁止的动态执行、动态导入或原型访问写法；已拒绝保存');
+    }
+    return safeCode;
+  };
+
+  const readJsOverrideText = async () => {
+    const res = await runShellWithRoot(`
+        if [ -f ${shellQuote(CLASH_OVERRIDE_JS)} ]; then timeout 5s cat ${shellQuote(CLASH_OVERRIDE_JS)}; fi
+        `);
+    if (!res.success) throw new Error('无法读取 JS 覆写，请重试');
+    return String(res.content || '');
+  };
+
+  const saveJsOverrideText = async (text = '') => {
+    let code;
+    try {
+      code = validateOverrideJsSafety(String(text || '').replace(/\r\n/g, '\n'));
+    } catch (e) {
+      createToast(textToHtml(e.message || e), 'red', 8000);
+      return false;
+    }
+    const output = code.trim() ? `${code.replace(/\s+$/, '')}\n` : '';
+    return saveOverrideText(CLASH_OVERRIDE_JS, output, ' JS 覆写');
+  };
+
+
+  const hasSavedJsOverride = async () => {
+    const res = await runShellWithRoot(`[ -s ${shellQuote(CLASH_OVERRIDE_JS)} ] && echo 1 || echo 0`);
+    if (!res.success) throw new Error('无法检查 JS 覆写，请重试');
+    return String(res.content || '').trim() == '1';
+  };
+
+  const runJsOverrideOnConfig = async (code = '', config = {}) => {
+    const safeCode = validateOverrideJsSafety(code);
+    if (typeof Worker != 'function' || typeof Blob != 'function' || !globalThis.URL || typeof globalThis.URL.createObjectURL != 'function') {
+      throw new Error('当前浏览器不支持隔离 Worker；已拒绝在主线程执行 JS 覆写');
+    }
+
+    const input = JSON.parse(JSON.stringify(config || {}));
+    delete input.secret;
+    const workerSource = `
+      "use strict";
+      (() => {
+      const FunctionConstructor = Function;
+      const safePostMessage = self.postMessage.bind(self);
+      const safeAddEventListener = self.addEventListener.bind(self);
+      for (const prototype of [Function.prototype, Object.getPrototypeOf(async function() {}), Object.getPrototypeOf(function*() {}), Object.getPrototypeOf(async function*() {})]) {
+        Object.defineProperty(prototype, "constructor", { value: undefined, writable: false, configurable: false });
+      }
+      const blockedGlobals = [
+        "Function", "eval",
+        "fetch", "XMLHttpRequest", "WebSocket", "WebSocketStream", "EventSource", "WebTransport",
+        "FontFace", "fonts", "Notification",
+        "Worker", "SharedWorker", "importScripts", "indexedDB", "caches",
+        "navigator", "location", "postMessage", "close", "setTimeout", "setInterval", "BroadcastChannel",
+        "addEventListener", "removeEventListener", "dispatchEvent"
+      ];
+      // Worker APIs can also be reached through WorkerGlobalScope.prototype.
+      for (let scope = self; scope; scope = Object.getPrototypeOf(scope)) {
+        for (const name of blockedGlobals) {
+          if (scope !== self && !Object.prototype.hasOwnProperty.call(scope, name)) continue;
+          Object.defineProperty(scope, name, { value: undefined, writable: false, configurable: false });
+        }
+      }
+      safeAddEventListener("message", (event) => {
+        try {
+          const code = String(event.data && event.data.code || "");
+          const config = event.data && event.data.config;
+          const module = { exports: {} };
+          const exports = module.exports;
+          const runnerBody =
+            '\"use strict\";\\n' + code + '\\n' +
+            'let fn = null;\\n' +
+            'if (typeof main === "function") fn = main;\\n' +
+            'else if (typeof module.exports === "function") fn = module.exports;\\n' +
+            'else if (module.exports && typeof module.exports.default === "function") fn = module.exports.default;\\n' +
+            'else if (module.exports && typeof module.exports.main === "function") fn = module.exports.main;\\n' +
+            'else if (typeof exports.default === "function") fn = exports.default;\\n' +
+            'if (!fn) return config;\\n' +
+            'const out = fn(config);\\n' +
+            'return out || config;\\n';
+          const runner = new FunctionConstructor("config", "module", "exports", runnerBody);
+          const output = runner(config, module, exports);
+          safePostMessage({ ok: true, output });
+        } catch (error) {
+          safePostMessage({
+            ok: false,
+            error: String(error && (error.stack || error.message) || error)
+          });
+        }
+      });
+      })();
+    `;
+
+    const blobUrl = URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' }));
+    let worker = null;
+    try {
+      worker = new Worker(blobUrl);
+      const output = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          try { worker.terminate(); } catch (_) {}
+          reject(new Error('JS 覆写执行超时（3.5 秒）；隔离 Worker 已终止'));
+        }, 3500);
+        worker.onmessage = (event) => {
+          clearTimeout(timer);
+          const data = event.data || {};
+          if (!data.ok) {
+            reject(new Error(data.error || 'JS 覆写执行失败'));
+            return;
+          }
+          resolve(data.output);
+        };
+        worker.onerror = (event) => {
+          clearTimeout(timer);
+          reject(new Error(event.message || '隔离 Worker 启动失败'));
+        };
+        worker.postMessage({ code: safeCode, config: input });
+      });
+      if (!output || typeof output != 'object' || Array.isArray(output)) {
+        throw new Error('JS 覆写必须返回配置对象');
+      }
+      if (output.rules && !Array.isArray(output.rules)) {
+        throw new Error('config.rules 必须是数组');
+      }
+      if (output['proxy-groups'] && !Array.isArray(output['proxy-groups'])) {
+        throw new Error('config["proxy-groups"] 必须是数组');
+      }
+      if (Object.prototype.hasOwnProperty.call(config, 'secret')) output.secret = config.secret;
+      else delete output.secret;
+      const serialized = JSON.stringify(output);
+      if (serialized.length > 5 * 1024 * 1024) {
+        throw new Error('JS 覆写输出超过 5 MiB；已拒绝写入');
+      }
+      return JSON.parse(serialized);
+    } finally {
+      if (worker) {
+        try { worker.terminate(); } catch (_) {}
+      }
+      URL.revokeObjectURL(blobUrl);
+    }
+  };
+  const prepareTemplateFromBase = async (
+    sources = [],
+    { templateBasePath = CLASH_TEMPLATE_BASE, templatePath = CLASH_TEMPLATE, backup = true } = {},
+  ) => {
+    const cleanSources = normalizeSubSourceList(sources);
+    const candidate = `${templatePath}.kano_candidate_${Date.now()}_${createRandomString(6)}`;
+    const baseCandidate = candidate + '.base';
+    try {
+      const pre = await runShellWithRoot(`set -e
+umask 077
+mkdir -p ${shellQuote(`${CLASH_DIR}/Tools`)}
+[ ! -L ${shellQuote(templateBasePath)} ] && [ ! -L ${shellQuote(templatePath)} ] || exit 1
+if [ -s ${shellQuote(templateBasePath)} ]; then
+  cp ${shellQuote(templateBasePath)} ${shellQuote(candidate)}
+  echo BASE_TEMPLATE_PRESENT
+elif [ -s ${shellQuote(templatePath)} ]; then
+  cp ${shellQuote(templatePath)} ${shellQuote(candidate)}
+  cp ${shellQuote(templatePath)} ${shellQuote(baseCandidate)}
+fi`, 20000);
+      if (!pre.success) throw new Error(pre.content || '无法准备候选模板');
+      if (!(await ensureTemplateForF50(cleanSources, { showToast: false, templatePath: candidate, backup: false }))) return false;
+      const newBase = !/^BASE_TEMPLATE_PRESENT$/m.test(String(pre.content || ''));
+      if (newBase) {
+        const base = await runShellWithRoot(`[ -s ${shellQuote(baseCandidate)} ] || cp ${shellQuote(candidate)} ${shellQuote(baseCandidate)}`, 10000);
+        if (!base.success) throw new Error(base.content || '无法准备基础模板');
+      }
+      if (!(await applyJsOverrideToTemplate(candidate))) return false;
+      const committed = await commitStagedYaml({ targetPath: templatePath, stagePath: candidate,
+        label: 'template.yaml', backup, backupTag: 'template',
+        baseStagePath: newBase ? baseCandidate : null, basePath: templateBasePath });
+      if (!committed.ok) throw new Error(committed.content || '模板事务提交失败');
+      return true;
+    } catch (error) {
+      createToast(`准备模板失败；旧模板与运行配置已保留<br>${safeTextToHtml(error.message || error)}`, 'red', 9000);
+      return false;
+    } finally {
+      await runShellWithRoot('rm -f ' + shellQuote(candidate) + ' ' + shellQuote(baseCandidate), 10000);
+    }
+  };
+
+  const applyJsOverrideToTemplate = async (templatePath) => {
+    const saved = await hasSavedJsOverride();
+    const ruleOverrideConfig = await readRuleOverrideConfig();
+    const hasUiOverride = hasActiveRuleOverride(ruleOverrideConfig);
+    if (!saved && !hasUiOverride) return true;
+
+    const read = await readYamlObject(templatePath, 'template.yaml');
+    if (!read.ok) {
+      createToast(`无法读取 template.yaml<br>${safeTextToHtml(read.message || '')}`, 'red', 9000);
+      return false;
+    }
+
+    let outputObj = read.value;
+    const preservedSecret = typeof read.value.secret == 'string' ? read.value.secret : '';
+    const generated = await yamlHasGeneratedMarker(templatePath);
+    if (generated === null) {
+      createToast('无法读取 template.yaml 生成标记；操作已中止，原文件未改写。', 'red', 9000);
+      return false;
+    }
+    try {
+      if (hasUiOverride) outputObj = applyUiRuleOverridesToConfig(outputObj, ruleOverrideConfig);
+      if (saved) {
+        const code = await readJsOverrideText();
+        outputObj = await runJsOverrideOnConfig(code, outputObj);
+      }
+      applyRequiredF50Fields(outputObj, { preservedSecret, preserveConfig: !generated });
+      assertYamlRootMap(outputObj, 'template.yaml 覆写结果');
+    } catch (e) {
+      createToast(`覆写执行失败<br>${safeTextToHtml(e.message || e)}`, 'red', 9000);
+      return false;
+    }
+
+    const write = await writeYamlObjectAtomic(templatePath, outputObj, {
+      label: 'template.yaml',
+      marker: generated ? GENERATED_TEMPLATE_MARKER : '',
+      backup: false,
+      backupTag: 'override',
+    });
+    if (!write.ok) {
+      createToast(`覆写结果写入失败；原模板未被覆盖<br>${safeTextToHtml(write.content || '')}`, 'red', 10000);
+      return false;
+    }
+    return true;
+  };
+
+
+
+
+  const writeRuntimeConfigFromTemplate = async (
+    sources = [],
+    {
+      backup = true,
+      showToast = false,
+      forceTemplate = false,
+      localProviderFiles = false,
+    } = {},
+  ) => {
+    await loadProviderUserAgent();
+    const cleanSources = normalizeSubSourceList(sources);
+    appendTemplateFlowDebug(`enter writeRuntimeConfigFromTemplate json_bridge=1 forceTemplate=${forceTemplate ? '1' : '0'} sources=${cleanSources.length}`);
+
+    const writeCheckStart = async () => {
+      await runShellWithRoot(`
+        cat > ${shellQuote(KANO_TEMPLATE_WRITE_CHECK)} <<'KANO_WRITE_CHECK_EOF'
+mode=template
+step=enter
+sources_count=${cleanSources.length}
+forceTemplate=${forceTemplate ? '1' : '0'}
+template=${CLASH_TEMPLATE}
+config=${CLASH_CONFIG}
+yaml_bridge=${YAML_BRIDGE_VERSION}
+KANO_WRITE_CHECK_EOF
+        printf 'time=%s\\n' "$(date +%Y-%m-%dT%H:%M:%S%z 2>/dev/null)" >> ${shellQuote(KANO_TEMPLATE_WRITE_CHECK)}
+        `, 10 * 1000);
+    };
+
+    let configCommitted = false;
+    const fail = async (step, message) => {
+      const detail = sanitizeSubscriptionSecrets(String(message || 'unknown error'));
+      await runShellWithRoot(`
+        {
+          echo 'failed_rc=1'
+          echo ${shellQuote(`failed_step=${step}`)}
+          printf 'failed_time=%s\\n' "$(date +%Y-%m-%dT%H:%M:%S%z 2>/dev/null)"
+        } >> ${shellQuote(KANO_TEMPLATE_WRITE_CHECK)}
+        `, 10 * 1000);
+      appendTemplateFlowDebug(`writeRuntimeConfigFromTemplate failed step=${step} detail=${detail.replace(/[\r\n]+/g, ' ').slice(0, 500)}`);
+      const checkRes = await runShellWithRoot(`cat ${shellQuote(KANO_TEMPLATE_WRITE_CHECK)} 2>/dev/null || true`, 10 * 1000);
+      createToast(
+        `${configCommitted ? "配置已写入，但来源标记提交失败；本次应用失败" : "生成运行配置失败，config.yaml 未提交"}<br>${safeTextToHtml(detail)}<br><br>[kano_template_write_check.out]<br>${safeTextToHtml(checkRes.content || '')}`,
+        'red',
+        12000,
+      );
+      return false;
+    };
+
+    await writeCheckStart();
+
+    if (cleanSources.length == 0) return fail('validate_sources', '没有订阅链接；无法生成运行配置');
+    const invalidSource = cleanSources.find((source) => !isHttpUrl(source.url));
+    if (invalidSource) return fail('validate_sources', `订阅链接格式不正确：${invalidSource.url}`);
+
+    const storage = await ensurePolicyStorage();
+    if (!storage.ok) return fail('prepare_policy_storage', storage.content || '策略文件目录准备失败');
+
+    const read = await readYamlObject(CLASH_TEMPLATE, 'template.yaml', { generatedMarker: true });
+    if (!read.ok) return fail('read_template', read.message || 'template.yaml 无法读取');
+
+    const generated = read.generated;
+    let normalized;
+    try {
+      normalized = normalizeManagedTemplateObject(read.value, cleanSources, {
+        generated,
+        emptyProviderUrls: false,
+        localProviderFiles,
+      });
+    } catch (e) {
+      return fail('normalize_runtime_object', e.message || String(e));
+    }
+
+    const runtimeOptions = await kprReadOptions().catch(() => null);
+    if (runtimeOptions && typeof syncConfigIpv6Preference === 'function') syncConfigIpv6Preference(normalized.config, runtimeOptions, { force: true });
+
+    const write = await writeYamlObjectAtomic(CLASH_CONFIG, normalized.config, {
+      label: 'config.yaml',
+      marker: generated ? GENERATED_TEMPLATE_MARKER : '',
+      backup,
+      backupTag: 'runtime',
+      configSource: 'template.yaml',
+      runtimeOptions,
+    });
+    if (!write.ok) return fail('validate_or_commit_runtime', write.content || '运行配置验证或提交失败');
+
+    configCommitted = true;
+
+
+    const oldSize = ((write.content.split('\n').find((line) => line.startsWith('YAML_OLD_SIZE=')) || '').replace(/^YAML_OLD_SIZE=/, '').trim());
+    const newSize = ((write.content.split('\n').find((line) => line.startsWith('YAML_NEW_SIZE=')) || '').replace(/^YAML_NEW_SIZE=/, '').trim());
+    await runShellWithRoot(`
+        {
+          echo ${shellQuote(`old_sha=${write.oldHash || ''}`)}
+          echo ${shellQuote(`old_size=${oldSize || '0'}`)}
+          echo ${shellQuote(`new_sha=${write.newHash || ''}`)}
+          echo ${shellQuote(`new_size=${newSize || '0'}`)}
+          echo 'step=committed'
+          echo ${shellQuote(`provider_count=${cleanSources.length}`)}
+          echo ${shellQuote(`provider_url_count=${cleanSources.length}`)}
+          echo ${shellQuote(`runtime_rules_count=${normalized.rulesCount}`)}
+          echo ${shellQuote(`runtime_group_count=${normalized.groupCount}`)}
+          echo ${shellQuote(`providers=${normalized.providerNames.join(',')}`)}
+          echo ${shellQuote(`commit_unchanged=${write.unchanged ? '1' : '0'}`)}
+          printf 'committed_time=%s\\n' "$(date +%Y-%m-%dT%H:%M:%S%z 2>/dev/null)"
+        } >> ${shellQuote(KANO_TEMPLATE_WRITE_CHECK)}
+        `, 15 * 1000);
+
+    appendTemplateFlowDebug(`writeRuntimeConfigFromTemplate committed json_bridge=1 providers=${normalized.providerNames.join(',')} unchanged=${write.unchanged ? '1' : '0'}`);
+    if (showToast) {
+      createToast(
+        '运行配置已通过结构检查并写入',
+        'green',
+        8000,
+      );
+    }
+    return true;
+  };
+
+
+  const inspectTemplateNodeSources = async () => {
+    const res = await runShellWithRoot(`
+        TEMPLATE=${shellQuote(CLASH_TEMPLATE_BASE)}
+        [ -s "$TEMPLATE" ] || TEMPLATE=${shellQuote(CLASH_TEMPLATE)}
+        YQ=${shellQuote(`${CLASH_DIR}/Tools/yq_linux_arm64`)}
+        ${prepareYqRuntimeCmd()}
+        if [ ! -s "$TEMPLATE" ]; then
+          echo "TEMPLATE_NODE_CHECK=missing"
+          exit 0
+        fi
+        if [ ! -x "$YQ" ]; then
+          if grep -Eq '^[[:space:]]*-[[:space:]]*name[[:space:]]*:' "$TEMPLATE" 2>/dev/null || grep -Eq '^[[:space:]]*url[[:space:]]*:[[:space:]]*https?://' "$TEMPLATE" 2>/dev/null; then
+            echo "TEMPLATE_NODE_CHECK=has_nodes"
+          else
+            echo "TEMPLATE_NODE_CHECK=no_nodes"
+          fi
+          exit 0
+        fi
+        "$YQ" e '.' "$TEMPLATE" >/dev/null 2>/data/kano_template_node_check.err || {
+          echo "TEMPLATE_NODE_CHECK=invalid"
+          cat /data/kano_template_node_check.err 2>/dev/null
+          rm -f /data/kano_template_node_check.err
+          exit 0
+        }
+        rm -f /data/kano_template_node_check.err
+        proxy_count="$("$YQ" e '(.proxies // []) | length' "$TEMPLATE" 2>/dev/null)"
+        provider_url_count="$("$YQ" e '[(."proxy-providers" // {})[] | (.url // "")] | .[]' "$TEMPLATE" 2>/dev/null | grep -Ec '^https?://' || true)"
+        echo "$proxy_count" | grep -Eq '^[0-9]+$' || proxy_count=0
+        echo "$provider_url_count" | grep -Eq '^[0-9]+$' || provider_url_count=0
+        if [ "$proxy_count" -gt 0 ] || [ "$provider_url_count" -gt 0 ]; then
+          echo "TEMPLATE_NODE_CHECK=has_nodes"
+        else
+          echo "TEMPLATE_NODE_CHECK=no_nodes"
+        fi
+        echo "proxy_count=$proxy_count"
+        echo "provider_url_count=$provider_url_count"
+        `);
+    const status = ((String(res.content || '').split('\n').find((line) => line.startsWith('TEMPLATE_NODE_CHECK=')) || '')
+      .replace(/^TEMPLATE_NODE_CHECK=/, '')
+      .trim());
+    return {
+      ok: res.success,
+      status,
+      hasNodes: status == 'has_nodes',
+      content: res.content || '',
+    };
+  };
+  const sanitizeConfigForTProxy = async ({ showToast = false, errorToast = true } = {}) => {
+    let runtimeOptions;
+    try {
+      runtimeOptions = await kprReadOptions();
+    } catch (error) {
+      if (errorToast) createToast(safeTextToHtml(error.message || String(error)), 'red', 9000);
+      return false;
+    }
+    const runtimeRes = await runShellWithRoot(`
+        echo "config_source=$(sed -n 's/^KANO_CONFIG_SOURCE=//p' ${shellQuote(CLASH_CONFIG_SOURCE_FILE)} 2>/dev/null | head -n 1)"
+        `, 15 * 1000);
+    if (!runtimeRes.success) {
+      if (errorToast) createToast(`无法读取配置自检环境<br>${safeTextToHtml(runtimeRes.content || '')}`, 'red', 9000);
+      return false;
+    }
+    const values = {};
+    String(runtimeRes.content || '').split('\n').forEach((line) => {
+      const index = line.indexOf('=');
+      if (index > 0) values[line.slice(0, index).trim()] = line.slice(index + 1).trim();
+    });
+    const trafficMode = runtimeOptions.traffic_mode;
+    const ipv6Enabled = runtimeOptions.ipv6 == 'on';
+    const storage = await ensurePolicyStorage();
+    if (!storage.ok) {
+      if (errorToast) createToast(`配置自检失败<br>${safeTextToHtml(storage.content || '')}`, 'red', 9000);
+      return false;
+    }
+
+    const read = await readYamlObject(CLASH_CONFIG, 'config.yaml');
+    if (!read.ok) {
+      if (errorToast) createToast(`配置自检与修复失败；原 config.yaml 未改写<br>${safeTextToHtml(read.message || '')}`, 'red', 10000);
+      return false;
+    }
+
+    let config;
+    try {
+      config = cloneJsonValue(read.value);
+      applyRequiredF50Fields(config, { preserveConfig: values.config_source === 'subscription_original' });
+      if (typeof syncConfigIpv6Preference === 'function') {
+        syncConfigIpv6Preference(config, runtimeOptions, {
+          force: !['subscription_original', 'uploaded_config'].includes(values.config_source),
+        });
+      }
+
+      const preserveUserRules = ['subscription_original', 'uploaded_config'].includes(values.config_source);
+      if (config['rule-providers'] != null) {
+        if (!isPlainYamlObject(config['rule-providers'])) throw new Error('rule-providers 必须是映射对象');
+        const managedPaths = {
+          kano_reject_domain: CLASH_SAFE_REJECT_DOMAIN_FILE,
+          kano_direct_domain: CLASH_SAFE_DIRECT_DOMAIN_FILE,
+          kano_direct_ip: CLASH_SAFE_DIRECT_IP_FILE,
+          kano_proxy_domain: CLASH_SAFE_PROXY_DOMAIN_FILE,
+        };
+        if (!preserveUserRules) {
+          Object.entries(managedPaths).forEach(([name, path]) => {
+            if (isPlainYamlObject(config['rule-providers'][name])) config['rule-providers'][name].path = path;
+          });
+        }
+      }
+    } catch (e) {
+      if (errorToast) createToast(`配置自检与修复失败；原 config.yaml 未改写<br>${safeTextToHtml(e.message || e)}`, 'red', 10000);
+      return false;
+    }
+
+    let shaped;
+    try { shaped = await kprShapeRuntimeConfig(config, runtimeOptions); }
+    catch (error) { if (errorToast) createToast(safeTextToHtml(error.message || String(error)), 'red', 9000); return false; }
+    if (!['subscription_original', 'uploaded_config'].includes(values.config_source)) {
+      const wantIpv6 = runtimeOptions.ipv6 === 'on';
+      const syncNotices = [];
+      if (Object.prototype.hasOwnProperty.call(read.value, 'ipv6') && typeof read.value.ipv6 === 'boolean' && read.value.ipv6 !== wantIpv6) syncNotices.push('ipv6');
+      if (isPlainYamlObject(read.value.dns) && Object.prototype.hasOwnProperty.call(read.value.dns, 'ipv6') && typeof read.value.dns.ipv6 === 'boolean' && read.value.dns.ipv6 !== wantIpv6) syncNotices.push('dns.ipv6');
+      if (syncNotices.length) shaped['x-f50-overridden'] = [...new Set([...(shaped['x-f50-overridden'] || []), ...syncNotices])];
+    }
+    const write = JSON.stringify(shaped) === JSON.stringify(read.value)
+      ? { ok: true }
+      : await kprBaseWriteYamlObjectAtomic(CLASH_CONFIG, shaped, { label: 'config.yaml', backup: true, backupTag: 'f50_sanitize' });
+    if (!write.ok) {
+      if (errorToast) createToast(`配置自检与修复失败；原 config.yaml 未改写<br>${safeTextToHtml(write.content || '')}`, 'red', 12000);
+      return false;
+    }
+    const overridden = shaped['x-f50-overridden'] || [];
+    if (showToast || overridden.length) {
+      createToast(
+        `配置已整理<br>${escapeHtml(trafficMode.toUpperCase())} · IPv6 ${ipv6Enabled ? '已开启' : '已关闭'} · 端口 ${F50_PORTS.tproxy}`
+          + (overridden.length ? `<br>已按接管要求纠正：${escapeHtml(overridden.join('、'))}` : ''),
+        overridden.length ? 'yellow' : 'green',
+        6000,
+      );
+    }
+    return true;
+  };
+  const buildProviderUpdateResult = (providers = [], metadata = {}) => {
+    const results = Array.isArray(providers) ? providers : [];
+    const success = results.filter((item) => item.ok).length;
+    const total = results.length;
+    return { ...metadata, total, success, failed: total - success, providers: results };
+  };
+
+  const mapWithConcurrency = async (items = [], limit = 2, worker = async (item) => item) => {
+    const source = Array.from(items);
+    const results = new Array(source.length);
+    let cursor = 0, failure = null;
+    const runNext = async () => {
+      while (!failure && cursor < source.length) {
+        const index = cursor++;
+        try { results[index] = await worker(source[index], index); }
+        catch (error) { if (!failure) failure = { error }; }
+      }
+    };
+    const count = Number.isFinite(Number(limit)) ? Math.max(1, Math.floor(Number(limit))) : 1;
+    await Promise.all(Array.from({ length: Math.min(source.length, count) }, runNext));
+    if (failure) throw failure.error;
+    return results;
+  };
+
+  const deriveSubscriptionUpdateOutcome = (
+    configValidationResult = {},
+    providerUpdateResult = null,
+  ) => {
+    const providerResult = providerUpdateResult || buildProviderUpdateResult([]);
+    const providerNotRun = !!providerResult.notRunReason;
+    const providerExpected = Number(configValidationResult.providerCount || 0) > 0;
+    const providerOk = providerResult.total > 0
+      ? providerResult.failed == 0
+      : !providerExpected;
+    const failedProviders = providerResult.providers.filter((item) => !item.ok);
+    const confirmedNoCache = failedProviders.length > 0 && failedProviders.every((item) => item.proxyCount === 0);
+    const noUsableProvider = providerResult.total > 0 && providerResult.success == 0 && failedProviders.every(
+      (item) => item.proxyCount === 0 || item.errorType == 'provider_missing',
+    );
+    const configOk = !!configValidationResult.ok;
+    const allOk = configOk && providerOk;
+    const title = !configOk
+      ? '订阅配置检查未通过'
+      : providerNotRun
+        ? '订阅配置正常，节点来源未更新'
+        : allOk
+          ? '订阅更新成功'
+          : providerResult.success > 0
+            ? '订阅配置正常，部分节点来源更新失败'
+            : '订阅配置正常，节点来源更新失败';
+    const color = !configOk || (!providerNotRun && (confirmedNoCache || noUsableProvider))
+      ? 'red'
+      : allOk
+        ? 'green'
+        : 'yellow';
+    const summary = !configOk
+      ? '订阅配置检查未通过；详见下方检查结果。'
+      : providerNotRun
+        ? `配置检查通过；节点来源未更新（${providerResult.notRunReason || '未执行更新'}）。`
+        : allOk
+          ? `订阅更新成功：已更新 ${providerResult.success}/${providerResult.total} 个节点来源`
+          : `配置检查通过；已更新 ${providerResult.success}/${providerResult.total} 个节点来源`;
+    return {
+      providerResult,
+      providerNotRun,
+      providerExpected,
+      providerOk,
+      failedProviders,
+      confirmedNoCache,
+      noUsableProvider,
+      configOk,
+      allOk,
+      title,
+      color,
+      summary,
+    };
+  };
+
+  const forceUpdateProvidersFromConfig = async ({showToast=false,providerNames=null,config=null,refreshRemote=false}={}) => {
+  const read = config ? {ok:true,value:config} : await readYamlObject(CLASH_CONFIG,'config.yaml');
+  if (!read.ok) return buildProviderUpdateResult([{name:'config.yaml',ok:false,proxyCount:null,errorType:'config_read_failed',message:read.message || 'config read failed'}]);
+  const defs = read.value['proxy-providers'] || {};
+  // 自定义配置的 HTTP 订阅可以使用任意名称和缓存路径。
+  const remoteSources = read.value['x-f50-provider-sources'] || {};
+  const names = Object.keys(defs).filter(name =>
+    (isManagedProviderEntry(name, defs[name]) || (refreshRemote &&
+      (defs[name]?.type === 'http' || (defs[name]?.type === 'file' && Object.prototype.hasOwnProperty.call(remoteSources, name) && remoteSources[name])))) &&
+    (!providerNames || providerNames.includes(name)));
+  if (!names.length) return buildProviderUpdateResult([{name:'config.yaml',ok:false,proxyCount:null,errorType:'provider_missing',message:'当前配置没有可更新的节点来源'}]);
+  if (refreshRemote && names.some(name => Object.prototype.hasOwnProperty.call(remoteSources, name) && remoteSources[name])) {
+    const refreshed=await f50Command('refresh-remote-providers',100000);
+    if (!refreshed.success) return buildProviderUpdateResult(names.map(name=>({name,ok:false,proxyCount:null,errorType:'remote_refresh_failed',message:f50Error(refreshed.content)})));
+  }
+  const info=await buildControllerInfo({fresh:true}),pid=await getCorePid();
+  const results=await mapWithConcurrency(names,2,async name=>{
+    if (!pid) return {type:'proxy-provider',name,ok:false,attempts:0,proxyCount:null,cacheAvailable:false,errorType:'not_run_core_stopped',message:'核心未运行',connectivity:'unverified'};
+    const path='/providers/proxies/'+encodeURIComponent(name);
+    // 前后快照仅比较节点数量，不能据此判断节点内容是否变化。
+    const before=await callMihomoApi(path,'GET',null,info,5,{corePid:pid});
+    let previousCount=null;
+    if (before.success) {
+      try { const value=JSON.parse(before.responseText || ''); if (Array.isArray(value.proxies)) previousCount=value.proxies.length; }
+      catch (_) {}
+    }
+    const updated=await callMihomoApi(path,'PUT',null,info,defs[name]?.type==='http'?30:5,{corePid:pid});
+    // An update error says nothing about the still-loaded cache. Observe it independently.
+    const snap=await callMihomoApi(path,'GET',null,info,5,{corePid:pid});
+    let count=null,parseFailed=false;
+    if (snap.success) {
+      try { const value=JSON.parse(snap.responseText || ''); if (!Array.isArray(value.proxies)) throw Error('missing proxies'); count=value.proxies.length; }
+      catch (_) { parseFailed=true; }
+    }
+    const ok=updated.success===true && snap.success===true && count>0;
+    const failure=!updated.success ? updated : snap;
+    const rawMessage=sanitizeSubscriptionSecrets(failure.responseText || failure.message || failure.content || '');
+    const http=defs[name]?.type==='http';
+    const upstream390=http && (updated.statusCode===390 || /(?:HTTP|status(?: code)?)\s*[:=]?\s*390\b/i.test(rawMessage));
+    const pending=http && !updated.success && updated.errorType==='timeout';
+    const errorType=ok ? '' : pending ? 'update_pending' : upstream390 ? 'upstream_390' : !updated.success ? (updated.statusCode===404 ? 'provider_missing' : updated.errorType || 'provider_update_failed')
+      : !snap.success ? snap.errorType || 'provider_snapshot_failed' : parseFailed ? 'provider_parse_failed' : 'provider_empty';
+    return {type:'proxy-provider',name,ok,attempts:1,proxyCount:count,previousProxyCount:previousCount,
+       filtersNodes: Boolean(defs[name]?.filter || defs[name]?.['exclude-filter'] || defs[name]?.['exclude-type']),
+      countUnchanged:previousCount!==null && count===previousCount,
+      cacheAvailable:count>0,
+      updateSucceeded:updated.success===true,loadObserved:snap.success===true && !parseFailed,connectivity:'unverified',
+      statusCode:updated.statusCode || 0,snapshotStatusCode:snap.statusCode || 0,errorType,rawMessage,
+      message:ok ? '' : pending ? '节点来源更新仍待确认，请稍后重新检查' : rawMessage || (count===0 ? '节点来源已响应，但未返回可用节点' : '无法读取节点加载状态')};
+  });
+  const result=buildProviderUpdateResult(results,{controllerInfo:info,corePid:pid,
+    notRunReason:!pid && names.length ? '核心未运行' : '',via:names.some(name=>defs[name]?.type==='http')?'http':'file'});
+  if (showToast) createToast(result.failed?'部分节点来源更新失败':'节点已加载；代理连通性未测试',result.failed?'yellow':'green');
+  return result;
+};
+
+
+
+  const formatSubscriptionDownloadError = (provider = {}, detail = '') => {
+    const status = Number(provider.statusCode || 0);
+    const reason = String(provider.message || detail || '');
+    if (status === 401 || status === 403) return `订阅服务器拒绝访问（HTTP ${status}）；请检查链接是否有效或已到期`;
+    if (status === 404) return '订阅链接不存在（HTTP 404）；请检查下载地址';
+    if (status >= 300 && status < 400) return `订阅返回重定向（HTTP ${status}）；请使用最终下载链接`;
+    if (status >= 500) return `订阅服务器暂时不可用（HTTP ${status}）；请稍后重试`;
+    if (/certificate|x509|tls handshake/i.test(reason)) return '订阅服务器的 HTTPS 校验失败；请检查证书与设备时间';
+    if (/timeout|timed out|deadline exceeded/i.test(reason)) return '订阅下载超时；请检查网络或稍后重试';
+    if (/resolve|no such host|dns/i.test(reason)) return '订阅服务器域名解析失败；请检查网络与 DNS';
+    if (/yaml|json|parse|html|empty|no proxies|unsupported|no nodes/i.test(reason)) return '订阅返回内容无法识别；请检查是否为有效的节点订阅或完整 Mihomo 配置';
+    return '订阅下载或解析失败；请检查链接与返回格式';
+  };
+
+  const convertSubscriptionsLocally = async (sources = [], { preserveNames = false } = {}) => {
+  const clean = preserveNames ? sources : normalizeSubSourceList(sources);
+  if (!clean.length) return buildProviderUpdateResult([]);
+  const subUrlChecks = clean.map((source) => ({ source, check: validateLocalSubscriptionUrl(source.url) }));
+  if (subUrlChecks.some((item) => !item.check.ok)) {
+    return buildProviderUpdateResult(subUrlChecks.map(({ source, check }) => ({
+      type: 'proxy-provider',
+      name: source.name,
+      ok: false,
+      attempts: 1,
+      message: check.ok ? '订阅地址校验未通过；本地转换已停止' : (check.message || '订阅地址无效'),
+      errorType: 'invalid_subscription_url',
+    })));
+  }
+  if (!(await ensureCompatBackend())) return buildProviderUpdateResult(clean.map(s => ({type:'proxy-provider',name:s.name,ok:false,attempts:1,proxyCount:null,statusCode:0,message:'订阅下载组件未就绪；请先修复组件',errorType:'local_components_missing',rawMessage:'',cacheAvailable:null})), {ok:false,via:'local',committed:false,message:'订阅下载组件未就绪；请先修复组件'});
+  const path = '/data/kano_compat_fetch_' + Date.now() + '_' + createRandomString(6) + '.json';
+  const staged = await stageTextBesideTarget(path, JSON.stringify({ sources: clean.map(s => ({name:s.name,url:s.url})), userAgent: await loadProviderUserAgent() }), 'subscription request');
+  if (!staged.ok) return buildProviderUpdateResult(clean.map(s => ({type:'proxy-provider',name:s.name,ok:false,attempts:1,proxyCount:null,statusCode:0,message:'订阅下载请求暂存失败；请检查设备连接与可用空间',errorType:'local_stage_failed',rawMessage:'',cacheAvailable:null})), {ok:false,via:'local',committed:false,message:'订阅下载请求暂存失败；请检查设备连接与可用空间'});
+  let r;
+  try {
+    operationStage('下载并验证订阅');
+    const settings = await loadSubscriptionPreferences();
+    if (settings?.rescueConfigured) {
+      const reply = await f50GistExec(['subscription-fetch', staged.stagePath], 300000, '', runShellWithRoot);
+      if (!reply.ok) throw Object.assign(Error(f50GistMessage(reply.code)), { name: 'SubscriptionDownloadError' });
+      // The user should know the backup node carried the download; direct access is the problem to fix.
+      if (reply.rescued && reply.committed) createToast('直连下载失败；已通过备用节点更新订阅', 'yellow', 9000);
+      r = { success: true, content: 'F50_FETCH_RESULT=' + JSON.stringify(reply) };
+    } else r = await f50Command('fetch-batch', 100000, [staged.stagePath]);
+    const line = String(r.content || '').split(/\r?\n/).find(s => s.startsWith('F50_FETCH_RESULT='));
+    let data = null;
+    try { if (line) data = JSON.parse(line.slice('F50_FETCH_RESULT='.length)); } catch (_) {}
+    const committed = !!r.success && data && data.ok === true && data.committed === true;
+    const results = clean.map(s => {
+      const found = data && Array.isArray(data.providers) && data.providers.find(p => p.name === s.name);
+      return {type:'proxy-provider',name:s.name,ok:!!(committed && found && found.ok),attempts:1,
+        proxyCount:found ? found.proxyCount : null,statusCode:found ? found.statusCode : 0,
+        message:committed ? '' : formatSubscriptionDownloadError(found || {}, r.content),errorType:committed ? '' : 'local_download_failed',
+        rawMessage:'',cacheAvailable:null};
+    });
+    return buildProviderUpdateResult(results, {ok:!!committed,via:'local',committed:!!committed, message:committed ? '' : (results.find(provider => !provider.ok)?.message || formatSubscriptionDownloadError({}, r.content))});
+  } catch (error) {
+    const message = error?.name === 'SubscriptionDownloadError' ? error.message : '订阅下载失败：无法确认下载结果；请检查设备连接后重试';
+    return buildProviderUpdateResult(clean.map(source => ({ type: 'proxy-provider', name: source.name, ok: false, attempts: 1,
+      statusCode: 0, message, errorType: 'local_download_failed' })), { ok: false, via: 'local', committed: false, message });
+  } finally {
+    await runShellWithRoot('rm -f ' + shellQuote(staged.stagePath), 5000).catch(() => {});
+  }
+};
+
+  const mergeLocalConversionReloadResult = (conversionResult = {}, reloadResult = {}) => {
+    const reloadByName = new Map(((reloadResult && reloadResult.providers) || [])
+      .map((item) => [item.name, item]));
+    const providers = ((conversionResult && conversionResult.providers) || []).map((converted) => {
+      if (!converted.ok) return converted;
+      const reloaded = reloadByName.get(converted.name);
+      if (!reloaded) {
+        return {
+          ...converted,
+          ok: false,
+          attempts: 0,
+          errorType: 'provider_reload_missing',
+          message: '本地转换已提交，但核心未返回节点来源刷新结果',
+          proxyCount: null,
+          cacheAvailable: null,
+        };
+      }
+      const proxyCount = Number.isInteger(reloaded.proxyCount)
+        ? reloaded.proxyCount
+        : null;
+      const emptyProvider = reloaded.ok && proxyCount === 0;
+      const countMismatch = reloaded.ok && !reloaded.filtersNodes && Number.isInteger(converted.proxyCount) && reloaded.proxyCount !== converted.proxyCount;
+      const ok = reloaded.ok && !emptyProvider && !countMismatch;
+      return {
+        ...converted,
+        ...reloaded,
+        ok,
+        errorType: ok ? '' : (emptyProvider ? 'empty_provider' : countMismatch ? 'provider_count_mismatch' : reloaded.errorType),
+        message: ok ? '' : (emptyProvider ? '节点来源已刷新，但未返回可用节点' : countMismatch ? (proxyCount === null ? `订阅已下载 ${converted.proxyCount} 个节点，但无法读取核心节点数量` : `订阅已下载 ${converted.proxyCount} 个节点，核心加载 ${proxyCount} 个，数量不一致`) : reloaded.message),
+        proxyCount,
+        cacheAvailable: proxyCount === null ? null : proxyCount > 0,
+        format: converted.format,
+        via: 'local+mihomo',
+      };
+    });
+    return buildProviderUpdateResult(providers, {
+      controllerInfo: reloadResult && reloadResult.controllerInfo || null,
+      corePid: reloadResult && reloadResult.corePid || '',
+      apiStatusCode: reloadResult && reloadResult.apiStatusCode || 0,
+      apiErrorType: reloadResult && reloadResult.apiErrorType || '',
+      notRunReason: reloadResult && reloadResult.notRunReason || '',
+      runtimeState: reloadResult && reloadResult.runtimeState || '',
+      via: 'local+mihomo',
+      committed: !!(conversionResult && conversionResult.committed),
+    });
+  };
+
+  const reloadLocalSubscriptionProviders = async (sources = [], conversionResult = null) => {
+    const conversion = conversionResult || buildProviderUpdateResult([]);
+    if (conversion.failed > 0 || conversion.total == 0) return conversion;
+    const runtimeReload = await forceUpdateProvidersFromConfig({
+      showToast: false,
+      providerNames: normalizeSubSourceList(sources).map((source) => source.name),
+    });
+    return mergeLocalConversionReloadResult(conversion, runtimeReload);
+  };
   // KPR: dual-stack private routing; disabled until explicitly enabled.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // CIDR arithmetic uses bit strings so IPv6 never passes through a JS Number.
@@ -4389,413 +7564,295 @@ echo NETWORK_SETTINGS_RESTORED`, 20000);
     }
   }
 }
-
-
-
-
-  // Progress advances only at completed checkpoints; a moving bar is not a device heartbeat.
-  let operationProgress = null;
-  let recoveryInProgress = false;
-  let pluginArtifactsRemoved = false;
-  let taskCommandSequence = 0;
-  let statusSnapshotCache = null;
-  let statusSnapshotPromise = null;
-  let statusSnapshotGeneration = 0;
-  let zashboardPanelUrl = '';
-  let panelLoadPromise = null;
-
-  function shouldShowOperationProgress(label = '') {
-    return /^(?:安装核心|安装猫猫|卸载猫猫|卸载核心|恢复网络|更新订阅|保存更新订阅|重新更新失败节点来源|修复订阅配置|保存网络与私网设置|重启核心|停止核心|修复代理配置|修复策略规则|应用模板|应用图形规则|应用 JS 覆写|检查并启动猫猫|导入转换组件|安装或更新转换组件|导入配置包|导出配置包|上传模板|清理缓存|保存 config\.yaml)$/.test(String(label));
-  }
-
-  function createOperationProgress(label, { enabled = shouldShowOperationProgress(label), delayMs = 800 } = {}) {
-    if (operationProgress) operationProgress.dispose();
-    const element = document.createElement('section');
-    element.id = 'mm_operation_progress';
-    element.setAttribute('aria-label', '任务进度');
-    element.innerHTML = '<div class="mm-op-head"><span class="mm-op-title"></span><button type="button" aria-label="收起">&#8722;</button></div>' +
-      '<div class="mm-op-body"><div class="mm-op-phase" role="status" aria-live="polite"></div>' +
-      '<div class="mm-op-track" role="progressbar" aria-label="任务进度"><div class="mm-op-fill"></div></div>' +
-      '<div class="mm-op-foot"><span class="mm-op-count"></span><span class="mm-op-time"></span></div></div>';
-    const get = (selector) => element.querySelector(selector);
-    setText(get('.mm-op-title'), label);
-    let started = 0, terminal = false, disposed = false, shown = false, suspended = false;
-    let pending = 0, timer = null, revealTimer = null, closeTimer = null, collapsed = false;
-    const tick = () => {
-      if (disposed || !started) return;
-      const seconds = Math.floor((Date.now() - started) / 1000);
-      setText(get('.mm-op-time'), Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0'));
-    };
-    const reveal = () => {
-      revealTimer = null;
-      if (!enabled || terminal || disposed || suspended) return;
-      if (!document.getElementById('mm_operation_progress_style')) {
-        const style = document.createElement('style');
-        style.id = 'mm_operation_progress_style';
-        style.textContent = `
-#mm_operation_progress{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(310px,calc(100vw - 32px));z-index:2147483646;box-sizing:border-box;background:#172131f5;color:#edf2fa;border:1px solid #3b4b63;border-radius:14px;padding:14px 16px;box-shadow:0 14px 48px #0006;font:13px/1.5 "Microsoft YaHei","PingFang SC",system-ui,sans-serif;backdrop-filter:blur(12px)}
-#mm_operation_progress[data-collapsed=true]{left:auto;top:auto;right:16px;bottom:16px;transform:none}
-#mm_operation_progress .mm-op-head{display:flex;align-items:center;justify-content:space-between;gap:10px;font-weight:600}
-#mm_operation_progress button{border:0;background:transparent;color:#b9c7d9;padding:0 4px;border-radius:5px;cursor:pointer;font:18px/1.2 system-ui}
-#mm_operation_progress .mm-op-title,#mm_operation_progress .mm-op-phase{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#mm_operation_progress .mm-op-phase{margin:8px 0 10px;color:#c2cee0;font-size:12px}
-#mm_operation_progress[data-result=failed] .mm-op-phase{white-space:normal;overflow-wrap:anywhere;max-height:30vh;overflow:auto}
-#mm_operation_progress .mm-op-track{height:5px;border-radius:6px;background:#ffffff16;overflow:hidden}
-#mm_operation_progress .mm-op-fill{height:100%;width:0;border-radius:6px;background:linear-gradient(90deg,#69b7ef,#81d7bf);transition:width .2s ease}
-#mm_operation_progress[data-pending=true] .mm-op-fill{width:30%!important;animation:mm_op_wait 1.6s ease-in-out infinite}
-#mm_operation_progress[data-result=failed] .mm-op-fill{background:#ec8189;animation:none}
-#mm_operation_progress[data-result=done] .mm-op-fill{background:#81d7a4;animation:none}
-#mm_operation_progress .mm-op-foot{display:flex;justify-content:space-between;gap:8px;color:#9caec6;font-size:11px;margin-top:6px}
-#mm_operation_progress[data-report]{width:min(404px,calc(100vw - 24px));max-height:calc(100dvh - 32px);overflow:auto;background:#172131;padding:12px 20px 18px;box-shadow:0 0 0 100vmax #080f1bd9}
-#mm_operation_progress[data-report] .mm-op-title{color:#ffa7ad;font-size:17px}
-#mm_operation_progress[data-report] button{width:44px;height:44px;margin-right:-12px;font-size:24px}
-#mm_operation_progress[data-report] button:focus-visible{outline:2px solid #81d7bf}
-#mm_operation_progress[data-report] .mm-op-phase{font-size:16px;line-height:1.55;max-height:none;margin:4px 0 14px;color:inherit}
-#mm_operation_progress[data-report] .mm-op-track{display:none}
-#mm_operation_progress[data-report] .mm-op-foot{border-top:1px solid #3b4b63;padding-top:12px;font-size:12px;color:#c2cee0;flex-wrap:wrap}
-#mm_operation_progress[data-report] .mm-op-count{font:13px/1.5 monospace;overflow-wrap:anywhere}
-#mm_operation_progress[data-report] .mm-op-phase small{display:block;color:#aebed5;font-size:13px;margin:12px 0 2px}
-#mm_operation_progress[data-report] .mm-op-phase strong{display:block;font-size:18px}
-@keyframes mm_op_wait{0%{transform:translateX(-100%)}100%{transform:translateX(440%)}}
-@media(prefers-reduced-motion:reduce){#mm_operation_progress .mm-op-fill{animation:none!important;transition:none}}
-`;
-        (document.head || document.body).appendChild(style);
-      }
-      if (!shown) { document.body.appendChild(element); shown = true; }
-      element.hidden = false;
-      tick();
-    };
-    const arm = () => {
-      if (!enabled || terminal || disposed || suspended) return;
-      if (!started) { started = Date.now(); timer = setInterval(tick, 1000); }
-      if (!shown && revealTimer === null) revealTimer = setTimeout(reveal, delayMs);
-    };
-    const progress = {
-      element,
-      get visible() { return shown && !disposed && !suspended; },
-      stage(text, completed = null, total = null) {
-        if (terminal || disposed) return;
-        const safe = sanitizeSubscriptionSecrets(String(text || ''));
-        setText(get('.mm-op-phase'), safe);
-        get('.mm-op-phase').title = safe;
-        const known = Number.isFinite(completed) && Number.isFinite(total) && total > 0;
-        element.dataset.pending = known ? 'false' : 'true';
-        element.setAttribute('aria-busy', 'true');
-        if (known) {
-          const percent = Math.max(0, Math.min(99, Math.floor(completed / total * 100)));
-          get('.mm-op-fill').style.width = percent + '%';
-          get('.mm-op-track').setAttribute('aria-valuenow', String(percent));
-          setText(get('.mm-op-count'), Math.min(completed, total) + '/' + total);
-        } else {
-          get('.mm-op-track').removeAttribute('aria-valuenow');
-          setText(get('.mm-op-count'), '');
-        }
-        arm(); tick();
-      },
-      request(delta) { pending = Math.max(0, pending + delta); if (delta > 0) arm(); tick(); },
-      pause(value) {
-        suspended = !!value;
-        if (suspended) { clearTimeout(revealTimer); revealTimer = null; element.hidden = true; }
-        else if (shown && !disposed) element.hidden = false;
-        else if (pending) arm();
-      },
-      finish(ok, message) {
-        // Final lease errors may downgrade a body success, never the reverse.
-        if (disposed || (terminal && (ok !== false || element.dataset.result === 'failed'))) return;
-        const report = label === '安装核心' && ok === false && message && lastInstallDiagnostic
-          ? f50InstallReport(lastInstallDiagnostic, get('.mm-op-phase').textContent) : null;
-        if (report) { suspended = false; reveal(); }
-        terminal = true;
-        clearInterval(timer); clearTimeout(revealTimer); clearTimeout(closeTimer); revealTimer = null;
-        if (!shown) {
-          if (ok === false && message) createToast(safeTextToHtml(message), 'red', 7000);
-          return;
-        }
-        collapsed = false; element.dataset.collapsed = 'false'; get('.mm-op-body').hidden = false;
-        element.dataset.pending = 'false';
-        element.dataset.result = ok === true ? 'done' : ok === false ? 'failed' : 'ended';
-        element.setAttribute('aria-busy', 'false');
-        const safe = report ? report.stage : sanitizeSubscriptionSecrets(message || (ok === true ? '操作已完成' : ok === false ? '操作失败；请查看错误详情' : '操作已结束，结果未确认'));
-        setText(get('.mm-op-phase'), safe); get('.mm-op-phase').title = safe;
-        if (ok === true) { get('.mm-op-fill').style.width = '100%'; get('.mm-op-track').setAttribute('aria-valuenow', '100'); }
-        else get('.mm-op-track').removeAttribute('aria-valuenow');
-        setText(get('.mm-op-count'), ok === true ? '100%' : '');
-        setText(get('button'), '\u00d7');
-        get('button').setAttribute('aria-label', '关闭');
-        tick();
-        if (report) {
-          element.dataset.report = 'install';
-          element.setAttribute('aria-label', '猫猫 TProxy 安装未完成');
-          setText(get('.mm-op-title'), '猫猫 TProxy · 安装未完成');
-          const body = get('.mm-op-phase');
-          body.innerHTML = '<strong></strong><small>失败原因</small><span></span><small>处理办法</small><div></div>';
-          setText(body.querySelector('strong'), report.stage);
-          setText(body.querySelector('span'), report.reason);
-          setText(body.querySelector('div'), report.action);
-          if (report.state) { const state = document.createElement('small'); state.textContent = report.state; body.appendChild(state); }
-          setText(get('.mm-op-count'), report.reference);
-          setText(get('.mm-op-time'), '可截图反馈');
-          get('button').focus();
-        }
-        if (ok !== false) closeTimer = setTimeout(() => progress.dispose(), 1600);
-      },
-      dispose() { disposed = true; clearInterval(timer); clearTimeout(revealTimer); clearTimeout(closeTimer); element.remove(); },
-    };
-    get('button').onclick = () => {
-      if (terminal) progress.dispose();
-      else {
-        collapsed = !collapsed;
-        element.dataset.collapsed = String(collapsed);
-        get('.mm-op-body').hidden = collapsed;
-        setText(get('button'), collapsed ? '+' : '\u2212');
-        get('button').setAttribute('aria-label', collapsed ? '展开' : '收起');
-      }
-    };
-    element.dataset.pending = 'true';
-    setText(get('.mm-op-phase'), '处理中…');
-    operationProgress = progress;
-    return progress;
-  }
-
-  function operationStage(label, completed = null, total = null) {
-    const op = activeCriticalOperation;
-    if (op && !op.token.cancelled && op.progress) op.progress.stage(label, completed, total);
-  }
-  function operationFinish(ok, detail = '') {
-    const op = activeCriticalOperation;
-    if (op && !op.token.cancelled && op.progress) {
-      // 保留内部详情，但后续失败仍须覆盖成功。
-      if (op.finalResult && (op.finalResult.ok === false || ok !== false)) return;
-      op.finalResult = { ok, detail };
-    }
-  }
-  function operationCancelled() {
-    const error = new Error('已被“恢复网络”中止，不再继续安装或重启');
-    error.name = 'OperationCancelled';
-    return error;
-  }
-  function invalidateStatusSnapshot() {
-    statusSnapshotGeneration++;
-    statusSnapshotCache = null;
-    statusSnapshotPromise = null;
-    zashboardPanelUrl = '';
-    panelLoadPromise = null;
-  }
-
-  // One read-only device request supplies the status widgets and controller metadata.
-
-
-  function buildStatusSnapshotCommand() {
-  return `set +e
-if [ -r ${CLASH_SERVICE} ]; then
-  if command -v timeout >/dev/null 2>&1; then snapshot=$(timeout 6 sh ${CLASH_SERVICE} snapshot 2>&1)
-  else snapshot=$(sh ${CLASH_SERVICE} snapshot 2>&1); fi
-  rc=$?
-  if [ "$rc" = 0 ] && printf '%s\\n' "$snapshot" | grep -q '^F50_SNAPSHOT='; then
-    printf '%s\\nF50_SNAPSHOT_RC=%s\\n' "$snapshot" "$rc"
-    exit 0
-  fi
-  printf 'F50_SNAPSHOT_BACKEND_RC=%s\\n' "$rc"
-fi
-${buildOwnedCoreFunctions()}
-printf 'F50_SNAPSHOT_FALLBACK=1\\nF50_CORE_PID=%s\\n' "$(find_runtime_pid)"
-if [ -d ${CLASH_DIR} ]; then echo F50_INSTALL_STATE=damaged; else echo F50_INSTALL_STATE=missing; fi
-exit 0`;
-}
-  async function readStatusSnapshot({fresh=false, generationRetries=0} = {}) {
-    if (!fresh && statusSnapshotCache && statusSnapshotCache.expires > Date.now()) return statusSnapshotCache.value;
-    if (statusSnapshotPromise) return statusSnapshotPromise;
-    const generation = statusSnapshotGeneration;
-    const pending = (async () => {
-      // Read probes are not cancellable workers of an install/recovery operation.
-      const r = await hostRunShellWithRoot.call(globalThis, buildStatusSnapshotCommand(), 8000);
-      const text = String(r?.content || '');
-      const line = text.split(/\r?\n/).find(s => s.startsWith('F50_SNAPSHOT='));
-      let value;
-      if (line) {
-        value = JSON.parse(line.slice('F50_SNAPSHOT='.length));
-        if (typeof value.corePid !== 'string' || typeof value.apiOk !== 'boolean') throw new Error('Invalid runtime snapshot');
-      } else if (r?.success && text.includes('F50_SNAPSHOT_FALLBACK=1')) {
-        const fields = parseKeyValueOutput(text);
-        value = {corePid: fields.F50_CORE_PID || '', apiOk: false, processReadStatus: 'ok',
-          configReadStatus: fields.F50_INSTALL_STATE === 'missing' ? 'missing' : 'unavailable',
-          installState: fields.F50_INSTALL_STATE, trafficMode: 'unknown',
-          configError: '运行组件缺失', apiError: '无法读取面板连接配置'};
-      } else {
-        throw new Error(f50Error(text));
-      }
-      return value;
-    })();
-    statusSnapshotPromise = pending;
-    try {
-      const value = await pending;
-      if (generation !== statusSnapshotGeneration) {
-        if (statusSnapshotPromise === pending) statusSnapshotPromise = null;
-        if (generationRetries >= 1) throw new Error('状态快照在读取期间持续变化');
-        return readStatusSnapshot({fresh:true, generationRetries: generationRetries + 1});
-      }
-      statusSnapshotCache = {value, expires: Date.now()+2000};
-      return value;
-    } finally { if (statusSnapshotPromise === pending) statusSnapshotPromise = null; }
-  }
-
-  function validateSubscriptionMode(sources, mode) {
-    if (normalizeSubRuleModeValue(mode) !== SUB_RULE_MODE_TEMPLATE) {
-      throw new Error('订阅原配置模式已停用；请迁移到本地模板，原配置不会自动覆盖');
-    }
-    const stored = normalizeStoredSubSourceList(sources);
-    return { stored, enabled: enabledSubSources(stored) };
-  }
-
-
-
 // @f50-section:end kpr_save_network
-function buildF50CleanupScript(forUninstall = false) {
-  return buildF50MaintenanceFunctions('cleanup') + (forUninstall ? buildF50ConfigTransactionFunctions() : '') + `
-F50_WORK=$(mktemp -d "$F50_DATA/.f50-clean.XXXXXX") || exit 1
-trap 'rm -rf "$F50_WORK"' EXIT
-${forUninstall ? `if ! f50_install_lock_idle; then
-  # 卸载随后会删掉整个目录，只有无法排除「真有安装在跑」的形态才挡住这条出口。
-  # extra_lock_entry 不可能是正常安装（安装只写 pid），可以安全降级为告警。
-  case "$f50_install_lock_reason" in installer_running|legacy_lock_record|process_table_unreadable|unsafe_lock_path) echo F50_CLEAN_ERROR=installation_active_or_invalid; exit 1 ;; esac
-  echo F50_CLEAN_WARNING=stale_install_lock
-fi
-if [ -e "$F50_DATA/clash.install.lock.d" ] || [ -L "$F50_DATA/clash.install.lock.d" ]; then
-  rm -rf "$F50_DATA/clash.install.lock.d" || exit 1
-fi
-if [ -d "$F50_ROOT/Tools/gist-sync/activation" ]; then
-  KANO_GIST_TRANSACTION=$(cat "$F50_ROOT/Tools/gist-sync/activation/id" 2>/dev/null)
-  export KANO_GIST_TRANSACTION
-fi
-${buildF50ConfigTxRecoverLoop('echo F50_CLEAN_WARNING=uninstall_config_restore_failed')}` : ''}
-f50_inspect || exit 1
-if [ "$F50_OLD_FOUND" = 1 ]; then
-  f50_clean_environment || exit 1
-else
-  echo F50_CLEAN_STATE=skipped_no_old_environment
-fi
-echo F50_CLEAN_OK=1
-`;
-}
-function buildF50FinalCheckScript() {
-  return buildF50MaintenanceFunctions('final') + `
-F50_WORK=$(mktemp -d "$F50_DATA/.f50-verify.XXXXXX") || { echo F50_CHECK_UNKNOWN=verify_workdir; echo F50_UNINSTALL_STATE=unknown; exit 1; }
-trap 'rm -rf "$F50_WORK"' EXIT
-f50_final_probe
-if ! rm -rf "$F50_WORK"; then echo F50_REMAINS=verification_workdir; F50_FINAL_REMAINS=1; fi
-trap - EXIT
-if [ "$F50_FINAL_REMAINS" = 1 ]; then echo F50_UNINSTALL_STATE=residual; exit 1; fi
-if [ "$F50_FINAL_UNKNOWN" = 1 ]; then echo F50_UNINSTALL_STATE=unknown; exit 1; fi
-echo F50_UNINSTALL_STATE=clean
-echo UNINSTALL_VERIFIED
-`;
-}
-function buildUninstallStages() { return [
-  {title:'停止猫猫并恢复网络', timeout:60000, script:buildF50CleanupScript(true)},
-  {title:'移除猫猫开机启动项', timeout:15000, script:`set -e
-if [ -f ${shellQuote(BOOT_FILE)} ]; then
-  ${removeBootLinesCmd({ removeGist: true })}
-fi
-if [ -f /data/f50_boot_fix/clash_boot.sh ]; then rm -f /data/f50_boot_fix/clash_boot.sh; fi
-echo F50_BOOT_REMOVED
-`},
-  {title:'删除猫猫组件和数据', timeout:45000, script:buildF50MaintenanceFunctions('remove') + `
-F50_WORK=$(mktemp -d "$F50_DATA/.f50-delete.XXXXXX") || exit 1
-trap 'rm -rf "$F50_WORK"' EXIT
-# Do not erase recoverable runtime files while owned processes or interception are demonstrably active.
-f50_runtime_guard || exit 1
-f50_remove_artifacts || exit 1
-delete_rc=0
-${removePluginOwnedArtifactsCmd()} || delete_rc=1
-[ "$delete_rc" = 0 ] && echo UNINSTALL_NO_BACKUP_DONE
-exit "$delete_rc"
-`},
-]; }
-  let refreshDashboardAfterModeChange = null;
-  let refreshBootButtonState = null;
+  const startClashServiceClean = async ({stopFirst=false}={}) => {
+    let response;
+    try {
+      if (!(await ensureCompatBackend())) response = {success:false, content:'F50_BACKEND_REQUIRED'};
+      else response = await runShellWithRoot(buildF50StartScript(stopFirst ? 'restart' : 'start'), 120000);
+    } catch (error) {
+      if (error?.name === 'OperationCancelled') throw error;
+      response = {success:false, content:error?.message || String(error)};
+    }
+    invalidateStatusSnapshot();
+    return f50StartResult(response);
+  };
 
 
 
-  // ===== Constants =====
-  const CLASH_DIR = '/data/clash';
-  const CLASH_SERVICE = `${CLASH_DIR}/Scripts/Clash.Service`;
-  const CLASH_PROXY_DIR = `${CLASH_DIR}/Proxy`;
-  const CLASH_CONFIG = `${CLASH_PROXY_DIR}/config.yaml`;
-  const CLASH_SUB_URLS = `${CLASH_PROXY_DIR}/subscription_urls.txt`;
-  const CLASH_TEMPLATE = `${CLASH_DIR}/Tools/template.yaml`;
-  const CLASH_TEMPLATE_BASE = `${CLASH_DIR}/Tools/template.base.yaml`;
-  const CLASH_OVERRIDE_JS = `${CLASH_DIR}/Tools/override.js`;
-  const CLASH_RULE_OVERRIDE_JSON = `${CLASH_DIR}/Tools/rule_override.json`;
-  const CLASH_RULE_OVERRIDE_APPLIED_JSON = `${CLASH_DIR}/Tools/rule_override_applied.json`;
-  const CLASH_CORE = `${CLASH_PROXY_DIR}/Clash.Core`;
-  const CLASH_MAC_BYPASS_FILE = `${CLASH_PROXY_DIR}/mac_bypass.txt`;
-  const CLASH_MAC_BYPASS_SCRIPT = `${CLASH_DIR}/Scripts/Clash.MacBypass`;
-  const CLASH_POLICY_DIR = `${CLASH_DIR}/Policy`;
-  const CLASH_POLICY_SCRIPT = `${CLASH_DIR}/Scripts/Clash.PolicyTools`;
-  const CLASH_DEVICE_BYPASS_FILE = `${CLASH_POLICY_DIR}/device_bypass.txt`;
-  const CLASH_IPV6_BYPASS_SUFFIXES_FILE = `${CLASH_POLICY_DIR}/ipv6_bypass_suffixes.txt`;
-  const CLASH_IPV6_SNAT_MAPPINGS_FILE = `${CLASH_POLICY_DIR}/ipv6_snat_mappings.txt`;
-  const CLASH_DEVICE_NOTES_FILE = `${CLASH_DIR}/Tools/device_notes.json`;
-  const CLASH_DIRECT_DOMAIN_FILE = `${CLASH_POLICY_DIR}/direct_domain.list`;
-  const CLASH_DIRECT_IP_FILE = `${CLASH_POLICY_DIR}/direct_ip.list`;
-  const CLASH_PROXY_DOMAIN_FILE = `${CLASH_POLICY_DIR}/proxy_domain.list`;
-  const CLASH_REJECT_DOMAIN_FILE = `${CLASH_POLICY_DIR}/reject_domain.list`;
-  const CLASH_POLICY_OPTIONS_FILE = `${CLASH_POLICY_DIR}/options.conf`;
-  const CLASH_SUB_RULE_MODE_FILE = `${CLASH_DIR}/Tools/sub_rule_mode.conf`;
-  const CLASH_SUB_USER_AGENT_FILE = `${CLASH_DIR}/Tools/sub_user_agent.conf`;
-  const CLASH_CONFIG_SOURCE_FILE = `${CLASH_DIR}/Tools/config_source.conf`;
-  const KANO_SUBSCRIPTION_RAW = '/data/kano_subscription_config.raw';
-  const KANO_SUBSCRIPTION_YAML = '/data/kano_subscription_config.yaml';
-  const KANO_SUBSCRIPTION_MODE_CHECK = '/data/kano_subscription_mode_check.out';
-  const CLASH_SAFE_POLICY_DIR = `${CLASH_PROXY_DIR}/Policy`;
-  const CLASH_SAFE_DIRECT_DOMAIN_FILE = `${CLASH_SAFE_POLICY_DIR}/direct_domain.list`;
-  const CLASH_SAFE_DIRECT_IP_FILE = `${CLASH_SAFE_POLICY_DIR}/direct_ip.list`;
-  const CLASH_SAFE_PROXY_DOMAIN_FILE = `${CLASH_SAFE_POLICY_DIR}/proxy_domain.list`;
-  const CLASH_SAFE_REJECT_DOMAIN_FILE = `${CLASH_SAFE_POLICY_DIR}/reject_domain.list`;
-  const KANO_TEMPLATE_WRITE_CHECK = '/data/kano_template_write_check.out';
-  const KANO_TEMPLATE_FLOW_DEBUG = '/data/kano_template_flow_debug.out';
-  const BOOT_FILE = '/sdcard/ufi_tools_boot.sh';
-  const F50_FILES_DIR = '/data/data/com.minikano.f50_sms/files';
-  const KANO_INSTALL_TOOLBOX_BIN = '/data/kano_tproxy_tools/bin';
-  const LOG_FILE = '/data/clash/Proxy/Clash.log';
-  const DOWNLOAD_ZIP = '/data/kano_clash.zip';
-  const DOWNLOAD_LOG = '/data/kano_mihomo_latest.dlog';
-  const CLASH_PACKAGE_URL = 'https://gitee.com/womye/123/releases/download/v1/tproxy-yq.zip';
-  // 实测 GitCode 在 F50 上最稳定，作为首选源；常量名与实际优先级保持一致。
-  const CLASH_PACKAGE_PRIMARY_URL = 'https://gitcode.com/Cuty/tp-yq/releases/download/v1/tproxy-yq.zip';
-  const CLASH_PACKAGE_REPO_URL = 'https://github.com/Chunlion/ufi-mihomo/releases/latest/download/tproxy-yq.zip';
-  const ZASHBOARD_UI_DIR = F50_PANEL_DIR_REL;
-  const ZASHBOARD_UI_URL = F50_ZASHBOARD_UI_URL;
-  // tproxy-yq.zip is intentionally updateable. Do not pin package size/hash/core hash in the plugin.
-  // Installation only requires a readable ZIP with the expected base layout; deeper features fail locally if incompatible.
-  const DOWNLOAD_SOURCE_FILE = '/data/kano_clash.source';
-  const CLASH_RUNTIME_MANAGER = `${CLASH_DIR}/Scripts/Clash.KanoStart`;
-  const CLASH_SERVICE_WRAPPER_VERSION = F50_COMPAT_VERSION;
-  const BOOT_CLEANUP_LINE = `[ -x ${CLASH_POLICY_SCRIPT} ] && ${CLASH_POLICY_SCRIPT} flush >/dev/null 2>&1 || true`;
-  // UFI-TOOLS 原生 samba_exec.sh 会在开机窗口直接执行: sh /sdcard/ufi_tools_boot.sh
-  // 因此基础自启保持 1.3 已验证语义，不再要求 Clash.KanoStart / boot manager 作为必经路径。
-  const BOOT_SERVICE_LINE = `${CLASH_SERVICE} boot`;
-  const BOOT_ASYNC_LINE = `nohup ${CLASH_SERVICE} boot </dev/null >/dev/null 2>&1 &`;
-  const LEGACY_BOOT_SERVICE_LINE = `${CLASH_RUNTIME_MANAGER} --boot`;
-  const LEGACY_BOOT_FIX_WRAPPER_LINE = '/data/f50_boot_fix/clash_boot.sh >/dev/null 2>&1 &';
-  const CLASH_INOTIFY_DIR = `${CLASH_DIR}/Clash`;
-  const LEGACY_BOOT_INOTIFY_LINE =
-    `mkdir -p "${CLASH_INOTIFY_DIR}" && inotifyd ${CLASH_DIR}/Scripts/Clash.Inotify "${CLASH_INOTIFY_DIR}" >> /dev/null &`;
-  const BOOT_INOTIFY_LINE =
-    `inotifyd ${CLASH_DIR}/Scripts/Clash.Inotify "${CLASH_INOTIFY_DIR}" >> /dev/null &`;
-  const LEGACY_BOOT_POLICY_TOOLS_LINE = `sleep 8; ${CLASH_POLICY_SCRIPT} apply`;
-  const BOOT_POLICY_TOOLS_LINE =
-    `[ -x ${CLASH_POLICY_SCRIPT} ] && ${CLASH_POLICY_SCRIPT} boot-apply >/data/kano_policy_boot.log 2>&1 || true`;
-  const LEGACY_BOOT_MAC_BYPASS_LINE = `sleep 10; ${CLASH_MAC_BYPASS_SCRIPT}`;
-  const SUB_RULE_MODE_TEMPLATE = 'template';
-  const SUB_CONVERT_MODE_PROVIDER = 'provider';
-  const SUB_CONVERT_MODE_LOCAL = 'local';
-  const SUB_DISABLED_MARKER = '# KANO_SUB_DISABLED ';
-  const KANO_PROVIDER_USER_AGENT = 'clash.meta';
-  const ADVANCED_ACCESS_CACHE_TTL = 30 * 1000;
-  const ADVANCED_ACCESS_FAILURE_CACHE_TTL = 2 * 1000;
-  const KANO_HELPER_PATH = `${CLASH_DIR}/Tools/kano-f50-helper`;
-  const KANO_HELPER_SNAPSHOT_TTL = 1500;
+
+
+
+  const createConfigRollbackPoint = async (label = 'runtime') => {
+    const safeLabel = String(label || 'runtime').replace(/[^A-Za-z0-9_]/g, '_');
+    const res = await runShellWithRoot(`
+        CONFIG=${shellQuote(CLASH_CONFIG)}
+        stamp="$(date +%Y%m%d%H%M%S 2>/dev/null)"
+        [ -n "$stamp" ] || stamp="$(cat /proc/uptime 2>/dev/null | cut -d. -f1)"
+        backup="$CONFIG.before_${safeLabel}_\${stamp}_$$"
+        if [ -f "$CONFIG" ]; then
+          cp "$CONFIG" "$backup" || exit 1
+          rm -f "$backup.source" "$backup.source.absent" || exit 1
+          if [ -f ${shellQuote(CLASH_CONFIG_SOURCE_FILE)} ]; then
+            cp ${shellQuote(CLASH_CONFIG_SOURCE_FILE)} "$backup.source" || exit 1
+          else
+            touch "$backup.source.absent" || exit 1
+          fi
+          chmod 600 "$backup" || exit 1
+          echo "CONFIG_ROLLBACK=$backup"
+        else
+          echo "CONFIG_ROLLBACK="
+        fi
+        `);
+    if (!res.success) return null;
+    const line = String(res.content || '').split('\n').find((item) => item.startsWith('CONFIG_ROLLBACK='));
+    if (line === undefined) return null;
+    return line.replace(/^CONFIG_ROLLBACK=/, '').trim();
+  };
+
+  const restoreConfigRollbackPoint = async (rollbackPath='',context='回滚',{showToast=true}={}) => {
+  if (!rollbackPath) return false;
+  const stagePath=CLASH_CONFIG+'.kano_rollback_'+Date.now()+'_'+createRandomString(6);
+  const prepared=await runShellWithRoot(`set -e
+umask 077
+BACKUP=${shellQuote(rollbackPath)}
+STAGE=${shellQuote(stagePath)}
+[ -s "$BACKUP" ] && [ ! -L "$BACKUP" ] || exit 1
+cp "$BACKUP" "$STAGE" && chmod 600 "$STAGE" || exit 1
+if [ -f "$BACKUP.source" ]; then echo SOURCE_STATE=present
+elif [ -f "$BACKUP.source.absent" ]; then echo SOURCE_STATE=absent
+else echo SOURCE_STATE=unchanged; fi`,15000);
+  let restored={ok:false,content:prepared.content};
+  if (prepared.success) restored=await commitStagedYaml({targetPath:CLASH_CONFIG,stagePath,backup:false,
+    preserveSecret:false,sourceStagePath:/^SOURCE_STATE=present$/m.test(prepared.content)?rollbackPath+'.source':null,
+    removeSource:/^SOURCE_STATE=absent$/m.test(prepared.content)});
+  if (showToast) createToast(escapeHtml(context)+(restored.ok?'失败；已恢复旧配置与来源标记':'失败，且配置未能回滚'),restored.ok?'yellow':'red',9000);
+  return restored.ok;
+};
+
+  const restoreOrRemoveConfigAtRollback = async (rollbackPath = '', context = '回滚') => {
+    if (rollbackPath) {
+      return await restoreConfigRollbackPoint(rollbackPath, context, { showToast: false });
+    }
+    const removed = await runShellWithRoot(`
+      rm -f ${shellQuote(CLASH_CONFIG)} 2>/dev/null || exit 1
+      [ ! -e ${shellQuote(CLASH_CONFIG)} ] || exit 1
+      echo CONFIG_ROLLBACK_RESTORED_ABSENT
+    `, 15 * 1000);
+    return !!removed.success && String(removed.content || '').includes('CONFIG_ROLLBACK_RESTORED_ABSENT');
+  };
+
+  const restartClashWithConfigRollback = async (rollbackPath = null, context = '重启') => {
+    appendTemplateFlowDebug(`enter restartClashWithConfigRollback context=${context}`);
+    const ok = await restartClashOk({ skipCheck: true });
+    appendTemplateFlowDebug(`leave restartClashWithConfigRollback ok=${ok ? '1' : '0'} context=${context}`);
+    if (ok) return true;
+
+    if (rollbackPath === null) {
+      createToast(
+        `${escapeHtml(context)}失败，且没有可用的 config.yaml 回滚点；已清理运行规则以避免断网。`,
+        'red',
+        12000,
+      );
+      await isMMRunning();
+      return false;
+    }
+
+    if (rollbackPath === '') {
+      const removed = await restoreOrRemoveConfigAtRollback('', context);
+      await networkRescue({ showOutput: false });
+      createToast(
+        removed
+          ? `${escapeHtml(context)}失败；写入前没有 config.yaml，已移除新配置并清理网络规则。`
+          : `${escapeHtml(context)}失败；写入前没有 config.yaml，且新配置移除失败。`,
+        removed ? 'yellow' : 'red',
+        12000,
+      );
+      await isMMRunning();
+      return false;
+    }
+
+    appendTemplateFlowDebug(`restart failed, restoring config rollback=${rollbackPath}`);
+    const restored = await restoreConfigRollbackPoint(rollbackPath, context, { showToast: false });
+    if (!restored) {
+      createToast(`${escapeHtml(context)}失败，且上一份 config.yaml 未能回滚。`, 'red', 12000);
+      await isMMRunning();
+      return false;
+    }
+
+    createToast('新配置启动失败，正在尝试用上一份 config.yaml 恢复核心…', 'yellow', 9000);
+    const recoveryOk = await restartClashOk({ skipCheck: true });
+    appendTemplateFlowDebug(`rollback recovery restart result=${recoveryOk ? '1' : '0'} context=${context}`);
+    if (recoveryOk) {
+      createToast(`${escapeHtml(context)}失败；上一份 config.yaml 已恢复，核心已重新启动。`, 'yellow', 12000);
+    } else {
+      await networkRescue({ showOutput: false });
+      createToast(`${escapeHtml(context)}失败；旧配置也未能启动，已停止核心并清理 TProxy/DNS 规则。`, 'red', 12000);
+    }
+    await isMMRunning();
+    return false;
+  };
+
+
+  const saveTemplate = async (file, opener) => {
+    const txId = `${Date.now()}_${createRandomString(6)}`;
+    const txBase = `/data/kano_template_upload_${txId}.base.yaml`;
+    const txTemplate = `/data/kano_template_upload_${txId}.yaml`;
+    let subRollbackPath = '';
+    let subSourcesPersisted = false;
+    let uploadedPath = '';
+    try {
+      const preserveSubscription = ['uploaded_config', 'subscription_original'].includes(await readConfigSource());
+      uploadedPath = await uploadFileToDevice(file);
+      const foundFile = await runShellWithRoot(`
+                        [ -s ${shellQuote(uploadedPath)} ] && echo 1 || echo 0
+                    `);
+      if (String(foundFile.content || '').trim() != '1') {
+        throw '上传失败';
+      }
+
+      const stageRes = await runShellWithRoot(`
+        set -e
+        mkdir -p /data ${shellQuote(`${CLASH_DIR}/Tools`)}
+        mv ${shellQuote(uploadedPath)} ${shellQuote(txBase)}
+        cp ${shellQuote(txBase)} ${shellQuote(txTemplate)}
+        chmod 600 ${shellQuote(txBase)} ${shellQuote(txTemplate)}
+        [ -s ${shellQuote(txBase)} ] && [ -s ${shellQuote(txTemplate)} ] && echo TEMPLATE_STAGED
+      `);
+      if (!stageRes.success || !String(stageRes.content || '').includes('TEMPLATE_STAGED')) {
+        throw stageRes.content || '模板临时落盘失败';
+      }
+      const yamlCheckRes = await runShellWithRoot(`
+        YQ=${shellQuote(`${CLASH_DIR}/Tools/yq_linux_arm64`)}
+        ${prepareYqRuntimeCmd()}
+        TEMPLATE=${shellQuote(txBase)}
+        ${yqExecutableCheckCmd()}
+        "$YQ" e '.' "$TEMPLATE" >/dev/null 2>/data/kano_template_upload_check.err || {
+          echo "TEMPLATE_YAML_INVALID:"
+          cat /data/kano_template_upload_check.err 2>/dev/null
+          rm -f /data/kano_template_upload_check.err
+          exit 1
+        }
+        upload_root_type="$("$YQ" e 'type' "$TEMPLATE" 2>/dev/null)"
+        [ "$upload_root_type" = "!!map" ] || {
+          echo "TEMPLATE_ROOT_NOT_MAP: 上传模板顶层必须是 YAML 映射，当前类型=$upload_root_type"
+          exit 1
+        }
+        rm -f /data/kano_template_upload_check.err
+        echo "TEMPLATE_YAML_OK"
+      `, 30 * 1000);
+      if (!yamlCheckRes.success) {
+        throw yamlCheckRes.content || '模板 YAML 校验未通过；已保留原 template.base.yaml 与 template.yaml';
+      }
+
+      let savedSources = await readSavedSubSourcesForTemplate();
+      let templateSubSourcesToPersist = [];
+      let templateSubSyncMessage = '';
+      const templateSources = await readTemplateProviderSubSources(txBase, txTemplate);
+      if (preserveSubscription) {
+        savedSources = templateSources;
+      } else if (templateSources.length > 0) {
+        const savedKey = normalizeSubSourceList(savedSources).map((source) => source.url).join('\n');
+        const templateKey = normalizeSubSourceList(templateSources).map((source) => source.url).join('\n');
+        if (savedSources.length == 0) {
+          savedSources = templateSources;
+          templateSubSourcesToPersist = templateSources;
+          templateSubSyncMessage = '已从模板 proxy-providers 导入订阅链接，并统一命名为 Provider1、Provider2 等。';
+        } else if (savedKey != templateKey) {
+          const oldSources = normalizeSubSourceList(savedSources);
+          const newSources = normalizeSubSourceList(templateSources);
+          const confirmed = await askConfirm(
+            `mm_template_sub_replace_confirm_${createRandomString(4)}`,
+            '替换订阅链接？',
+            `模板包含 ${newSources.length} 个订阅链接；将替换当前已保存的 ${oldSources.length} 个链接。`,
+            '替换',
+            '取消',
+            opener,
+          );
+          if (!confirmed) return false;
+          const oldCount = savedSources.length;
+          savedSources = templateSources;
+          templateSubSourcesToPersist = templateSources;
+          templateSubSyncMessage = `已按新模板的 proxy-providers 替换订阅链接：${oldCount} 个 → ${templateSources.length} 个。`;
+        } else {
+          savedSources = templateSources;
+        }
+      }
+      if (!(await prepareTemplateFromBase(savedSources, { templateBasePath: txBase, templatePath: txTemplate, backup: false }))) {
+        throw '准备模板失败；已保留原 template.base.yaml 与 template.yaml';
+      }
+      if (templateSubSourcesToPersist.length > 0) {
+        const subBackupRes = await runShellWithRoot(`
+          SUB=${shellQuote(CLASH_SUB_URLS)}
+          BACKUP=${shellQuote(`/data/kano_subscription_urls_before_template_${txId}.txt`)}
+          if [ -f "$SUB" ]; then
+            cp "$SUB" "$BACKUP" || exit 1
+            echo "SUB_ROLLBACK=$BACKUP"
+          else
+            echo "SUB_ROLLBACK="
+          fi
+        `, 10 * 1000);
+        if (!subBackupRes.success) {
+          throw `备份旧订阅链接失败\n${subBackupRes.content || ''}`.trim();
+        }
+        subRollbackPath = ((String(subBackupRes.content || '').split('\n').find((line) => line.startsWith('SUB_ROLLBACK=')) || '')
+          .replace(/^SUB_ROLLBACK=/, '')
+          .trim());
+        subSourcesPersisted = true;
+        if (!(await persistSubSourcesForTemplate(
+          templateSubSourcesToPersist,
+          SUB_RULE_MODE_TEMPLATE,
+          await readSavedSubConvertMode(),
+        ))) {
+          throw '订阅链接写入失败；已保留原 template.base.yaml 与 template.yaml';
+        }
+      }
+      const committed = await commitStagedYaml({
+        targetPath: CLASH_TEMPLATE,
+        stagePath: txTemplate,
+        label: 'template.yaml',
+        backup: true,
+        backupTag: 'template_upload',
+        baseStagePath: txBase,
+        basePath: CLASH_TEMPLATE_BASE,
+      });
+      if (!committed.ok) {
+        throw committed.content || '模板提交失败；已尝试恢复原模板';
+      }
+      await runShellWithRoot(pruneKanoBackupsCmd(), 10 * 1000).catch(() => {});
+      if (templateSubSyncMessage) {
+        createToast(templateSubSyncMessage, 'yellow', 7000);
+      }
+      createToast('模板已保存；请在“配置与规则”中点击“应用模板”写入 config.yaml。', 'green');
+      return true;
+    } catch (e) {
+      console.error(e);
+      if (subSourcesPersisted) {
+        await runShellWithRoot(`
+          SUB=${shellQuote(CLASH_SUB_URLS)}
+          BACKUP=${shellQuote(subRollbackPath)}
+          mkdir -p ${shellQuote(CLASH_PROXY_DIR)}
+          if [ -n "$BACKUP" ] && [ -f "$BACKUP" ]; then
+            cp "$BACKUP" "$SUB" 2>/dev/null || true
+          else
+            : > "$SUB"
+          fi
+          chmod 600 "$SUB" 2>/dev/null || true
+        `, 10 * 1000);
+      }
+      createToast(
+        `模板上传失败<br>${textToHtml(sanitizeSubscriptionSecrets(e && e.message ? e.message : e || '未返回错误信息'))}`,
+        'red',
+        9000,
+      );
+      return false;
+    } finally {
+      if (uploadedPath) await hostRunShellWithRoot.call(globalThis, `rm -f ${shellQuote(uploadedPath)}`, 5000);
+      await runShellWithRoot(`
+        rm -f ${shellQuote(txBase)} ${shellQuote(txTemplate)} ${shellQuote(`${txBase}.new`)} ${shellQuote(`${txTemplate}.new`)} ${shellQuote(subRollbackPath)} 2>/dev/null || true
+      `, 5000);
+    }
+  };
 
   // @f50-section:start gist_plugin_core
   const F50_GIST_HELPER = '/data/clash/Tools/kano-gist-sync';
@@ -5062,2933 +8119,922 @@ fi`,8000);
   };
 
 // @f50-section:end gist_plugin_core
-  // ===== Basic helpers =====
-    let transientShellOperation = null;
-  let deviceTaskUncertain = false;
-  const f50ShellReply = response => {
-    const candidates = [response?.data?.content, response?.data?.result, response?.result, response?.content, response].filter(value => typeof value === 'string');
-    const receipt = /^(?:F50_(?:TASK_(?:FINISHED|NOT_STARTED)=|LEASE_(?:ACQUIRED|RELEASED|OWNED)=|FRONTEND_RECORDED=|OPERATION_(?:BUSY|INVALID_OWNER|UNSAFE_PATH|OWNER_CHANGED|RECOVERY_BUSY|RECOVERY_REQUIRED|WORKER_REMAINS)\r?$|RECOVERY_(?:ELIGIBLE|STATE|PARTIAL)=|CLEAN_ERROR=)|RECOVERY_VERIFIED\r?$)/m;
-    return { ...(response && typeof response === 'object' ? response : {}),
-      success: response?.success !== false && response?.data?.success !== false,
-      content: candidates.find(value => receipt.test(value)) || candidates[0] || '' };
-  };
-  const f50TaskTag = (token) => 'mm_' + String(token.id).replace(/[^A-Za-z0-9_-]/g, '_');
-  const f50UnknownCompletion = (op, cause = '') => {
-    if (op.recovered) return operationCancelled();
-    op.uncertain = true;
-    op.token.cancelled = true;
-    deviceTaskUncertain = true;
-    const error = operationCancelled();
-    error.message = '操作失败：无法读取设备执行结果；请检查连接后执行“恢复网络”。';
-    error.code = 'device_completion_unknown';
-    lastInstallDiagnostic = f50Diagnostic('F50_ERROR=device_completion_unknown\n' + String(cause) + (op.heartbeatError ? '\n' + op.heartbeatError : ''));
-    lastInstallDiagnostic.summary = error.message;
-    if (op.progress) op.progress.finish(false, error.message);
-    syncCriticalOperationStatus();
-    createToast(safeTextToHtml(error.message), 'red', 12000);
-    return error;
-  };
-  const f50ReleaseLease = async (op) => {
-    clearInterval(op.heartbeat);
-    if (op.heartbeatPending) await op.heartbeatPending;
-    if (!op.leaseOwned || op.recovered) return;
-    // 已释放的租约必须允许后续命令重新获取，否则同一操作内的下一条 shell 会被设备端 owner 校验拒绝。
-    const dropped = () => { op.leaseOwned = false; op.leasePromise = null; };
-    try {
-      if (op.uncertain) {
-        await hostRunShellWithRoot.call(globalThis,
-          buildF50LeaseFunctions() + '\nf50_frontend_touch ' + shellQuote(f50TaskTag(op.token)) + ' ended', 6000);
-        return;
+
+  // Progress advances only at completed checkpoints; a moving bar is not a device heartbeat.
+  let operationProgress = null;
+  let recoveryInProgress = false;
+  let pluginArtifactsRemoved = false;
+  let taskCommandSequence = 0;
+  let statusSnapshotCache = null;
+  let statusSnapshotPromise = null;
+  let statusSnapshotGeneration = 0;
+  let zashboardPanelUrl = '';
+  let panelLoadPromise = null;
+
+  function shouldShowOperationProgress(label = '') {
+    return /^(?:安装核心|安装猫猫|卸载猫猫|卸载核心|恢复网络|更新订阅|保存更新订阅|重新更新失败节点来源|修复订阅配置|保存网络与私网设置|重启核心|停止核心|修复代理配置|修复策略规则|应用模板|应用图形规则|应用 JS 覆写|检查并启动猫猫|导入转换组件|安装或更新转换组件|导入配置包|导出配置包|上传模板|清理缓存|保存 config\.yaml)$/.test(String(label));
+  }
+
+  function createOperationProgress(label, { enabled = shouldShowOperationProgress(label), delayMs = 800 } = {}) {
+    if (operationProgress) operationProgress.dispose();
+    const element = document.createElement('section');
+    element.id = 'mm_operation_progress';
+    element.setAttribute('aria-label', '任务进度');
+    element.innerHTML = '<div class="mm-op-head"><span class="mm-op-title"></span><button type="button" aria-label="收起">&#8722;</button></div>' +
+      '<div class="mm-op-body"><div class="mm-op-phase" role="status" aria-live="polite"></div>' +
+      '<div class="mm-op-track" role="progressbar" aria-label="任务进度"><div class="mm-op-fill"></div></div>' +
+      '<div class="mm-op-foot"><span class="mm-op-count"></span><span class="mm-op-time"></span></div></div>';
+    const get = (selector) => element.querySelector(selector);
+    setText(get('.mm-op-title'), label);
+    let started = 0, terminal = false, disposed = false, shown = false, suspended = false;
+    let pending = 0, timer = null, revealTimer = null, closeTimer = null, collapsed = false;
+    const tick = () => {
+      if (disposed || !started) return;
+      const seconds = Math.floor((Date.now() - started) / 1000);
+      setText(get('.mm-op-time'), Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0'));
+    };
+    const reveal = () => {
+      revealTimer = null;
+      if (!enabled || terminal || disposed || suspended) return;
+      if (!document.getElementById('mm_operation_progress_style')) {
+        const style = document.createElement('style');
+        style.id = 'mm_operation_progress_style';
+        style.textContent = `
+#mm_operation_progress{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(310px,calc(100vw - 32px));z-index:2147483646;box-sizing:border-box;background:#172131f5;color:#edf2fa;border:1px solid #3b4b63;border-radius:14px;padding:14px 16px;box-shadow:0 14px 48px #0006;font:13px/1.5 "Microsoft YaHei","PingFang SC",system-ui,sans-serif;backdrop-filter:blur(12px)}
+#mm_operation_progress[data-collapsed=true]{left:auto;top:auto;right:16px;bottom:16px;transform:none}
+#mm_operation_progress .mm-op-head{display:flex;align-items:center;justify-content:space-between;gap:10px;font-weight:600}
+#mm_operation_progress button{border:0;background:transparent;color:#b9c7d9;padding:0 4px;border-radius:5px;cursor:pointer;font:18px/1.2 system-ui}
+#mm_operation_progress .mm-op-title,#mm_operation_progress .mm-op-phase{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#mm_operation_progress .mm-op-phase{margin:8px 0 10px;color:#c2cee0;font-size:12px}
+#mm_operation_progress[data-result=failed] .mm-op-phase{white-space:normal;overflow-wrap:anywhere;max-height:30vh;overflow:auto}
+#mm_operation_progress .mm-op-track{height:5px;border-radius:6px;background:#ffffff16;overflow:hidden}
+#mm_operation_progress .mm-op-fill{height:100%;width:0;border-radius:6px;background:linear-gradient(90deg,#69b7ef,#81d7bf);transition:width .2s ease}
+#mm_operation_progress[data-pending=true] .mm-op-fill{width:30%!important;animation:mm_op_wait 1.6s ease-in-out infinite}
+#mm_operation_progress[data-result=failed] .mm-op-fill{background:#ec8189;animation:none}
+#mm_operation_progress[data-result=done] .mm-op-fill{background:#81d7a4;animation:none}
+#mm_operation_progress .mm-op-foot{display:flex;justify-content:space-between;gap:8px;color:#9caec6;font-size:11px;margin-top:6px}
+#mm_operation_progress[data-report]{width:min(404px,calc(100vw - 24px));max-height:calc(100dvh - 32px);overflow:auto;background:#172131;padding:12px 20px 18px;box-shadow:0 0 0 100vmax #080f1bd9}
+#mm_operation_progress[data-report] .mm-op-title{color:#ffa7ad;font-size:17px}
+#mm_operation_progress[data-report] button{width:44px;height:44px;margin-right:-12px;font-size:24px}
+#mm_operation_progress[data-report] button:focus-visible{outline:2px solid #81d7bf}
+#mm_operation_progress[data-report] .mm-op-phase{font-size:16px;line-height:1.55;max-height:none;margin:4px 0 14px;color:inherit}
+#mm_operation_progress[data-report] .mm-op-track{display:none}
+#mm_operation_progress[data-report] .mm-op-foot{border-top:1px solid #3b4b63;padding-top:12px;font-size:12px;color:#c2cee0;flex-wrap:wrap}
+#mm_operation_progress[data-report] .mm-op-count{font:13px/1.5 monospace;overflow-wrap:anywhere}
+#mm_operation_progress[data-report] .mm-op-phase small{display:block;color:#aebed5;font-size:13px;margin:12px 0 2px}
+#mm_operation_progress[data-report] .mm-op-phase strong{display:block;font-size:18px}
+@keyframes mm_op_wait{0%{transform:translateX(-100%)}100%{transform:translateX(440%)}}
+@media(prefers-reduced-motion:reduce){#mm_operation_progress .mm-op-fill{animation:none!important;transition:none}}
+`;
+        (document.head || document.body).appendChild(style);
       }
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const result = await hostRunShellWithRoot.call(globalThis,
-          buildF50LeaseFunctions() + '\nf50_lease_release ' + shellQuote(f50TaskTag(op.token)), 6000)
-          .then(f50ShellReply)
-          .catch(error => ({ success: false, content: error?.message || String(error) }));
-        if (result?.success && /^F50_LEASE_RELEASED=1$/m.test(String(result.content || ''))) {
-          dropped();
+      if (!shown) { document.body.appendChild(element); shown = true; }
+      element.hidden = false;
+      tick();
+    };
+    const arm = () => {
+      if (!enabled || terminal || disposed || suspended) return;
+      if (!started) { started = Date.now(); timer = setInterval(tick, 1000); }
+      if (!shown && revealTimer === null) revealTimer = setTimeout(reveal, delayMs);
+    };
+    const progress = {
+      element,
+      get visible() { return shown && !disposed && !suspended; },
+      stage(text, completed = null, total = null) {
+        if (terminal || disposed) return;
+        const safe = sanitizeSubscriptionSecrets(String(text || ''));
+        setText(get('.mm-op-phase'), safe);
+        get('.mm-op-phase').title = safe;
+        const known = Number.isFinite(completed) && Number.isFinite(total) && total > 0;
+        element.dataset.pending = known ? 'false' : 'true';
+        element.setAttribute('aria-busy', 'true');
+        if (known) {
+          const percent = Math.max(0, Math.min(99, Math.floor(completed / total * 100)));
+          get('.mm-op-fill').style.width = percent + '%';
+          get('.mm-op-track').setAttribute('aria-valuenow', String(percent));
+          setText(get('.mm-op-count'), Math.min(completed, total) + '/' + total);
+        } else {
+          get('.mm-op-track').removeAttribute('aria-valuenow');
+          setText(get('.mm-op-count'), '');
+        }
+        arm(); tick();
+      },
+      request(delta) { pending = Math.max(0, pending + delta); if (delta > 0) arm(); tick(); },
+      pause(value) {
+        suspended = !!value;
+        if (suspended) { clearTimeout(revealTimer); revealTimer = null; element.hidden = true; }
+        else if (shown && !disposed) element.hidden = false;
+        else if (pending) arm();
+      },
+      finish(ok, message) {
+        // Final lease errors may downgrade a body success, never the reverse.
+        if (disposed || (terminal && (ok !== false || element.dataset.result === 'failed'))) return;
+        const report = label === '安装核心' && ok === false && message && lastInstallDiagnostic
+          ? f50InstallReport(lastInstallDiagnostic, get('.mm-op-phase').textContent) : null;
+        if (report) { suspended = false; reveal(); }
+        terminal = true;
+        clearInterval(timer); clearTimeout(revealTimer); clearTimeout(closeTimer); revealTimer = null;
+        if (!shown) {
+          if (ok === false && message) createToast(safeTextToHtml(message), 'red', 7000);
           return;
         }
-        const checked = f50ShellReply(await hostRunShellWithRoot.call(globalThis,
-          buildF50LeaseFunctions() + '\nf50_lease_status ' + shellQuote(f50TaskTag(op.token)), 6000));
-        const state = String(checked?.content || '');
-        if (checked?.success && /^(F50_LEASE_RELEASED=1|F50_OPERATION_OWNER_CHANGED)$/m.test(state)) {
-          dropped();
-          return;
+        collapsed = false; element.dataset.collapsed = 'false'; get('.mm-op-body').hidden = false;
+        element.dataset.pending = 'false';
+        element.dataset.result = ok === true ? 'done' : ok === false ? 'failed' : 'ended';
+        element.setAttribute('aria-busy', 'false');
+        const safe = report ? report.stage : sanitizeSubscriptionSecrets(message || (ok === true ? '操作已完成' : ok === false ? '操作失败；请查看错误详情' : '操作已结束，结果未确认'));
+        setText(get('.mm-op-phase'), safe); get('.mm-op-phase').title = safe;
+        if (ok === true) { get('.mm-op-fill').style.width = '100%'; get('.mm-op-track').setAttribute('aria-valuenow', '100'); }
+        else get('.mm-op-track').removeAttribute('aria-valuenow');
+        setText(get('.mm-op-count'), ok === true ? '100%' : '');
+        setText(get('button'), '\u00d7');
+        get('button').setAttribute('aria-label', '关闭');
+        tick();
+        if (report) {
+          element.dataset.report = 'install';
+          element.setAttribute('aria-label', '猫猫 TProxy 安装未完成');
+          setText(get('.mm-op-title'), '猫猫 TProxy · 安装未完成');
+          const body = get('.mm-op-phase');
+          body.innerHTML = '<strong></strong><small>失败原因</small><span></span><small>处理办法</small><div></div>';
+          setText(body.querySelector('strong'), report.stage);
+          setText(body.querySelector('span'), report.reason);
+          setText(body.querySelector('div'), report.action);
+          if (report.state) { const state = document.createElement('small'); state.textContent = report.state; body.appendChild(state); }
+          setText(get('.mm-op-count'), report.reference);
+          setText(get('.mm-op-time'), '可截图反馈');
+          get('button').focus();
         }
-        if (!(checked?.success && /^F50_LEASE_OWNED=1$/m.test(state)) || attempt) {
-          throw f50UnknownCompletion(op, result?.content || 'lease_release_unconfirmed');
-        }
-      }
-    } catch (error) {
-      if (op.recovered) return;
-      deviceTaskUncertain = true;
-      op.uncertain = true;
-      if (error?.name !== 'OperationCancelled') f50UnknownCompletion(op, error?.message || error);
-    }
-  };
-  const runShellWithRoot = async (script = '', timeout) => {
-    if (typeof script !== 'string' || script.includes(String.fromCharCode(0))) {
-      return { success: false, content: 'SHELL_INVALID_TEXT: command contains NUL or is not a string' };
-    }
-    // uncertain 阻塞新操作（而非用户主动中止）：deviceTaskUncertain 时 recovery 要么已恢复、要么确认设备任务仍在运行。
-    if (deviceTaskUncertain) {
-      const blocked = operationCancelled();
-      blocked.message = '操作失败：上次任务结果未确认，设备后台任务可能仍在运行；请稍后重试，仍失败时执行“恢复网络”。';
-      throw blocked;
-    }
-    const critical = activeCriticalOperation;
-    if (!critical && !transientShellOperation) {
-      transientShellOperation = { token: { id: `${Date.now()}_${createRandomString(10)}` }, requests: 0 };
-    }
-    const op = critical || transientShellOperation;
-    if (op.token.cancelled || op.closing) throw operationCancelled();
-    op.requests = (op.requests || 0) + 1;
-    if (op.progress) op.progress.request(1);
-    try {
-      const tag = f50TaskTag(op.token);
-      if (!op.leasePromise) {
-        op.leasePromise = (async () => {
-          let result;
-          try {
-            result = f50ShellReply(await hostRunShellWithRoot.call(globalThis,
-              buildF50LeaseFunctions() + '\nf50_lease_acquire ' + shellQuote(tag) + ' browser', 6000));
-          } catch (error) { result = { success: false, content: error?.message || String(error) }; }
-          let text = String(result?.content || '');
-          if (!(result?.success && /^F50_LEASE_ACQUIRED=1$/m.test(text)) && !/^F50_OPERATION_(BUSY|RECOVERY_BUSY|INVALID_OWNER|UNSAFE_PATH)$/m.test(text)) {
-            const checked = await hostRunShellWithRoot.call(globalThis,
-              buildF50LeaseFunctions() + '\nf50_lease_status ' + shellQuote(tag), 6000)
-              .then(f50ShellReply)
-              .catch(error => ({ success: false, content: error?.message || String(error) }));
-            const state = String(checked?.content || '');
-            if (checked?.success && /^F50_LEASE_OWNED=1$/m.test(state)) { result = { success: true }; text = 'F50_LEASE_ACQUIRED=1'; }
-            else if (checked?.success && /^(F50_LEASE_RELEASED=1|F50_OPERATION_OWNER_CHANGED)$/m.test(state)) return { success: false, content: text || state, deviceCompleted: false };
-          }
-          if (result?.success && /^F50_LEASE_ACQUIRED=1$/m.test(text)) { op.leaseOwned = true;
-            op.heartbeat = setInterval(() => {
-              if (op.closing || op.uncertain || op.heartbeatPending) return;
-              op.heartbeatPending = hostRunShellWithRoot.call(globalThis,
-                buildF50LeaseFunctions() + '\nf50_frontend_touch ' + shellQuote(tag) + ' running', 6000)
-                .then(f50ShellReply)
-                .catch(error => ({ success: false, content: error?.message || String(error) }))
-                .then(r => {
-                  if (op.recovered) return;
-                  op.heartbeatError = r?.success && /^F50_FRONTEND_RECORDED=1$/m.test(String(r?.content || ''))
-                    ? '' : String(r?.content || 'frontend_touch_unconfirmed');
-                }).finally(() => { op.heartbeatPending = null; });
-            }, 20000);
-            return true; }
-          if (/^F50_OPERATION_(BUSY|RECOVERY_BUSY|INVALID_OWNER|UNSAFE_PATH)$/m.test(text)) return { ...result, success: false, content: text, deviceCompleted: false };
-          throw f50UnknownCompletion(op, text);
-        })();
-      }
-      const lease = await op.leasePromise;
-      if (lease !== true) return lease;
-      if (op.token.cancelled || op.closing) throw operationCancelled();
-      const request = tag + '.' + (++taskCommandSequence);
-      const base = `if [ -d '${KANO_INSTALL_TOOLBOX_BIN}' ]; then export PATH='${KANO_INSTALL_TOOLBOX_BIN}':"$PATH"; fi\n${op.uninstall ? '' : buildF50GistFence()}\n${script}`;
-      const command = `set +e
-exec 2>&1
-umask 077
-${buildF50LeaseFunctions()}
-if [ -e "$F50_OPERATION_LOCK/cancelled" ] || [ "$(cat "$F50_OPERATION_LOCK/owner" 2>/dev/null)" != ${shellQuote(tag)} ]; then
-  echo F50_TASK_NOT_STARTED=${request}
-  exit 1
-fi
-f50_writer_enter || { echo F50_TASK_NOT_STARTED=${request}; exit 1; }
-if [ -e "$F50_OPERATION_LOCK/cancelled" ] || [ "$(cat "$F50_OPERATION_LOCK/owner" 2>/dev/null)" != ${shellQuote(tag)} ]; then
-  f50_writer_leave
-  echo F50_TASK_NOT_STARTED=${request}
-  exit 1
-fi
-f50_frontend_write ${shellQuote(tag)} running || exit 1
-mkdir -p "$F50_TASK_DIR" && chmod 700 "$F50_TASK_DIR" || exit 1
-env KANO_TPROXY_TASK=${shellQuote(tag)} sh -c ${shellQuote(base)} > "$F50_TASK_DIR/${request}.output" 2>&1 &
-kano_task_pid=$!
-kano_task_start=$(awk '{sub(/^.*\\) /, ""); split($0,s," "); print s[20]}' "/proc/$kano_task_pid/stat" 2>/dev/null)
-case "$kano_task_start" in ''|*[!0-9]*) kano_task_start=0;; esac
-kano_manager_start=$writer_start
-printf 'F50_TASK_V2 %s %s %s %s %s %s running 0\\n' ${shellQuote(tag)} ${shellQuote(request)} "$kano_task_pid" "$kano_task_start" "$$" "$kano_manager_start" > "$F50_TASK_DIR/${request}" || { wait "$kano_task_pid"; exit 1; }
-f50_writer_leave || { wait "$kano_task_pid"; exit 1; }
-wait "$kano_task_pid"
-kano_task_rc=$?
-f50_writer_enter || exit 1
-{ printf 'F50_TASK_V2 %s %s %s %s %s %s finished %s\\n' ${shellQuote(tag)} ${shellQuote(request)} "$kano_task_pid" "$kano_task_start" "$$" "$kano_manager_start" "$kano_task_rc" &&
-  cat "$F50_TASK_DIR/${request}.output"; } > "$F50_TASK_DIR/${request}.receipt" &&
-  mv -f "$F50_TASK_DIR/${request}.receipt" "$F50_TASK_DIR/${request}" || exit 1
-rm -f "$F50_TASK_DIR/${request}.output" || exit 1
-sed '1d' "$F50_TASK_DIR/${request}" || exit 1
-f50_writer_leave || exit 1
-printf '\\nF50_TASK_FINISHED=${request}:%s\\n' "$kano_task_rc"
-exit "$kano_task_rc"`;
-      let result;
-      try { result = f50ShellReply(await hostRunShellWithRoot.call(globalThis, command, timeout)); }
-      catch (error) { result = { success: false, content: error?.message || String(error) }; }
-      let text = String(result?.content || '');
-      if (text.trim() === 'F50_TASK_NOT_STARTED=' + request) {
-        op.token.cancelled = true;
-        throw operationCancelled();
-      }
-      const receiptPattern = new RegExp('(?:^|\\n)F50_TASK_FINISHED=(' + request.replace(/\./g, '\\.') + '):([0-9]+)[ \\t]*(?=\\r?\\n|$)');
-      let tail = text.match(receiptPattern);
-      if ((!tail || tail[1] !== request) && !op.token.cancelled) {
-        const checked = await hostRunShellWithRoot.call(globalThis,
-          buildF50LeaseFunctions() + '\nf50_task_result ' + shellQuote(tag) + ' ' + shellQuote(request), 6000)
-          .then(f50ShellReply)
-          .catch(error => ({ success: false, content: error?.message || String(error) }));
-        const receiptText = String(checked?.content || '');
-        const receiptTail = receiptText.match(receiptPattern);
-        if (receiptTail?.[1] === request) { result = checked; text = receiptText; tail = receiptTail; }
-      }
-      if (!tail || tail[1] !== request) throw f50UnknownCompletion(op, text);
-      if (op.token.cancelled) throw operationCancelled();
-      op.heartbeatError = '';
-      syncCriticalOperationStatus();
-      return { ...result, success: Number(tail[2]) === 0,
-        content: text.slice(0, tail.index), deviceCompleted: true, deviceExitCode: Number(tail[2]) };
-    } finally {
-      op.requests--;
-      if (op.progress) op.progress.request(-1);
-      if (!op.requests) {
-        if (op.drained) { op.drained(); op.drained = null; }
-        if (!critical) {
-          op.closing = true;
-          const alreadyUncertain = op.uncertain;
-          await f50ReleaseLease(op);
-          if (transientShellOperation === op) transientShellOperation = null;
-          if (!alreadyUncertain && op.uncertain) throw operationCancelled();
-        }
-      }
-    }
-  };
-  // 只读查询失败只降级对应项，不进入写任务回执检查或封锁后续操作。
-  const probeShell = async (script = '', timeout) => {
-    const command = `if [ -d '${KANO_INSTALL_TOOLBOX_BIN}' ]; then export PATH='${KANO_INSTALL_TOOLBOX_BIN}':"$PATH"; fi\n${script}`;
-    const result = f50ShellReply(await hostRunShellWithRoot.call(globalThis, command, timeout));
-    if (!result.success) throw new Error(result.content || '无法读取设备状态；请重试');
-    return result;
-  };
-
-
-
-  const shellQuote = (value) =>
-    "'" + String(value).replace(/'/g, "'\\''") + "'";
-
-  const templateFlowMessages = [];
-  let templateFlowTimer = null;
-  let templateFlowWriting = false;
-  const flushTemplateFlowDebug = async () => {
-    templateFlowTimer = null;
-    if (pluginArtifactsRemoved || templateFlowWriting || !templateFlowMessages.length) return;
-    templateFlowWriting = true;
-    const messages = templateFlowMessages.splice(0);
-    try {
-      await runShellWithRoot(`
-        FLOW=${shellQuote(KANO_TEMPLATE_FLOW_DEBUG)}
-        if [ -f "$FLOW" ] && [ "$(wc -c < "$FLOW")" -gt 262144 ]; then
-          tail -c 131072 "$FLOW" > "$FLOW.trim.$$" && mv "$FLOW.trim.$$" "$FLOW"
-        fi
-        printf '%s\\n' ${messages.map(shellQuote).join(' ')} >> "$FLOW"
-      `, 5000);
-    } catch (e) {
-      console.error(e);
-    } finally {
-      templateFlowWriting = false;
-      if (templateFlowMessages.length && templateFlowTimer === null) {
-        templateFlowTimer = setTimeout(flushTemplateFlowDebug, 250);
-      }
-    }
-  };
-  const appendTemplateFlowDebug = (message = '') => {
-    if (pluginArtifactsRemoved || (activeCriticalOperation && activeCriticalOperation.token.cancelled)) return;
-    templateFlowMessages.push(`${new Date().toISOString()} ${sanitizeSubscriptionSecrets(String(message || '')).replace(/[\r\n]+/g, ' ').slice(0, 2000)}`);
-    if (templateFlowMessages.length > 100) templateFlowMessages.shift();
-    if (templateFlowTimer === null && !templateFlowWriting) {
-      templateFlowTimer = setTimeout(flushTemplateFlowDebug, 250);
-    }
-  };
-
-  const runDangerousShellWithRoot = async (script = '', timeout = 20 * 1000, label = 'dangerous') => {
-    appendTemplateFlowDebug(`dangerous_shell ${label}`);
-    return runShellWithRoot(script, timeout);
-  };
-
-  const escapeHtml = (value = '') =>
-    String(value).replace(/[&<>"']/g, (ch) => ({
-      '&': '&amp;',
-      '<': '&lt;',
-      '>': '&gt;',
-      '"': '&quot;',
-      "'": '&#39;',
-    }[ch]));
-
-  const textToHtml = (value = '') => escapeHtml(value).replace(/\n/g, '<br>');
-
-  const maskSubscriptionUrl = (value = '') => {
-    try {
-      const parsed = new URL(String(value || ''));
-      const segments = parsed.pathname.split('/').filter(Boolean);
-      const safePrefix = segments.length > 0 && /^(?:api|link|sub|subscribe|subscription|client|clash|v[1-9])$/i.test(segments[0])
-        ? `/${segments[0]}`
-        : '';
-      const maskedPath = segments.length > 0 ? `${safePrefix}/***` : '/';
-      const maskedQuery = String(parsed.search || '').replace(/^\?/, '').split('&').filter(Boolean).map((item) => {
-        const separator = item.indexOf('=');
-        const key = separator >= 0 ? item.slice(0, separator) : item;
-        return `${key || 'param'}=***`;
-      });
-      return `${parsed.protocol}//${parsed.host}${maskedPath}${maskedQuery.length > 0 ? `?${maskedQuery.join('&')}` : ''}`;
-    } catch {
-      return '';
-    }
-  };
-
-  const sanitizeSubscriptionSecrets = (value = '') => String(value || '')
-    .replace(/https?:\/\/[^\s"'<>)}\]]+/gi, (url) => maskSubscriptionUrl(url) || '[订阅地址已隐藏]')
-    .replace(/\b(?!https?:)[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)}\]]+/gi, '[链接已隐藏]')
-    .replace(/\bbearer\s+[^\s,;"']+/gi, 'Bearer ***')
-    .replace(new RegExp(`(["']?(?:${F50_SENSITIVE_KEYS})["']?\\s*[=:]\\s*)(?:"[^"]*"|'[^']*'|[^\\s,;&}]+)`, 'gi'), '$1***');
-
-  const safeTextToHtml = (value = '') => textToHtml(sanitizeSubscriptionSecrets(value));
-
-  const setText = (el, value = '') => {
-    if (el) el.textContent = String(value || '');
-  };
-
-  const resetChildren = (el) => {
-    if (!el) return;
-    while (el.firstChild) el.removeChild(el.firstChild);
-  };
-
-  const isHttpUrl = (value = '') => {
-    try {
-      const url = new URL(value);
-      return url.protocol == 'http:' || url.protocol == 'https:';
-    } catch {
-      return false;
-    }
-  };
-
-  const isPrivateOrReservedIpv4 = (hostname = '') => {
-    let normalized = String(hostname || '').trim().toLowerCase();
-    if (/^(0x[0-9a-f]+|[0-9]+)$/.test(normalized)) {
-      const numeric = normalized.startsWith('0x') ? parseInt(normalized, 16) : Number(normalized);
-      if (!Number.isSafeInteger(numeric) || numeric < 0 || numeric > 4294967295) return false;
-      normalized = [(numeric >>> 24) & 255, (numeric >>> 16) & 255, (numeric >>> 8) & 255, numeric & 255].join('.');
-    }
-    const parts = normalized.split('.');
-    if (parts.length != 4 || parts.some((part) => !/^\d+$/.test(part) || Number(part) > 255)) return false;
-    const [a, b, c] = parts.map(Number);
-    return a == 0 || a == 10 || a == 127 || a >= 224
-      || (a == 100 && b >= 64 && b <= 127)
-      || (a == 169 && b == 254)
-      || (a == 172 && b >= 16 && b <= 31)
-      || (a == 192 && b == 0 && (c == 0 || c == 2))
-      || (a == 192 && b == 168)
-      || (a == 198 && (b == 18 || b == 19))
-      || (a == 198 && b == 51 && c == 100)
-      || (a == 203 && b == 0 && c == 113);
-  };
-
-  const isPrivateOrReservedIpv6 = (hostname = '') => {
-    let value;
-    try { value = new URL(`http://[${String(hostname).replace(/^\[|\]$/g, '')}]/`).hostname.slice(1, -1); }
-    catch (_) { return true; }
-    const halves = value.split('::');
-    const left = halves[0] ? halves[0].split(':') : [];
-    const right = halves[1] ? halves[1].split(':') : [];
-    const words = (halves.length === 1 ? left : [...left, ...Array(8 - left.length - right.length).fill('0'), ...right]).map(word => parseInt(word, 16));
-    const embeddedIpv4 = offset => [words[offset] >> 8, words[offset] & 255, words[offset + 1] >> 8, words[offset + 1] & 255].join('.');
-    if (words.slice(0, 5).every(word => word === 0) && words[5] === 0xffff) return isPrivateOrReservedIpv4(embeddedIpv4(6));
-    if (words[0] === 0x64 && words[1] === 0xff9b && words.slice(2, 6).every(word => word === 0)) return isPrivateOrReservedIpv4(embeddedIpv4(6));
-    if (words[0] === 0x2002) return isPrivateOrReservedIpv4(embeddedIpv4(1));
-    return words.slice(0, 6).every(word => word === 0)
-      || (words[0] & 0xfe00) === 0xfc00 || (words[0] & 0xffc0) === 0xfe80 || (words[0] & 0xff00) === 0xff00
-      || (words[0] === 0x100 && words.slice(1, 4).every(word => word === 0))
-      || (words[0] === 0x64 && words[1] === 0xff9b && words[2] === 1)
-      || (words[0] === 0x2001 && words[1] === 0xdb8);
-  };
-
-  const validateLocalSubscriptionUrl = (value = '') => {
-    let url;
-    try {
-      url = new URL(String(value || '').trim());
-    } catch {
-      return { ok: false, message: '本地转换的订阅地址无效' };
-    }
-    if (url.protocol != 'http:' && url.protocol != 'https:') {
-      return { ok: false, message: '订阅地址只允许 HTTP 或 HTTPS' };
-    }
-    if (url.username || url.password) {
-      return { ok: false, message: '订阅地址不得在 URL 中携带用户名或密码' };
-    }
-    const hostname = String(url.hostname || '').replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
-    if (!hostname) {
-      return { ok: false, message: '订阅地址缺少主机名' };
-    }
-    if (
-      hostname == 'localhost'
-      || hostname.endsWith('.localhost')
-      || hostname.endsWith('.local')
-      || hostname.endsWith('.lan')
-      || hostname.endsWith('.home.arpa')
-      || isPrivateOrReservedIpv4(hostname)
-      || (hostname.includes(':') && isPrivateOrReservedIpv6(hostname))
-    ) {
-      return { ok: false, message: '本地转换拒绝回环、私网或保留地址' };
-    }
-    return { ok: true, message: '', port: url.port || (url.protocol === 'https:' ? '443' : '80') };
-  };
-
-  const getUploadedPath = (url) => {
-    const normalized = String(url || '').replace(/^\/+/, '');
-    if (!normalized || normalized.includes('..')) {
-      throw new Error('上传路径异常');
-    }
-    return `${F50_FILES_DIR}/${normalized}`;
-  };
-
-  const uploadFileToDevice = async (file) => {
-    const operation = activeCriticalOperation;
-    const formData = new FormData();
-    formData.append('file', file);
-    const response = await fetch(`${KANO_baseURL}/upload_img`, {
-      method: 'POST',
-      headers: common_headers,
-      body: formData,
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const result = await response.json();
-    if (!result || typeof result.url !== 'string' || !result.url.trim()) {
-      throw new Error((result && result.error) || '上传失败');
-    }
-    const uploadedPath = getUploadedPath(result.url);
-    if (operation && operation.token.cancelled) {
-      await hostRunShellWithRoot.call(globalThis, `rm -f ${shellQuote(uploadedPath)}`, 5000);
-      throw operationCancelled();
-    }
-    return uploadedPath;
-  };
-
-  // ===== File and boot helpers =====
-
-  // @f50-section:start config_package_files
-  const configFile = path => ({ path, label: path.split('/').pop() });
-  const configPackageBackupFiles = () => [
-    ...[CLASH_CONFIG, CLASH_TEMPLATE, CLASH_TEMPLATE_BASE, CLASH_SUB_URLS, CLASH_OVERRIDE_JS,
-      CLASH_RULE_OVERRIDE_JSON, CLASH_RULE_OVERRIDE_APPLIED_JSON, CLASH_SUB_RULE_MODE_FILE,
-      CLASH_SUB_USER_AGENT_FILE, CLASH_CONFIG_SOURCE_FILE, CLASH_POLICY_OPTIONS_FILE, CLASH_MAC_BYPASS_FILE].map(configFile),
-    ...[CLASH_DEVICE_BYPASS_FILE, CLASH_IPV6_BYPASS_SUFFIXES_FILE, CLASH_IPV6_SNAT_MAPPINGS_FILE, CLASH_DEVICE_NOTES_FILE,
-      CLASH_DIRECT_DOMAIN_FILE, CLASH_DIRECT_IP_FILE, CLASH_PROXY_DOMAIN_FILE, CLASH_REJECT_DOMAIN_FILE]
-      .map(path => ({ ...configFile(path), optional: true })),
-  ];
-
-  // @f50-section:end config_package_files
-  const editableLocalFiles = () => [
-    CLASH_CONFIG, CLASH_SUB_URLS, CLASH_TEMPLATE, CLASH_TEMPLATE_BASE, CLASH_OVERRIDE_JS,
-    CLASH_RULE_OVERRIDE_JSON, CLASH_RULE_OVERRIDE_APPLIED_JSON, CLASH_SUB_RULE_MODE_FILE,
-    CLASH_POLICY_OPTIONS_FILE, CLASH_CONFIG_SOURCE_FILE,
-  ].map(path => ({ ...configFile(path), allowEmpty: !path.endsWith('.yaml') }));
-
-  const findEditableLocalFile = (path = '') =>
-    editableLocalFiles().find((fileInfo) => fileInfo.path == path) || null;
-
-
-  const gistBootBlockCmd = (snapshot = '') => `awk -v saved=${shellQuote(snapshot)} '
-    function insert( line, rc) {
-      while ((rc = (getline line < saved)) > 0) print line
-      close(saved)
-      if (rc < 0) exit 1
-    }
-    { key=$0; sub(/\\r$/, "", key) }
-    saved != "" && NR == 1 {
-      if (key ~ /^#!/) { print; insert(); next }
-      insert()
-    }
-    key == "# KANO_GIST_SYNC_BEGIN" {
-      if (seen++) { bad=1; exit 1 }
-      inside=1
-      if (saved != "") next
-    }
-    saved == "" && inside { print }
-    key == "# KANO_GIST_SYNC_END" {
-      if (!inside) { bad=1; exit 1 }
-      inside=0
-      next
-    }
-    saved != "" && !inside { print }
-    END {
-      if (inside || bad) exit 1
-      if (saved != "" && NR == 0) insert()
-    }' "$BOOT_SOURCE"`;
-
-  const removeBootLinesCmd = ({ enable = false, removeGist = false, restoreGistFrom = '' } = {}) => `
-        (
-          set -e
-          BOOT_LOCK=/dev/kano_boot_write.lock
-          if ! mkdir "$BOOT_LOCK" 2>/dev/null; then
-            mkdir "$BOOT_LOCK/recover" 2>/dev/null || { echo BOOT_WRITE_BUSY; exit 1; }
-            owner=$(cat "$BOOT_LOCK/pid" 2>/dev/null || true)
-            case "$owner" in
-              ''|*[!0-9]*)
-                sleep 1
-                owner=$(cat "$BOOT_LOCK/pid" 2>/dev/null || true)
-                case "$owner" in ''|*[!0-9]*) ;; *) rmdir "$BOOT_LOCK/recover"; echo BOOT_WRITE_BUSY; exit 1 ;; esac
-                rm -f "$BOOT_LOCK/pid"
-                rmdir "$BOOT_LOCK/recover"; rmdir "$BOOT_LOCK" 2>/dev/null || { echo BOOT_WRITE_BUSY; exit 1; } ;;
-              *)
-                if kill -0 "$owner" 2>/dev/null; then
-                  rmdir "$BOOT_LOCK/recover"
-                  echo BOOT_WRITE_BUSY; exit 1
-                fi
-                rm -f "$BOOT_LOCK/pid"
-                rmdir "$BOOT_LOCK/recover"
-                rmdir "$BOOT_LOCK" || exit 1
-                ;;
-            esac
-            mkdir "$BOOT_LOCK" 2>/dev/null || { echo BOOT_WRITE_BUSY; exit 1; }
-          fi
-          printf '%s\\n' "$$" > "$BOOT_LOCK/pid" || exit 1
-          BOOT_TMP=${shellQuote(`${BOOT_FILE}.kano`)}.$$
-          trap 'rm -f "$BOOT_TMP" "$BOOT_LOCK/pid"; rmdir "$BOOT_LOCK"' EXIT
-          trap 'exit 1' HUP INT TERM
-          BOOT_SOURCE=${shellQuote(BOOT_FILE)}
-          ${restoreGistFrom ? '[ ! -L "$BOOT_SOURCE" ] || exit 1\n          ' : ''}[ -f "$BOOT_SOURCE" ] || BOOT_SOURCE=/dev/null
-          ${restoreGistFrom ? `${gistBootBlockCmd(restoreGistFrom)} > "$BOOT_TMP" || exit 1
-          if cmp -s "$BOOT_SOURCE" "$BOOT_TMP"; then exit 0; fi` : `awk \
-            -v remove_gist=${removeGist ? 1 : 0} \
-            -v async=${shellQuote(BOOT_ASYNC_LINE)} \
-            -v cleanup=${shellQuote(BOOT_CLEANUP_LINE)} \
-            -v runtime=${shellQuote(LEGACY_BOOT_SERVICE_LINE)} \
-            -v service=${shellQuote(BOOT_SERVICE_LINE)} \
-            -v legacy_wrapper=${shellQuote(LEGACY_BOOT_FIX_WRAPPER_LINE)} \
-            -v legacy_inotify=${shellQuote(LEGACY_BOOT_INOTIFY_LINE)} \
-            -v inotify=${shellQuote(BOOT_INOTIFY_LINE)} \
-            -v legacy_policy=${shellQuote(LEGACY_BOOT_POLICY_TOOLS_LINE)} \
-            -v policy=${shellQuote(BOOT_POLICY_TOOLS_LINE)} \
-            -v mac=${shellQuote(LEGACY_BOOT_MAC_BYPASS_LINE)} \
-            '{ sub(/\\r$/, ""); line=$0; gsub(/^[ \t]+|[ \t]+$/, "", line);
-               if(remove_gist && line == "# KANO_GIST_SYNC_BEGIN") { if(gist) exit 1; gist=1; next }
-               if(remove_gist && line == "# KANO_GIST_SYNC_END") { if(!gist) exit 1; gist=0; next }
-               if(remove_gist && gist) next;
-               if(line != "/data/clash/Scripts/Clash.Service start" && line != async && line != cleanup && line != runtime && line != service && line != legacy_wrapper && line != legacy_inotify && line != inotify && line != legacy_policy && line != policy && line != mac) print }
-             END { if(remove_gist && gist) exit 1 }' \
-           "$BOOT_SOURCE" > "$BOOT_TMP" || exit 1`}
-          ${enable ? `printf '%s\\n' ${shellQuote(BOOT_ASYNC_LINE)} >> "$BOOT_TMP" || exit 1` : ''}
-          sh -n "$BOOT_TMP" || exit 1
-          mv "$BOOT_TMP" ${shellQuote(BOOT_FILE)} || exit 1
-        ) || exit $?
-        `;
-
-  // 策略脚本仍保留为高级功能，但不再成为基础开机自启的必需项。
-
-
-  const syncSafePolicyFilesCmd = () => `
-        mkdir -p ${shellQuote(CLASH_POLICY_DIR)} ${shellQuote(CLASH_SAFE_POLICY_DIR)} || exit 1
-        sync_policy_file() {
-          src="$1"; dst="$2"; staged="$dst.kano_sync.$$"
-          [ ! -L "$src" ] && [ ! -L "$dst" ] || return 1
-          [ -f "$src" ] || printf '# empty\\n' > "$src" || return 1
-          if ! cp "$src" "$staged" || ! chmod 600 "$staged" || ! mv -f "$staged" "$dst"; then
-            rm -f "$staged"; echo F50_ERROR=policy_copy_failed; return 1
-          fi
-          chmod 600 "$src" || return 1
-        }
-        sync_policy_file ${shellQuote(CLASH_REJECT_DOMAIN_FILE)} ${shellQuote(CLASH_SAFE_REJECT_DOMAIN_FILE)} || exit 1
-        sync_policy_file ${shellQuote(CLASH_DIRECT_DOMAIN_FILE)} ${shellQuote(CLASH_SAFE_DIRECT_DOMAIN_FILE)} || exit 1
-        sync_policy_file ${shellQuote(CLASH_DIRECT_IP_FILE)} ${shellQuote(CLASH_SAFE_DIRECT_IP_FILE)} || exit 1
-        sync_policy_file ${shellQuote(CLASH_PROXY_DOMAIN_FILE)} ${shellQuote(CLASH_SAFE_PROXY_DOMAIN_FILE)} || exit 1
-        `;
-
-
-  const prepareYqRuntimeCmd = () => `
-        KANO_YQ_RUNTIME=/data/kano_yq_runtime
-        KANO_YQ_TMP="$KANO_YQ_RUNTIME/tmp"
-        KANO_YQ_HOME="$KANO_YQ_RUNTIME/home"
-        mkdir -p "$KANO_YQ_TMP" "$KANO_YQ_HOME" || {
-          echo "YQ_RUNTIME_PREPARE_FAILED: cannot create $KANO_YQ_RUNTIME"
-          exit 1
-        }
-        chmod 700 "$KANO_YQ_RUNTIME" "$KANO_YQ_TMP" "$KANO_YQ_HOME" 2>/dev/null || true
-        export TMPDIR="$KANO_YQ_TMP"
-        export TMP="$KANO_YQ_TMP"
-        export TEMP="$KANO_YQ_TMP"
-        export HOME="$KANO_YQ_HOME"
-        export XDG_CONFIG_HOME="$KANO_YQ_HOME"
-        `;
-
-  const pruneKanoBackupsCmd = (keep = 8) => `
-        prune_kano_backup_series() {
-          base="$1"
-          max_keep="$2"
-          count=0
-          ls -1t "\${base}".before_* 2>/dev/null | while IFS= read -r stale; do
-            case "$stale" in *.source|*.source.absent) continue ;; esac
-            count=$((count + 1))
-            [ "$count" -le "$max_keep" ] || rm -f "$stale" "$stale.source" "$stale.source.absent" 2>/dev/null || true
-          done
-        }
-        prune_kano_backup_series ${shellQuote(CLASH_CONFIG)} ${shellQuote(String(keep))}
-        prune_kano_backup_series ${shellQuote(CLASH_TEMPLATE)} ${shellQuote(String(keep))}
-        prune_kano_backup_series ${shellQuote(CLASH_TEMPLATE_BASE)} ${shellQuote(String(keep))}
-        `;
-
-  const addBootLinesCmd = () => `
-        [ -x ${shellQuote(CLASH_SERVICE)} ] && grep -qxF ${shellQuote(`# KANO_SERVICE_WRAPPER_VERSION=${CLASH_SERVICE_WRAPPER_VERSION}`)} ${shellQuote(CLASH_SERVICE)} || exit 1
-        ${removeBootLinesCmd({ enable: true })}
-        `;
-
-  const parseKeyValueOutput = (content = '') => {
-    const values = {};
-    String(content || '').split(/\r?\n/).forEach((line) => {
-      const separator = line.indexOf('=');
-      if (separator <= 0) return;
-      values[line.slice(0, separator).trim()] = line.slice(separator + 1).trim();
-    });
-    return values;
-  };
-
-
-  const ensureServiceWrapper = async () => { const ok=await ensureCompatBackend(); return {success:ok,content:ok?'F50_CONTROLLER='+F50_COMPAT_VERSION:'F50_BACKEND_REQUIRED'}; };
-
-  const parseRuntimePreflightResult = (result = {}) => {
-    const values = parseKeyValueOutput(result.content || '');
-    const state = ['not_installed', 'damaged', 'installed_stopped', 'running_api_unavailable', 'healthy']
-      .includes(values.PREFLIGHT_STATE)
-      ? values.PREFLIGHT_STATE
-      : 'damaged';
-    return {
-      state,
-      corePid: values.CORE_PID || '',
-      message: values.MESSAGE || '',
+        if (ok !== false) closeTimer = setTimeout(() => progress.dispose(), 1600);
+      },
+      dispose() { disposed = true; clearInterval(timer); clearTimeout(revealTimer); clearTimeout(closeTimer); element.remove(); },
     };
-  };
-
-  const classifyMihomoApiError = ({ corePid = '', curlStatus = 0, statusCode = 0, responseText = '' } = {}) => {
-    if (!String(corePid || '').trim()) return { errorType: 'core_not_running', message: '核心未运行' };
-    if (statusCode == 401 || statusCode == 403) return { errorType: 'auth_failed', message: `控制 API 鉴权失败（HTTP ${statusCode}）` };
-    if (Number(curlStatus) == 7) return { errorType: 'connection_refused', message: '控制 API 拒绝连接' };
-    if (Number(curlStatus) == 28) return { errorType: 'timeout', message: '控制 API 连接超时' };
-    if (statusCode >= 400) return { errorType: 'http_error', message: `控制 API 返回 HTTP ${statusCode}` };
-    const lower = String(responseText || '').toLowerCase();
-    if (lower.includes('connection refused')) return { errorType: 'connection_refused', message: '控制 API 拒绝连接' };
-    if (lower.includes('timed out') || lower.includes('timeout')) return { errorType: 'timeout', message: '控制 API 连接超时' };
-    return { errorType: 'unavailable', message: '控制 API 不可用' };
-  };
-
-  const deriveRuntimeState = (preflight = {}, apiResult = null) => {
-    if (preflight.state == 'not_installed' || preflight.state == 'damaged') return preflight.state;
-    if (!preflight.corePid) return 'installed_stopped';
-    return apiResult && apiResult.success ? 'healthy' : 'running_api_unavailable';
-  };
-
-  const runtimePreflight = async ({ freshController = true, run = runShellWithRoot } = {}) => {
-    // Basic preflight must stay non-invasive. In particular, never run `Clash.Core -t`
-    // from page/status refresh: on some F50 builds a slow config-test process can outlive
-    // the UFI root-shell request and then be mistaken for the real proxy core.
-    const shellResult = await run(`
-      set +e
-      SERVICE=${shellQuote(CLASH_SERVICE)}
-      CORE=${shellQuote(CLASH_CORE)}
-      CONFIG=${shellQuote(CLASH_CONFIG)}
-      [ -e "$SERVICE" ] || {
-        echo "PREFLIGHT_STATE=not_installed"
-        echo "CORE_PID="
-        echo "MESSAGE=未找到 Clash.Service"
-        exit 0
+    get('button').onclick = () => {
+      if (terminal) progress.dispose();
+      else {
+        collapsed = !collapsed;
+        element.dataset.collapsed = String(collapsed);
+        get('.mm-op-body').hidden = collapsed;
+        setText(get('button'), collapsed ? '+' : '\u2212');
+        get('button').setAttribute('aria-label', collapsed ? '展开' : '收起');
       }
-      if [ ! -x "$CORE" ] || [ ! -s "$CONFIG" ]; then
-        echo "PREFLIGHT_STATE=damaged"
-        echo "CORE_PID="
-        echo "MESSAGE=Core 缺失或无执行权限，或配置文件缺失"
-        exit 0
-      fi
-
-      ${buildOwnedCoreFunctions()}
-      pid="$(find_runtime_pid)"
-      state=installed_stopped
-      [ -z "$pid" ] || state=running_api_unavailable
-      echo "PREFLIGHT_STATE=$state"
-      echo "CORE_PID=$pid"
-      echo "MESSAGE=基础文件已就绪；未执行配置有效性测试"
-      exit 0
-    `, 15 * 1000);
-    const preflight = parseRuntimePreflightResult(shellResult);
-    if (preflight.state != 'running_api_unavailable') return preflight;
-    const controllerInfo = await buildControllerInfo({ fresh: freshController });
-    const api = await callMihomoApi('/version', 'GET', null, controllerInfo, 3, { corePid: preflight.corePid });
-    return { ...preflight, state: deriveRuntimeState(preflight, api), api };
-  };
-
-  const parseBootIntegrationResult = (result = {}) => {
-    const values = parseKeyValueOutput(result.content || '');
-    const state = ['disabled', 'direct', 'managed', 'manager_damaged', 'incomplete'].includes(values.BOOT_STATE)
-      ? values.BOOT_STATE
-      : 'disabled';
-    return {
-      state,
-      enabled: state != 'disabled',
-      managerVersion: values.MANAGER_VERSION || '',
-      formatCurrent: values.BOOT_FORMAT_CURRENT == '1',
-      message: values.BOOT_MESSAGE || '',
-      content: String(result.content || ''),
     };
-  };
+    element.dataset.pending = 'true';
+    setText(get('.mm-op-phase'), '处理中…');
+    operationProgress = progress;
+    return progress;
+  }
 
-  const inspectBootIntegration = async (run = runShellWithRoot) => {
-    const result = await run(`
-      BOOT=${shellQuote(BOOT_FILE)}
-      if [ ! -f "$BOOT" ]; then
-        echo "BOOT_STATE=disabled"
-        echo "BOOT_MESSAGE=猫猫未写入开机启动命令"
-        exit 0
-      fi
-      if grep -qxF ${shellQuote(BOOT_ASYNC_LINE)} "$BOOT"; then
-        if sh -n "$BOOT" && [ -x ${shellQuote(CLASH_SERVICE)} ] &&
-            grep -qxF ${shellQuote(`# KANO_SERVICE_WRAPPER_VERSION=${CLASH_SERVICE_WRAPPER_VERSION}`)} ${shellQuote(CLASH_SERVICE)} &&
-            sh -n ${shellQuote(CLASH_SERVICE)} && [ -x ${shellQuote(CLASH_POLICY_SCRIPT)} ] &&
-            [ -r ${shellQuote(`${CLASH_DIR}/Scripts/Clash.Inotify`)} ]; then
-          echo "BOOT_STATE=direct"
-          echo "BOOT_FORMAT_CURRENT=1"
-          echo "BOOT_MESSAGE=原生后台自启；启动结果见日志 kano_policy_boot.log"
-        else
-          echo "BOOT_STATE=incomplete"
-          echo "BOOT_MESSAGE=自启组件缺失或脚本校验失败，请修复"
-        fi
-        exit 0
-      fi
-      if grep -qxF ${shellQuote(BOOT_SERVICE_LINE)} "$BOOT"; then
-        if ! grep -qxF ${shellQuote(BOOT_POLICY_TOOLS_LINE)} "$BOOT" ||
-            ! { grep -qxF ${shellQuote(BOOT_INOTIFY_LINE)} "$BOOT" || grep -qxF ${shellQuote(LEGACY_BOOT_INOTIFY_LINE)} "$BOOT"; }; then
-          echo "BOOT_STATE=incomplete"
-          echo "BOOT_MESSAGE=旧版自启项不完整，请修复"
-          exit 0
-        fi
-        echo "BOOT_STATE=direct"
-        echo "BOOT_MESSAGE=UFI 原生开机启动（Clash.Service start）"
-        exit 0
-      fi
-      if grep -qxF ${shellQuote(LEGACY_BOOT_SERVICE_LINE)} "$BOOT" || grep -qxF ${shellQuote(LEGACY_BOOT_FIX_WRAPPER_LINE)} "$BOOT"; then
-        echo "BOOT_STATE=managed"
-        echo "BOOT_MESSAGE=检测到旧版接管式自启；下次重新开启自启时会自动恢复为 UFI 原生方式"
-        exit 0
-      fi
-      echo "BOOT_STATE=disabled"
-      echo "BOOT_MESSAGE=猫猫未写入开机启动命令"
-    `, 10 * 1000);
-    if (!result.success || !/(^|\n)BOOT_STATE=/.test(String(result.content || ''))) {
-      throw new Error('无法读取开机自启状态；请重试');
-    }
-    return parseBootIntegrationResult(result);
-  };
-
-
-  // @f50-section:start download_archive
-  const downloadCoreArchive = async () => {
-    // Keep the device download independent of the host request window.
-    const sources = [CLASH_PACKAGE_PRIMARY_URL, CLASH_PACKAGE_URL, CLASH_PACKAGE_REPO_URL].filter(Boolean);
-    const errors = [];
-    for (const packageUrl of sources) {
-      const mirror = sources.indexOf(packageUrl) + 1;
-      const part = DOWNLOAD_ZIP + '.new.mirror' + mirror;
-      const stage = '下载并校验组件包：来源 ' + mirror + '/' + sources.length;
-      operationStage(stage);
-      const result = await runShellWithRoot(`
-        set +e
-        ZIP=${shellQuote(DOWNLOAD_ZIP)}
-        LOG=${shellQuote(DOWNLOAD_LOG)}
-        ${getCurlBinCmd()}
-        command -v unzip >/dev/null 2>&1 || { echo "ARCHIVE_VERIFY_FAILED=unzip_missing"; exit 1; }
-        ${dataSpaceGuardCmd('echo "ARCHIVE_SPACE_LOW=$kano_data_avail_kb"; exit 1')}
-        printf 'TRY_PACKAGE_URL=%s\\n' ${shellQuote(packageUrl)} > "$LOG" || exit 1
-        (
-        umask 077
-        NEW=${shellQuote(part)}
-        url=${shellQuote(packageUrl)}
-        trap 'worker_rc=$?; rm -f "$NEW.headers"; if [ "$worker_rc" -ne 0 ]; then echo "ARCHIVE_WORKER_FAILED=$worker_rc"; fi' EXIT
-        trap '' HUP
-        # 只续传同源且有校验标识的文件。重定向时只读取最终响应头。
-        for attempt in 1 2 3 4; do
-          set --
-          if [ -s "$NEW" ] && [ "$(sed -n '1p' "$NEW.resume" 2>/dev/null)" = "$url" ]; then
-            validator=$(sed -n '2p' "$NEW.resume")
-            [ -z "$validator" ] || set -- -C - -H "If-Range: $validator"
-          fi
-          if [ "$#" = 0 ]; then rm -f "$NEW" "$NEW.resume" || exit 1; fi
-          echo "ARCHIVE_ATTEMPT=$attempt"
-          "$CURL_BIN" -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 90 --retry 0 \
-            -D "$NEW.headers" "$@" "$url" -o "$NEW"
-          download_rc=$?
-          if [ "$download_rc" = 0 ]; then
-            if [ -s "$NEW" ] && unzip -t "$NEW" >/dev/null 2>&1; then break; fi
-            rm -f "$NEW" "$NEW.resume"
-            [ "$#" != 0 ] && [ "$attempt" != 4 ] && continue
-            echo ARCHIVE_VERIFY_FAILED=zip; exit 1
-          fi
-          echo "ARCHIVE_DOWNLOAD_FAILED=$download_rc"
-          case "$download_rc" in
-            33|36) rm -f "$NEW" "$NEW.resume" ;;
-            22) status=$(awk '/^HTTP\\//{code=$2} END{print code}' "$NEW.headers")
-                case "$status" in
-                  416) [ "$#" != 0 ] || exit 1; rm -f "$NEW" "$NEW.resume" ;;
-                  408|429|5??) : ;;
-                  *) exit 1 ;;
-                esac ;;
-            5|6|7|16|18|28|35|52|55|56|92)
-              if [ -s "$NEW" ] && [ "$#" = 0 ]; then
-                validator=$(tr -d '\\r' < "$NEW.headers" | awk '
-                  /^HTTP\\// {etag=modified=""}
-                  tolower($1)=="etag:" && $2~/^".*"$/ {etag=$2}
-                  tolower($1)=="last-modified:" {sub(/^[^ ]+ +/,"");modified=$0}
-                  END {print etag!=""?etag:modified}')
-                if [ -n "$validator" ]; then printf '%s\\n%s\\n' "$url" "$validator" > "$NEW.resume"
-                else rm -f "$NEW"; fi
-              fi ;;
-            *) exit 1 ;;
-          esac
-          [ "$attempt" != 4 ] || exit 1
-          sleep $((attempt * 4))
-        done
-        size=$(wc -c < "$NEW") || exit 1
-        # v7.3.4 FINAL: do not reject an otherwise valid ZIP by exact internal path names here.
-        # Package-root/component discovery happens after extraction, where nested/case-varied layouts can be normalized.
-        mv -f "$NEW" "$ZIP" || exit 1
-        # source 文件仅供人工排查（无程序读取方）；写失败不应作废已下载并通过校验的包。
-        printf '%s\n' ${shellQuote(packageUrl)} > ${shellQuote(DOWNLOAD_SOURCE_FILE)} || true
-        chmod 600 ${shellQuote(DOWNLOAD_SOURCE_FILE)} 2>/dev/null || true
-        printf 'ARCHIVE_SOURCE=%s\\n' ${shellQuote(packageUrl)}
-        echo "ARCHIVE_BYTES=$size"
-        rm -f "$NEW.headers" "$NEW.resume" 2>/dev/null || true
-        trap - EXIT
-        echo "ARCHIVE_READY=downloaded"
-        ) >>"$LOG" 2>&1 < /dev/null &
-        echo "ARCHIVE_DOWNLOAD_STARTED=1"
-      `, 10 * 1000);
-      let content = String(result.content || '');
-      if (result.deviceCompleted === false) return { ok: false, stage: 'lease', source: '', message: content, content };
-      if (result.success && /^ARCHIVE_DOWNLOAD_STARTED=1$/m.test(content)) {
-        let deadline = Date.now() + 900000, lastBytes = 0;
-        let finished = false;
-        while (Date.now() < deadline) {
-          if (activeCriticalOperation?.token.cancelled) throw operationCancelled();
-          const log = await hostRunShellWithRoot.call(globalThis, 'tail -n 100 ' + shellQuote(DOWNLOAD_LOG) +
-            ' || exit 1; part=' + shellQuote(part) + '; if [ -f "$part" ]; then echo "ARCHIVE_PROGRESS=$(wc -c < "$part")"; fi', 5000)
-            .then(f50ShellReply).catch(error => ({ success: false, content: error?.message || String(error) }));
-          content = String(log.content || '');
-          if (log.success && /^ARCHIVE_READY=downloaded$/m.test(content)) {
-            return { ok: true, stage: 'ready', source: packageUrl, message: '', content };
-          }
-          if (log.success && /^ARCHIVE_WORKER_FAILED=/m.test(content)) { finished = true; break; }
-          const bytes = Number(content.match(/^ARCHIVE_PROGRESS=\s*(\d+)$/m)?.[1] || 0);
-          if (log.success && bytes && bytes !== lastBytes) {
-            lastBytes = bytes;
-            deadline = Date.now() + 900000;
-            operationStage(stage + '，已下载 ' + (bytes / 1048576).toFixed(1) + ' MB');
-          }
-          // 64MB 级下载每秒轮询只增加 root 往返；2.5 秒粒度足够及时看到完成或失败。
-          await new Promise(resolve => setTimeout(resolve, 2500));
-        }
-        // An unconfirmed worker must retain its lease and block installation.
-        if (!finished) throw f50UnknownCompletion(activeCriticalOperation, content);
-      }
-      errors.push(`[${packageUrl}]\n${content || 'download failed'}`);
-    }
-    const content = errors.join('\n---\n');
-    return {
-      ok: false,
-      stage: /ARCHIVE_DOWNLOAD_FAILED/.test(content) ? 'download' : 'archive_verify',
-      source: '',
-      message: '所有组件包下载源均下载或校验失败',
-      content,
-    };
-  };
-
-
-
-
-  // @f50-section:end download_archive
-  const setButtonBusy = (button, busy, busyText = '') => {
-    if (!button) return;
-    if (busy) {
-      if (button.dataset.kanoBusy !== '1') {
-        button.dataset.rawText = button.textContent || '';
-        button.dataset.rawDisabled = button.disabled ? '1' : '0';
-      }
-      button.dataset.kanoBusy = '1';
-      button.disabled = true;
-      if (busyText) button.textContent = busyText;
-    } else if (button.dataset.kanoBusy === '1') {
-      button.disabled = button.dataset.rawDisabled === '1';
-      button.textContent = button.dataset.rawText;
-      delete button.dataset.rawText;
-      delete button.dataset.rawDisabled;
-      delete button.dataset.kanoBusy;
-    }
-  };
-
-  let activeCriticalOperation = null;
-  let refreshSubscriptionAfterRestore = null;
-  const syncCriticalOperationStatus = () => {
-    const statusEl = document.querySelector('#mm_task_status');
-    if (!statusEl) return;
-    const label = activeCriticalOperation && activeCriticalOperation.label
-      ? activeCriticalOperation.label
-      : '';
-    statusEl.dataset.state = deviceTaskUncertain ? 'failed' : label ? 'running' : 'idle';
-    statusEl.textContent = deviceTaskUncertain ? '任务：失败' : label ? `任务：${label}` : '任务：空闲';
-  };
-  const acquireCriticalOperation = (label = '关键操作', token = null, allowUninstallRecovery = false, allowInstallRecovery = false) => {
-    if ((deviceTaskUncertain && !allowUninstallRecovery && !allowInstallRecovery) || transientShellOperation) {
-      createToast(deviceTaskUncertain ? '上次操作失败；请先执行“恢复网络”后重试' : '设备读取尚未结束；请稍后重试', 'yellow');
-      return null;
-    }
-    if (recoveryInProgress) {
-      createToast('网络恢复正在执行，请等待完成', 'yellow');
-      return null;
-    }
-    if (activeCriticalOperation) {
-      if (token && activeCriticalOperation.token === token) return token;
-      createToast(`“${escapeHtml(activeCriticalOperation.label)}”正在执行；请等待完成后再试。`, 'yellow', 5000);
-      return null;
-    }
-    const operationToken = token || { id: `${Date.now()}_${createRandomString(6)}` };
-    activeCriticalOperation = { label: String(label || '关键操作'), token: operationToken, progress: createOperationProgress(label), uninstall: allowUninstallRecovery };
-    invalidateStatusSnapshot();
-    syncCriticalOperationStatus();
-    return operationToken;
-  };
-
-  const releaseCriticalOperation = async (token) => {
+  function operationStage(label, completed = null, total = null) {
     const op = activeCriticalOperation;
-    if (!op || op.token !== token) return;
-    op.closing = true;
-    if (op.requests) await new Promise(resolve => { op.drained = resolve; });
-    await f50ReleaseLease(op);
-    if (activeCriticalOperation === op) {
-      if (op.progress && !token.cancelled) {
-        const final = op.finalResult || { ok: null, detail: '' };
-        op.progress.finish(final.ok, final.detail);
-        if (final.ok !== false && op.finalToast) createToast(...op.finalToast);
+    if (op && !op.token.cancelled && op.progress) op.progress.stage(label, completed, total);
+  }
+  function operationFinish(ok, detail = '') {
+    const op = activeCriticalOperation;
+    if (op && !op.token.cancelled && op.progress) {
+      // 保留内部详情，但后续失败仍须覆盖成功。
+      if (op.finalResult && (op.finalResult.ok === false || ok !== false)) return;
+      op.finalResult = { ok, detail };
+    }
+  }
+  function operationCancelled() {
+    const error = new Error('已被“恢复网络”中止，不再继续安装或重启');
+    error.name = 'OperationCancelled';
+    return error;
+  }
+  function invalidateStatusSnapshot() {
+    statusSnapshotGeneration++;
+    statusSnapshotCache = null;
+    statusSnapshotPromise = null;
+    zashboardPanelUrl = '';
+    panelLoadPromise = null;
+  }
+
+  // One read-only device request supplies the status widgets and controller metadata.
+
+
+  function buildStatusSnapshotCommand() {
+  return `set +e
+if [ -r ${CLASH_SERVICE} ]; then
+  if command -v timeout >/dev/null 2>&1; then snapshot=$(timeout 6 sh ${CLASH_SERVICE} snapshot 2>&1)
+  else snapshot=$(sh ${CLASH_SERVICE} snapshot 2>&1); fi
+  rc=$?
+  if [ "$rc" = 0 ] && printf '%s\\n' "$snapshot" | grep -q '^F50_SNAPSHOT='; then
+    printf '%s\\nF50_SNAPSHOT_RC=%s\\n' "$snapshot" "$rc"
+    exit 0
+  fi
+  printf 'F50_SNAPSHOT_BACKEND_RC=%s\\n' "$rc"
+fi
+${buildOwnedCoreFunctions()}
+printf 'F50_SNAPSHOT_FALLBACK=1\\nF50_CORE_PID=%s\\n' "$(find_runtime_pid)"
+if [ -d ${CLASH_DIR} ]; then echo F50_INSTALL_STATE=damaged; else echo F50_INSTALL_STATE=missing; fi
+exit 0`;
+}
+  async function readStatusSnapshot({fresh=false, generationRetries=0} = {}) {
+    if (!fresh && statusSnapshotCache && statusSnapshotCache.expires > Date.now()) return statusSnapshotCache.value;
+    if (statusSnapshotPromise) return statusSnapshotPromise;
+    const generation = statusSnapshotGeneration;
+    const pending = (async () => {
+      // Read probes are not cancellable workers of an install/recovery operation.
+      const r = await hostRunShellWithRoot.call(globalThis, buildStatusSnapshotCommand(), 8000);
+      const text = String(r?.content || '');
+      const line = text.split(/\r?\n/).find(s => s.startsWith('F50_SNAPSHOT='));
+      let value;
+      if (line) {
+        value = JSON.parse(line.slice('F50_SNAPSHOT='.length));
+        if (typeof value.corePid !== 'string' || typeof value.apiOk !== 'boolean') throw new Error('Invalid runtime snapshot');
+      } else if (r?.success && text.includes('F50_SNAPSHOT_FALLBACK=1')) {
+        const fields = parseKeyValueOutput(text);
+        value = {corePid: fields.F50_CORE_PID || '', apiOk: false, processReadStatus: 'ok',
+          configReadStatus: fields.F50_INSTALL_STATE === 'missing' ? 'missing' : 'unavailable',
+          installState: fields.F50_INSTALL_STATE, trafficMode: 'unknown',
+          configError: '运行组件缺失', apiError: '无法读取面板连接配置'};
+      } else {
+        throw new Error(f50Error(text));
       }
-      activeCriticalOperation = null;
-      invalidateStatusSnapshot();
-      syncCriticalOperationStatus();
-    }
-  };
-
-  const runCriticalOperation = async (label, action, token = null, allowInstallRecovery = false) => {
-    const reentrant = !!(token && activeCriticalOperation && activeCriticalOperation.token === token);
-    const operationToken = acquireCriticalOperation(label, token, false, allowInstallRecovery);
-    if (!operationToken) return false;
-    const ownsLock = !reentrant;
-    let result = false;
-    try {
-      result = await action(operationToken);
-      if (ownsLock) operationFinish(typeof result === 'boolean' ? result : null);
-    } catch (error) {
-      if (ownsLock) operationFinish(false, sanitizeSubscriptionSecrets(error.message || String(error)));
-      if (error.name !== 'OperationCancelled') throw error;
-      result = false;
-    } finally {
-      if (ownsLock) await releaseCriticalOperation(operationToken);
-    }
-    return operationToken.cancelled ? false : result;
-  };
-
-  const runCriticalButtonOperation = async (label, button, busyText, action) => {
-    const token = acquireCriticalOperation(label);
-    if (!token) return;
-    let result;
-    try {
-      setButtonBusy(button, true, busyText);
-      result = await action();
-    } finally {
-      try { setButtonBusy(button, false); }
-      finally { await releaseCriticalOperation(token); }
-    }
-    return token.cancelled ? false : result;
-  };
-
-  let advancedAccessCache = null;
-  let advancedAccessCacheExpiresAt = 0;
-  let advancedAccessLoadPromise = null;
-
-  const checkAdvanceFunc = async ({ fresh = false } = {}) => {
-    const now = Date.now();
-    if (!fresh && advancedAccessCache !== null && advancedAccessCacheExpiresAt > now) {
-      return advancedAccessCache;
-    }
-    if (!fresh && advancedAccessLoadPromise) return advancedAccessLoadPromise;
-    const loadPromise = (async () => {
-      try {
-        const res = await hostRunShellWithRoot.call(globalThis, 'whoami', 5000);
-        return !!(res.success && String(res.content || '').includes('root'));
-      } catch (e) {
-        console.error(e);
-        return false;
-      }
+      return value;
     })();
-    if (!fresh) advancedAccessLoadPromise = loadPromise;
+    statusSnapshotPromise = pending;
     try {
-      const allowed = await loadPromise;
-      advancedAccessCache = allowed;
-      advancedAccessCacheExpiresAt = Date.now() + (allowed
-        ? ADVANCED_ACCESS_CACHE_TTL
-        : ADVANCED_ACCESS_FAILURE_CACHE_TTL);
-      return allowed;
-    } finally {
-      if (advancedAccessLoadPromise == loadPromise) advancedAccessLoadPromise = null;
-    }
-  };
-
-  // ===== Subscription helpers =====
-
-  const ensureAdvanced = async () => {
-    if (await checkAdvanceFunc()) return true;
-    createToast('未开启高级功能；无法执行此操作', 'red');
-    return false;
-  };
-
-  let currentProviderUserAgent = KANO_PROVIDER_USER_AGENT;
-  let providerUserAgentLoaded = false;
-
-  const normalizeProviderUserAgent = (value = '') => {
-    const normalized = String(value || '').trim();
-    if (!normalized) return '';
-    if (/[\x00-\x1f\x7f]/.test(normalized)) throw new Error('User-Agent 不能包含控制字符');
-    if (normalized.length > 512) throw new Error('User-Agent 不能超过 512 个字符');
-    return normalized;
-  };
-
-  const parseStoredProviderUserAgent = (value = '') => {
-    let normalized = String(value || '').replace(/\r/g, '').split('\n')[0].trim();
-    const legacyMatch = normalized.match(/^KANO_SUB_USER_AGENT\s*=\s*(.*)$/);
-    if (legacyMatch) normalized = legacyMatch[1].trim();
-    if (
-      normalized.length >= 2 &&
-      ((normalized.startsWith("'") && normalized.endsWith("'")) ||
-        (normalized.startsWith('"') && normalized.endsWith('"')))
-    ) {
-      normalized = normalized.slice(1, -1).trim();
-    }
-    return normalizeProviderUserAgent(normalized);
-  };
-
-  const loadProviderUserAgent = async ({ fresh = false } = {}) => {
-    if (!fresh && providerUserAgentLoaded) return currentProviderUserAgent;
-    const res = await hostRunShellWithRoot.call(globalThis, `
-        if [ -f ${shellQuote(CLASH_SUB_USER_AGENT_FILE)} ]; then
-          sed -n '1p' ${shellQuote(CLASH_SUB_USER_AGENT_FILE)}
-        fi
-        `, 10 * 1000).then(f50ShellReply);
-    if (!res.success) throw new Error('读取订阅 User-Agent 失败，未继续更新');
-    try {
-      currentProviderUserAgent =
-        parseStoredProviderUserAgent(res.content || '') ||
-        KANO_PROVIDER_USER_AGENT;
-    } catch {
-      currentProviderUserAgent = KANO_PROVIDER_USER_AGENT;
-    }
-    providerUserAgentLoaded = true;
-    return currentProviderUserAgent;
-  };
-
-  const persistProviderUserAgent = async (value = '') => {
-    let customValue = '';
-    try {
-      customValue = normalizeProviderUserAgent(value);
-    } catch (e) {
-      return { ok: false, value: currentProviderUserAgent, message: e.message || String(e) };
-    }
-    const res = await runShellWithRoot(`
-        set -e
-        TARGET=${shellQuote(CLASH_SUB_USER_AGENT_FILE)}
-        mkdir -p ${shellQuote(`${CLASH_DIR}/Tools`)}
-        if [ -z ${shellQuote(customValue)} ]; then
-          rm -f "$TARGET"
-        else
-          NEW="$TARGET.kano_new.$$"
-          trap 'rm -f "$NEW" 2>/dev/null || true' EXIT
-          printf '%s\\n' ${shellQuote(customValue)} > "$NEW"
-          chmod 600 "$NEW"
-          mv -f "$NEW" "$TARGET"
-          trap - EXIT
-          stored="$(sed -n '1p' "$TARGET" 2>/dev/null | tr -d '\\r')"
-          [ "$stored" = ${shellQuote(customValue)} ] || { echo "USER_AGENT_WRITE_VERIFY_FAILED"; exit 1; }
-        fi
-        echo USER_AGENT_SAVED
-        `, 15 * 1000);
-    if (!res.success) {
-      return { ok: false, value: currentProviderUserAgent, message: res.content || '写入失败' };
-    }
-    currentProviderUserAgent = customValue || KANO_PROVIDER_USER_AGENT;
-    providerUserAgentLoaded = true;
-    return { ok: true, value: currentProviderUserAgent, custom: !!customValue, message: '' };
-  };
-
-  // 创建随机数
-  const createRandomString = (length = 8) => {
-    const characters =
-      'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-    const random = globalThis.crypto?.getRandomValues
-      ? crypto.getRandomValues(new Uint8Array(length)) : null;
-    let result = '';
-    for (let i = 0; i < length; i++) {
-      result += characters.charAt(
-        random ? random[i] % characters.length : Math.floor(Math.random() * characters.length),
-      );
-    }
-    return result;
-  };
-
-
-  const wait = (ms = 1000) =>
-    new Promise((resolve) => {
-      setTimeout(resolve, ms);
-    });
-
-  let binarySnapshotCache = null;
-
-  const parseBinaryHelperJsonOutput = (content = '') => {
-    const text = String(content || '').trim();
-    // 兼容多行 JSON 以及宿主在输出首尾附加的提示。
-    for (const line of [text, ...text.split('\n').reverse()]) {
-      const start = line.indexOf('{'), end = line.lastIndexOf('}');
-      if (start < 0 || end <= start) continue;
-      try {
-        const value = JSON.parse(line.slice(start, end + 1));
-        if (value?.ok === true) return value;
-      } catch (_) {}
-    }
-    return null;
-  };
-
-  const runBinaryHelperJson = async (command, args = [], timeout = 15 * 1000, run = runShellWithRoot) => {
-    const helper = shellQuote(KANO_HELPER_PATH);
-    const commandArgs = [command, ...args].map(shellQuote).join(' ');
-    try {
-      const res = await run(`[ -x ${helper} ] || exit 127; ${helper} ${commandArgs}`, timeout);
-      return res.success ? parseBinaryHelperJsonOutput(res.content) : null;
-    } catch (_) {
+      const value = await pending;
+      if (generation !== statusSnapshotGeneration) {
+        if (statusSnapshotPromise === pending) statusSnapshotPromise = null;
+        if (generationRetries >= 1) throw new Error('状态快照在读取期间持续变化');
+        return readStatusSnapshot({fresh:true, generationRetries: generationRetries + 1});
+      }
+      statusSnapshotCache = {value, expires: Date.now()+2000};
+      return value;
+    } finally { if (statusSnapshotPromise === pending) statusSnapshotPromise = null; }
+  }
+// 安装/卸载由页面驱动、设备端执行：页面一旦消失，设备上的任务仍在跑，新页面却看不到任何痕迹，
+// 用户只能凭感觉重试，然后被设备租约拒绝。用短时效标记把这件事记下来，让后面的面板能开口提醒。
+// @f50-section:start install_core
+const F50_OPERATION_MARK = 'kano_f50_operation_inflight';
+const F50_OPERATION_MARK_TTL = 15 * 60 * 1000;
+function markF50OperationInFlight(label) {
+  try { localStorage.setItem(F50_OPERATION_MARK, JSON.stringify({label, at: Date.now()})); } catch (_) {}
+}
+function clearF50OperationInFlight() {
+  try { localStorage.removeItem(F50_OPERATION_MARK); } catch (_) {}
+}
+function readF50OperationInFlight() {
+  try {
+    const value = JSON.parse(localStorage.getItem(F50_OPERATION_MARK) || 'null');
+    if (!value || typeof value.at !== 'number' || Date.now() - value.at > F50_OPERATION_MARK_TTL) {
+      clearF50OperationInFlight();
       return null;
-    }
-  };
-
-  const readBinarySnapshot = async ({ fresh = false, run = runShellWithRoot } = {}) => {
-    const status = await readStatusSnapshot({ fresh }).catch(() => null);
-    if (typeof status?.configExists === 'boolean' && Number.isFinite(status.configSize)) {
-      return { configExists: status.configExists, configSize: status.configSize };
-    }
-    // 旧 Service 缺少文件信息时才单独探测。缓存进行中的请求，失败后 5 秒内不重复探测。
-    if (!fresh && binarySnapshotCache?.expires > Date.now()) return binarySnapshotCache.pending;
-    const pending = runBinaryHelperJson('snapshot', [
-      '--config', CLASH_CONFIG, '--options', CLASH_POLICY_OPTIONS_FILE,
-    ], 15000, run);
-    const entry = { pending, expires: Infinity };
-    binarySnapshotCache = entry;
-    const snapshot = await pending;
-    entry.expires = Date.now() + (snapshot ? KANO_HELPER_SNAPSHOT_TTL : 5000);
-    return snapshot;
-  };
-
-  const invalidateBinarySnapshot = () => { binarySnapshotCache = null; };
-
-  const providerNameFor = (index = 0) => `Provider${index + 1}`;
-  let subscriptionPreferences = null;
-
-  const loadSubscriptionPreferences = async () => {
-    const settings = await f50GistExec(['subscription-status']);
-    if (!settings.ok) {
-      if (['invalid_command', 'components_missing'].includes(settings.code)) { subscriptionPreferences = null; return null; }
-      throw Error(f50GistMessage(settings.code));
-    }
-    subscriptionPreferences = settings;
-    return settings;
-  };
-
-  const readExistingSubscriptionNodes = async () => {
-    const config = await readYamlObject(CLASH_CONFIG, 'config.yaml');
-    if (!config.ok) throw Error('无法读取现有配置中的节点');
-    const available = [];
-    const append = (provider, nodes) => {
-      for (const node of Array.isArray(nodes) ? nodes : []) {
-        if (node?.name && node.type && node.server && !node['dialer-proxy']) available.push({ provider, node });
-      }
-    };
-    append('配置内节点', config.value.proxies);
-    for (const [name, provider] of Object.entries(config.value['proxy-providers'] || {})) {
-      let nodes = provider.payload;
-      // Mihomo stores an HTTP provider without an explicit path under proxies/<URL MD5>.
-      const path = provider.path || (provider.type === 'http' && provider.url && typeof CryptoJS !== 'undefined' ? 'proxies/' + CryptoJS.MD5(provider.url).toString() : '');
-      if (provider.type !== 'inline' && path) {
-        const cached = await readYamlObject(path.startsWith('/') ? path : `${CLASH_DIR}/Proxy/${path.replace(/^\.\//, '')}`, '订阅节点缓存');
-        if (cached.ok) nodes = cached.value.proxies;
-      }
-      append(name, nodes);
-    }
-    return available;
-  };
-
-  // 受管订阅槽位：名字与缓存路径必须成对匹配，手工 provider 不能混进订阅更新/模式判定。
-  const isManagedProviderEntry = (name = '', provider = null) =>
-    /^Provider[1-9]\d*$/.test(name) && !!provider && provider.path === `./proxies/${name}.yaml`;
-
-  const normalizeSubUrl = (value = '') =>
-    String(value).trim();
-
-  const normalizeStoredSubSourceList = (sources = []) => {
-    const rows = [];
-    const seen = new Set();
-    (sources || []).forEach((source) => {
-      const url = normalizeSubUrl(typeof source === 'string' ? source : source?.url || '');
-      if (!url || seen.has(url)) return;
-      seen.add(url);
-      rows.push({ url, name: providerNameFor(rows.length), enabled: source?.enabled !== false });
-    });
-    return rows;
-  };
-
-  const enabledSubSources = (stored) => stored.filter((source) => source.enabled)
-    .map(({ url }, index) => ({ url, name: providerNameFor(index) }));
-  const normalizeSubSourceList = (sources) => enabledSubSources(normalizeStoredSubSourceList(sources));
-
-  const buildSubUrlsFileText = (
-    sources = [],
-    mode = SUB_RULE_MODE_TEMPLATE,
-    convertMode = SUB_CONVERT_MODE_PROVIDER,
-  ) => {
-    const storedSources = normalizeStoredSubSourceList(sources);
-    const cleanMode = normalizeSubRuleModeValue(mode);
-    const cleanConvertMode = normalizeSubConvertModeValue(convertMode);
-    let activeIndex = 0;
-    return [
-      `# KANO_SUB_RULE_MODE=${cleanMode}`,
-      `# KANO_SUB_CONVERT_MODE=${cleanConvertMode}`,
-      ...storedSources.map((source) => source.enabled
-        ? `${source.url} ${providerNameFor(activeIndex++)}`
-        : `${SUB_DISABLED_MARKER}${source.url}`),
-    ].join('\n') + '\n';
-  };
-
-  const providerNamesForTemplate = (sources) => normalizeSubSourceList(sources).map((source) => source.name);
-
-  const parseStoredSubSourcesFromText = (content = '') => {
-    const sources = [];
-    for (const raw of String(content || '').split('\n')) {
-      const line = raw.trim();
-      const disabled = line.startsWith(SUB_DISABLED_MARKER);
-      if (!line || (line.startsWith('#') && !disabled)) continue;
-      const entry = disabled ? line.slice(SUB_DISABLED_MARKER.length).trim() : line;
-      const [url] = entry.split(/\s+/, 1);
-      if (isHttpUrl(url)) sources.push({ url, enabled: !disabled });
-    }
-    return normalizeStoredSubSourceList(sources);
-  };
-
-  const normalizeSubRuleModeValue = (value = '') =>
-    String(value || '').trim().toLowerCase() == 'original'
-      ? 'original' : SUB_RULE_MODE_TEMPLATE;
-  const readCurrentSubRuleMode = async () => {
-    const res = await hostRunShellWithRoot.call(globalThis, `
-      if [ -f ${shellQuote(CLASH_SUB_URLS)} ]; then
-        sed -n '/^# KANO_SUB_RULE_MODE=/p' ${shellQuote(CLASH_SUB_URLS)} | head -n 1
-      fi
-    `, 10 * 1000).then(f50ShellReply);
-    if (!res.success) throw new Error('读取订阅模式失败，未修改配置');
-    return parseSubRuleModeFromText(res.content || '');
-  };
-
-  const parseSubRuleModeFromText = (content = '') => {
-    const match = String(content || '').match(/^# KANO_SUB_RULE_MODE=(\S+)\s*$/m);
-    return normalizeSubRuleModeValue(match ? match[1] : '');
-  };
-
-  const readConfigSource = async () => {
-    const res = await hostRunShellWithRoot.call(globalThis, `
-      if [ -f ${shellQuote(CLASH_CONFIG_SOURCE_FILE)} ]; then
-        sed -n 's/^KANO_CONFIG_SOURCE=//p' ${shellQuote(CLASH_CONFIG_SOURCE_FILE)} | head -n 1
-      fi
-    `, 10 * 1000).then(f50ShellReply);
-    if (!res.success) throw new Error('读取配置来源失败，未修改配置');
-    return String(res.content || '').trim();
-  };
-  const normalizeSubConvertModeValue = (value = '') =>
-    String(value || '').trim().toLowerCase() === SUB_CONVERT_MODE_LOCAL
-      ? SUB_CONVERT_MODE_LOCAL : SUB_CONVERT_MODE_PROVIDER;
-
-  const parseSubConvertModeFromText = (content = '') => {
-    const match = String(content || '').match(/^# KANO_SUB_CONVERT_MODE=(\S+)\s*$/m);
-    return normalizeSubConvertModeValue(match ? match[1] : '');
-  };
-
-  const subFileCmd = (reader = 'timeout 5s cat') => `
-    if [ -f ${shellQuote(CLASH_SUB_URLS)} ]; then ${reader} ${shellQuote(CLASH_SUB_URLS)} || exit 1; fi
-    if [ -s ${shellQuote(CLASH_CONFIG)} ]; then printf '\\nKANO_CONFIG_PRESENT=1\\n'; fi`;
-
-  const readSavedSubConvertMode = async (text) => {
-    if (text === undefined) {
-      const res = await hostRunShellWithRoot.call(globalThis, subFileCmd('cat'), 10000).then(f50ShellReply);
-      if (!res.success) throw new Error('读取订阅转换模式失败，未修改配置');
-      text = String(res.content || '');
-    }
-    const match = text.match(/^# KANO_SUB_CONVERT_MODE=(provider|local)\s*$/im);
-    if (match) return normalizeSubConvertModeValue(match[1]);
-    if (!/^KANO_CONFIG_PRESENT=1$/m.test(text)) return SUB_CONVERT_MODE_PROVIDER;
-    const read = await readYamlObject(CLASH_CONFIG, 'config.yaml');
-    if (!read.ok) throw new Error(read.message || '读取历史订阅模式失败，未修改配置');
-    const types = Object.entries(read.value['proxy-providers'] || {})
-      .filter(([name, provider]) => isManagedProviderEntry(name, provider))
-      .map(([, provider]) => provider.type);
-    return types.length > 0 && types.every((type) => type === 'file')
-      ? SUB_CONVERT_MODE_LOCAL : SUB_CONVERT_MODE_PROVIDER;
-  };
-
-  const fileSnapshotHelpersCmd = (paths = [], action = 'snapshot') => `
-        snapshot_transaction_file() {
-          name="$1"
-          path="$2"
-          if [ -e "$path" ]; then
-            cp -p "$path" "$TX/$name" 2>/dev/null || cp "$path" "$TX/$name" || return 1
-            touch "$TX/$name.had" || return 1
-          else
-            touch "$TX/$name.absent" || return 1
-          fi
-        }
-        restore_transaction_file() {
-          name="$1"
-          path="$2"
-          if [ -f "$TX/$name.had" ] && [ -f "$TX/$name" ]; then
-            mkdir -p "$(dirname "$path")" || return 1
-            restored="$path.kano_restore.$$"
-            cp -p "$TX/$name" "$restored" 2>/dev/null || cp "$TX/$name" "$restored" || return 1
-            mv -f "$restored" "$path" || return 1
-          elif [ -f "$TX/$name.absent" ]; then
-            rm -f "$path" || return 1
-          else
-            return 1
-          fi
-          return 0
-        }
-${transactionFilesCmd(paths, action, 'exit 1')}`;
-
-  // 数字索引和订阅文件名沿用旧快照格式，恢复时按写入的逆序处理。
-  const transactionFilesCmd = (paths, action, onFailure) => {
-    const files = Object.entries(paths).map(([name, path]) => `${name} ${shellQuote(path)}`);
-    return action === 'restore'
-      ? files.reverse().map((file) => `restore_transaction_file ${file} || ${onFailure}`).join('\n')
-      : files.map((file) => `snapshot_transaction_file ${file}`).join('\n');
-  };
-
-  const fileTransactionHelpersCmd = (prefix, paths, kind, cleanup = '') => fileSnapshotHelpersCmd() + `
-        TX=/data/${prefix}.$$
-        restore_transaction() {
-          restore_rc=0
-          ${transactionFilesCmd(paths, 'restore', 'restore_rc=1')}
-          [ "$restore_rc" -eq 0 ]
-        }
-        recover_stale_transactions() {
-          current_tx="$TX"
-          now="$(date +%s 2>/dev/null || echo 0)"
-          for stale_tx in /data/${prefix}.*; do
-            [ -d "$stale_tx" ] || continue
-            [ "$stale_tx" = "$current_tx" ] && continue
-            stale_pid="\${stale_tx##*.}"
-            case "$stale_pid" in
-              ''|*[!0-9]*) ;;
-              *) [ -d "/proc/$stale_pid" ] && continue ;;
-            esac
-            if [ -f "$stale_tx/committed" ]; then
-              rm -rf "$stale_tx" 2>/dev/null || true
-              continue
-            fi
-            if [ -f "$stale_tx/pending" ]; then
-              pending_time="$(stat -c %Y "$stale_tx/pending" 2>/dev/null || echo 0)"
-              if [ "$now" -gt 0 ] && [ "$pending_time" -gt 0 ] && [ $((now - pending_time)) -lt 300 ]; then
-                continue
-              fi
-            fi
-            TX="$stale_tx"
-            if restore_transaction; then
-              echo "TRANSACTION_RECOVERY=restored:$stale_tx"
-              rm -rf "$stale_tx" 2>/dev/null || true
-            else
-              echo "KANO_ERROR_STAGE=transaction_recovery"
-              echo "KANO_ERROR_CODE=restore_failed"
-              TX="$current_tx"
-              return 1
-            fi
-          done
-          TX="$current_tx"
-        }
-        finish_transaction() {
-          rc=$?
-          trap - EXIT
-          if [ "$rc" -ne 0 ]; then
-            set +e
-            restore_transaction || { echo "F50_RECOVERY_${kind}=$TX"; exit 1; }
-          fi
-          ${cleanup}
-          rm -rf "$TX" 2>/dev/null || true
-          exit "$rc"
-        }
-        recover_stale_transactions
-        rm -rf "$TX" 2>/dev/null || true
-        mkdir -p "$TX"
-        trap finish_transaction EXIT
-        ${transactionFilesCmd(paths, 'snapshot')}`;
-
-  const subRuleModePersistSidecarsCmd = (mode = SUB_RULE_MODE_TEMPLATE) => `
-        KANO_MODE=${shellQuote(normalizeSubRuleModeValue(mode))}
-        mkdir -p ${shellQuote(CLASH_POLICY_DIR)} ${shellQuote(`${CLASH_DIR}/Tools`)}
-        printf 'KANO_SUB_RULE_MODE=%s\n' "$KANO_MODE" > ${shellQuote(CLASH_SUB_RULE_MODE_FILE)}
-        touch ${shellQuote(CLASH_POLICY_OPTIONS_FILE)}
-        if grep -q '^KANO_SUB_RULE_MODE=' ${shellQuote(CLASH_POLICY_OPTIONS_FILE)} 2>/dev/null; then
-          sed -i "s/^KANO_SUB_RULE_MODE=.*/KANO_SUB_RULE_MODE=$KANO_MODE/" ${shellQuote(CLASH_POLICY_OPTIONS_FILE)}
-        else
-          printf 'KANO_SUB_RULE_MODE=%s\n' "$KANO_MODE" >> ${shellQuote(CLASH_POLICY_OPTIONS_FILE)}
-        fi
-        chmod 600 ${shellQuote(CLASH_SUB_RULE_MODE_FILE)} ${shellQuote(CLASH_POLICY_OPTIONS_FILE)} 2>/dev/null || true
-        `;
-
-  const persistSubSourceState = async (
-    sources,
-    mode = SUB_RULE_MODE_TEMPLATE,
-    convertMode = SUB_CONVERT_MODE_PROVIDER,
-    { allowEmpty = false } = {},
-  ) => {
-    const cleanMode = normalizeSubRuleModeValue(mode);
-    const cleanConvertMode = normalizeSubConvertModeValue(convertMode);
-    const storedSources = normalizeStoredSubSourceList(sources);
-    if (!allowEmpty && storedSources.length == 0) return false;
-    const subUrlsText = buildSubUrlsFileText(storedSources, cleanMode, cleanConvertMode);
-    const sourceRes = await runShellWithRoot(`
-        set -e
-        SUB=${shellQuote(CLASH_SUB_URLS)}
-        ${fileTransactionHelpersCmd('kano_sub_persist', {
-          subscription: CLASH_SUB_URLS, mode: CLASH_SUB_RULE_MODE_FILE, options: CLASH_POLICY_OPTIONS_FILE,
-        }, 'SUB', 'rm -f "$SUB.kano_new.$$" 2>/dev/null || true')}
-        mkdir -p ${shellQuote(CLASH_PROXY_DIR)}
-        ${subRuleModePersistSidecarsCmd(cleanMode)}
-        SUB_NEW="$SUB.kano_new.$$"
-        printf '%s' ${shellQuote(subUrlsText)} > "$SUB_NEW"
-        chmod 600 "$SUB_NEW"
-        mv -f "$SUB_NEW" "$SUB"
-        first_line="$(sed -n '1p' "$SUB" 2>/dev/null | tr -d '\r')"
-        [ "$first_line" = ${shellQuote(`# KANO_SUB_RULE_MODE=${cleanMode}`)} ] || {
-          echo "KANO_ERROR_STAGE=subscription_commit"
-          echo "KANO_ERROR_CODE=mode_header_mismatch"
-          exit 1
-        }
-        touch "$TX/committed"
-        echo SUB_SOURCES_COMMITTED
-        trap - EXIT
-        rm -rf "$TX" 2>/dev/null || true
-        `, 20 * 1000);
-    return !!(sourceRes.success && String(sourceRes.content || '').includes('SUB_SOURCES_COMMITTED'));
-  };
-
-  
-
-  const readSavedSubSourcesForTemplate = async () => {
-    const res = await runShellWithRoot(subFileCmd());
-    return res.success ? enabledSubSources(parseStoredSubSourcesFromText(res.content || '')) : [];
-  };
-
-
-  const readTemplateProviderSubSources = async (
-    templateBasePath = CLASH_TEMPLATE_BASE,
-    templatePath = CLASH_TEMPLATE,
-  ) => {
-    const res = await runShellWithRoot(`
-        TEMPLATE_SOURCE=${shellQuote(templateBasePath)}
-        [ -s "$TEMPLATE_SOURCE" ] || TEMPLATE_SOURCE=${shellQuote(templatePath)}
-        YQ=${shellQuote(`${CLASH_DIR}/Tools/yq_linux_arm64`)}
-        ${prepareYqRuntimeCmd()}
-        [ -s "$TEMPLATE_SOURCE" ] || exit 0
-        if [ -x "$YQ" ]; then
-          "$YQ" e -r '[(."proxy-providers" // {})[] | (.url // "")] | .[]' "$TEMPLATE_SOURCE" 2>/dev/null |
-            grep -E '^https?://' || true
-        fi
-        `);
-    return res.success ? parseStoredSubSourcesFromText(res.content || '') : [];
-  };
-
-  const persistSubSourcesForTemplate = async (
-    sources = [],
-    mode = SUB_RULE_MODE_TEMPLATE,
-    convertMode = SUB_CONVERT_MODE_PROVIDER,
-  ) => {
-    const storedSources = normalizeStoredSubSourceList(sources);
-    if (!storedSources.some((source) => source.enabled)) return false;
-    return persistSubSourceState(storedSources, mode, convertMode);
-  };
-
-  const hasUserTemplateYaml = async () => {
-    const res = await runShellWithRoot(`
-        TEMPLATE=${shellQuote(CLASH_TEMPLATE)}
-        TEMPLATE_BASE=${shellQuote(CLASH_TEMPLATE_BASE)}
-        if [ -s "$TEMPLATE_BASE" ]; then
-          echo 1
-          exit 0
-        fi
-        if [ -s "$TEMPLATE" ] &&
-          grep -qF 'kano_reject_domain' "$TEMPLATE" 2>/dev/null &&
-          grep -qF './proxies/Provider1.yaml' "$TEMPLATE" 2>/dev/null &&
-          grep -qF 'RULE-SET,kano_proxy_domain,Proxy' "$TEMPLATE" 2>/dev/null; then
-          echo 0
-          exit 0
-        fi
-        if [ -s "$TEMPLATE" ] && ! grep -qF '# F50 mihomo template - generated by Kano policy tools' "$TEMPLATE" 2>/dev/null; then
-          echo 1
-          exit 0
-        fi
-        echo 0
-        `);
-    return String(res.content || '').trim() == '1';
-  };
-
-  const ensureTemplateForF50 = async (
-    sources = [],
-    { forceDefault = false, showToast = false, templatePath = CLASH_TEMPLATE, backup = true } = {},
-  ) => {
-    // 此阶段将受管 ProviderN 绑定为本地缓存；保留已有字段，写运行配置时再加载订阅 UA。
-    const cleanSources = normalizeSubSourceList(sources);
-    const storage = await ensurePolicyStorage();
-    if (!storage.ok) {
-      createToast(`准备模板目录失败<br>${safeTextToHtml(storage.content || '')}`, 'red', 9000);
-      return false;
-    }
-
-    const existsRes = await runShellWithRoot(`[ -s ${shellQuote(templatePath)} ] && echo 1 || echo 0`, 10 * 1000);
-    if (!existsRes.success) {
-      createToast('模板状态探测失败；操作已中止，原模板未改写。', 'red', 9000);
-      return false;
-    }
-    const exists = String(existsRes.content || '').trim() == '1';
-    let generated = !!forceDefault || !exists;
-    let baseObject = null;
-
-    if (generated) {
-      const controllerInfo = await buildControllerInfo();
-      baseObject = buildF50TemplateObject(cleanSources, {
-        controller: controllerInfo.externalController,
-        secret: controllerInfo.secretSet ? controllerInfo.secret : F50_DEFAULT_SECRET,
-      });
-    } else {
-      const read = await readYamlObject(templatePath, 'template.yaml', { generatedMarker: true });
-      if (!read.ok) {
-        createToast(`模板自动处理失败<br>${safeTextToHtml(read.message || '')}`, 'red', 10000);
-        return false;
-      }
-      baseObject = read.value;
-      generated = read.generated;
-    }
-
-    let normalized;
-    try {
-      normalized = normalizeManagedTemplateObject(baseObject, cleanSources, {
-        generated,
-        emptyProviderUrls: true,
-      });
-    } catch (e) {
-      createToast(`模板结构不兼容；原文件未改写<br>${safeTextToHtml(e.message || e)}`, 'red', 10000);
-      return false;
-    }
-
-    const write = await writeYamlObjectAtomic(templatePath, normalized.config, {
-      label: 'template.yaml',
-      marker: generated ? GENERATED_TEMPLATE_MARKER : '',
-      backup: backup && exists,
-      backupTag: 'f50_template',
-    });
-    if (!write.ok) {
-      createToast(`模板自动处理失败；原文件未被覆盖<br>${safeTextToHtml(write.content || '')}`, 'red', 10000);
-      return false;
-    }
-
-    if (showToast) {
-      createToast(
-        `模板已转换为 F50 可用格式，共 ${normalized.providerNames.length} 个节点来源`,
-        'green',
-        7000,
-      );
-    }
-    return true;
-  };
-
-  const RULE_OVERRIDE_TYPES = new Set([
-    'DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD', 'DOMAIN-REGEX',
-    'GEOSITE', 'GEOIP', 'IP-CIDR', 'IP-CIDR6', 'SRC-IP-CIDR',
-    'DST-PORT', 'SRC-PORT', 'RULE-SET', 'PROCESS-NAME', 'PROCESS-PATH',
-  ]);
-
-  const defaultRuleOverrideConfig = () => ({
-    enabled: true,
-    rules: [],
-  });
-
-  const normalizeRuleOverrideRule = (rule = {}) => {
-    if (!rule || typeof rule != 'object' || Array.isArray(rule)) return null;
-    const type = String(rule.type || 'DOMAIN-SUFFIX').trim().toUpperCase();
-    const content = String(rule.content || '').trim();
-    const policy = String(rule.policy || 'DIRECT').trim();
-    const position = String(rule.position || 'prepend').trim() == 'append' ? 'append' : 'prepend';
-    const noResolve = !!rule.noResolve;
-    if (!RULE_OVERRIDE_TYPES.has(type) || !content || !policy) return null;
-    return { type, content, policy, position, noResolve };
-  };
-
-  const normalizeRuleOverrideConfig = (config = {}) => {
-    const source = config && typeof config == 'object' && !Array.isArray(config)
-      ? config
-      : defaultRuleOverrideConfig();
-    const rules = Array.isArray(source.rules)
-      ? source.rules.map(normalizeRuleOverrideRule).filter(Boolean)
-      : [];
-    return {
-      enabled: source.enabled !== false,
-      rules,
-    };
-  };
-
-  const hasActiveRuleOverride = (config = {}) => {
-    const normalized = normalizeRuleOverrideConfig(config);
-    return !!(normalized.enabled && normalized.rules.length > 0);
-  };
-
-  const formatRuleOverrideRule = (rule = {}) => {
-    const normalized = normalizeRuleOverrideRule(rule);
-    if (!normalized) return '';
-    const parts = [normalized.type, normalized.content, normalized.policy];
-    if (normalized.noResolve) parts.push('no-resolve');
-    return parts.join(',');
-  };
-
-  const collectRuleOverrideTexts = (...configs) => {
-    const texts = [];
-    configs.forEach((cfg) => {
-      const normalized = normalizeRuleOverrideConfig(cfg || {});
-      normalized.rules.forEach((rule) => {
-        const text = formatRuleOverrideRule(rule);
-        if (text) texts.push(text);
-      });
-    });
-    return [...new Set(texts)];
-  };
-
-  const applyUiRuleOverridesToConfig = (config = {}, overrideConfig = {}, cleanupConfig = null) => {
-    const normalized = normalizeRuleOverrideConfig(overrideConfig);
-    const out = JSON.parse(JSON.stringify(config || {}));
-    const currentRules = Array.isArray(out.rules) ? out.rules.slice() : [];
-    const prependRules = [];
-    const appendRules = [];
-    normalized.rules.forEach((rule) => {
-      const text = formatRuleOverrideRule(rule);
-      if (!text) return;
-      if (rule.position == 'append') appendRules.push(text);
-      else prependRules.push(text);
-    });
-    const cleanupSet = new Set(collectRuleOverrideTexts(normalized, cleanupConfig));
-    const middleRules = currentRules.filter((rule) => !cleanupSet.has(String(rule || '').trim()));
-    if (hasActiveRuleOverride(normalized)) {
-      const fallback = middleRules.findIndex(rule => /^\s*(?:MATCH|FINAL)\s*,/i.test(rule));
-      middleRules.splice(fallback < 0 ? middleRules.length : fallback, 0,
-        ...new Set(appendRules.filter(rule => !prependRules.includes(rule))));
-      middleRules.unshift(...new Set(prependRules));
-    }
-    out.rules = middleRules;
-    return out;
-  };
-
-
-  const yamlScalar = (value) => {
-    if (value === null || value === undefined) return 'null';
-    if (typeof value == 'number' && !Number.isFinite(value)) throw new TypeError('YAML 不支持 NaN 或 Infinity');
-    if (typeof value == 'number' || typeof value == 'boolean') return String(value);
-    return JSON.stringify(String(value)).replace(/[\u0085\u2028\u2029]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
-  };
-
-  const yamlKey = (key = '') => {
-    const text = String(key);
-    const reserved = /^(?:null|~|true|false|yes|no|on|off|nan|inf|-inf)$/i.test(text);
-    const numericLike = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text);
-    const dateLike = /^\d{4}-\d{1,2}-\d{1,2}(?:[Tt ].*)?$/.test(text);
-    return /^[A-Za-z_][A-Za-z0-9_.-]*$/.test(text) && !reserved && !numericLike && !dateLike
-      ? text
-      : yamlScalar(text);
-  };
-
-  const isPlainYamlObject = (value) =>
-    !!value && typeof value == 'object' && !Array.isArray(value);
-
-  // 写模板前只校验顶层容器类型：JS 覆写返回错类型时当场失败，而不是把 template.yaml 写坏、
-  // 等下一次 ensureTemplateForF50 才报错（那时用户的模板已经被覆盖一次）。子键语义交给核心 -t。
-  const TEMPLATE_ARRAY_KEYS = ['proxies', 'proxy-groups', 'rules'];
-  const TEMPLATE_MAPPING_KEYS = ['dns', 'tun', 'sniffer', 'profile', 'proxy-providers', 'rule-providers'];
-  const assertTemplateShapeForWrite = (config, label = 'template.yaml') => {
-    assertYamlRootMap(config, label);
-    for (const key of TEMPLATE_ARRAY_KEYS) {
-      if (config[key] != null && !Array.isArray(config[key])) throw new Error(`${label} 的 ${key} 必须是数组`);
-    }
-    for (const key of TEMPLATE_MAPPING_KEYS) {
-      if (config[key] != null && !isPlainYamlObject(config[key])) throw new Error(`${label} 的 ${key} 必须是映射对象`);
-    }
-    return config;
-  };
-
-  const dumpYamlValue = (value, indent = 0) => {
-    const pad = ' '.repeat(indent);
-    if (Array.isArray(value)) {
-      if (value.length == 0) return '[]';
-      return value.map((item) => {
-        if (Array.isArray(item) || isPlainYamlObject(item)) {
-          const renderedLines = dumpYamlValue(item, indent + 2).split('\n');
-          const firstLine = (renderedLines.shift() || '').trimStart();
-          return `${pad}- ${firstLine}${renderedLines.length ? `\n${renderedLines.join('\n')}` : ''}`;
-        }
-        return `${pad}- ${yamlScalar(item)}`;
-      }).join('\n');
-    }
-    if (isPlainYamlObject(value)) {
-      const entries = Object.entries(value).filter(([, item]) => item !== undefined);
-      if (entries.length == 0) return '{}';
-      return entries.map(([key, item]) => {
-        if (Array.isArray(item)) {
-          return `${pad}${yamlKey(key)}:${item.length ? `\n${dumpYamlValue(item, indent + 2)}` : ' []'}`;
-        }
-        if (isPlainYamlObject(item)) {
-          const rendered = dumpYamlValue(item, indent + 2);
-          return `${pad}${yamlKey(key)}:${rendered === '{}' ? ' {}' : `\n${rendered}`}`;
-        }
-        return `${pad}${yamlKey(key)}: ${yamlScalar(item)}`;
-      }).join('\n');
-    }
-    return yamlScalar(value);
-  };
-
-  const dumpConfigYaml = (config = {}) => `${dumpYamlValue(config, 0)}\n`;
-
-  // ===== Compatibility-first YAML JSON bridge =====
-  // yq is used only as a read-only YAML parser/validator. All mutations happen
-  // on plain JavaScript objects, then a complete YAML document is staged,
-  // validated and atomically committed beside the target file.
-  const YAML_BRIDGE_VERSION = '1';
-  const YAML_BRIDGE_MAX_BYTES = 8 * 1024 * 1024;
-  const GENERATED_TEMPLATE_MARKER = '# F50 mihomo template - generated by Kano policy tools';
-
-  const cloneJsonValue = (value) => JSON.parse(JSON.stringify(value));
-
-  const assertYamlRootMap = (value, label = 'YAML') => {
-    if (!isPlainYamlObject(value)) {
-      throw new Error(`${label} 顶层必须是映射对象`);
     }
     return value;
-  };
-
-
-
-  const utf8ByteLength = (text = '') => {
-    const value = String(text || '');
-    if (typeof TextEncoder != 'undefined') return new TextEncoder().encode(value).length;
-    try {
-      return unescape(encodeURIComponent(value)).length;
-    } catch (_) {
-      return value.length;
-    }
-  };
-
-
-  // yq is an advanced-feature dependency, not a prerequisite for installing/starting Mihomo.
-  // On a clean UFI environment, repair it lazily only when a YAML-backed feature is actually used.
-  const yqExecutableCheckCmd = () => `
-    [ -x "$YQ" ] || { echo "YQ_MISSING: $YQ"; exit 1; }
-  `;
-
-  // yq 是否支持 --yaml-fix-merge-anchor-to-spec 由设备上的实际版本决定；整页只探测一次。
-  let yqMergeAnchorFlag = null;
-  const yqMergeAnchorFlagCmd = async () => {
-    if (yqMergeAnchorFlag === null) {
-      const res = await runShellWithRoot(`YQ=${shellQuote(`${CLASH_DIR}/Tools/yq_linux_arm64`)}
-        if [ -x "$YQ" ] && "$YQ" --help 2>/dev/null | grep -q -- '--yaml-fix-merge-anchor-to-spec'; then echo 1; else echo 0; fi`, 10000);
-      yqMergeAnchorFlag = res?.success && String(res.content || '').trim() === '1' ? ' --yaml-fix-merge-anchor-to-spec' : '';
-    }
-    return yqMergeAnchorFlag;
-  };
-
-  const readYamlObject = async (yamlPath, label = 'YAML', { generatedMarker = false } = {}) => {
-    const res = await runShellWithRoot(`
-        set -e
-        ${buildF50ShellBase()}
-        FILE=${shellQuote(yamlPath)}
-        YQ=${shellQuote(`${CLASH_DIR}/Tools/yq_linux_arm64`)}
-        ${prepareYqRuntimeCmd()}
-        ${yqExecutableCheckCmd()}
-        [ -s "$FILE" ] || { echo "YAML_FILE_MISSING: $FILE"; exit 1; }
-        size="$(wc -c < "$FILE" 2>/dev/null || echo 0)"
-        echo "$size" | grep -Eq '^[0-9]+$' || size=0
-        [ "$size" -le ${YAML_BRIDGE_MAX_BYTES} ] || {
-          echo "YAML_FILE_TOO_LARGE: bytes=$size limit=${YAML_BRIDGE_MAX_BYTES}"
-          exit 1
-        }
-        set -- e${await yqMergeAnchorFlagCmd()}
-        yaml_read_stderr="$KANO_YQ_TMP/yq_json_read.$$.err"
-        trap 'rm -f "$yaml_read_stderr"' EXIT
-        if f50_limit 15 "$YQ" "$@" -e -o=json 'select([.. | select(tag == "!!map") | keys | select(length != (unique | length))] | length == 0)' "$FILE" 2>"$yaml_read_stderr"; then
-          :
-        else
-          yaml_read_rc=$?
-          cat "$yaml_read_stderr"
-          exit "$yaml_read_rc"
-        fi
-        ${generatedMarker ? `printf '\\nF50_YAML_GENERATED=%s\\n' "$(grep -qF ${shellQuote(GENERATED_TEMPLATE_MARKER)} "$FILE" && echo 1 || echo 0)"` : ''}
-        `, 20 * 1000);
-    if (!res.success) {
-      return {
-        ok: false,
-        value: null,
-        message: `${label} 读取或解析失败\n${res.content || ''}`.trim(),
-        shell: res,
-      };
-    }
-    try {
-      let text = String(res.content || '');
-      let generated;
-      if (generatedMarker) {
-        const at = text.indexOf('\nF50_YAML_GENERATED=');
-        if (at < 0) throw new Error('缺少模板生成标记');
-        generated = text.slice(at + '\nF50_YAML_GENERATED='.length).trim() === '1';
-        text = text.slice(0, at);
-      }
-      const value = JSON.parse(text.trim());
-      assertYamlRootMap(value, label);
-      f50AssertSafeJsonNumbers(value);
-      return { ok: true, value, generated, message: '', shell: res };
-    } catch (e) {
-      return {
-        ok: false,
-        value: null,
-        message: `${label} 转换为单个 JSON 映射失败：${e.message || e}`,
-        shell: res,
-      };
-    }
-  };
-
-  const yamlHasGeneratedMarker = async (yamlPath) => {
-    const res = await runShellWithRoot(`
-        [ -s ${shellQuote(yamlPath)} ] && grep -qF ${shellQuote(GENERATED_TEMPLATE_MARKER)} ${shellQuote(yamlPath)} && echo 1 || echo 0
-        `, 10 * 1000);
-    if (!res || !res.success) return null;
-    return String(res.content || '').trim() == '1';
-  };
-  const stageTextBesideTarget = async (targetPath, text, label = 'YAML') => {
-    const value = String(text || '');
-    const expectedBytes = utf8ByteLength(value);
-    if (expectedBytes <= 0) {
-      return { ok: false, stagePath: '', message: `${label} 输出为空，已拒绝写入` };
-    }
-    if (expectedBytes > YAML_BRIDGE_MAX_BYTES) {
-      return {
-        ok: false,
-        stagePath: '',
-        message: `${label} 输出过大：${expectedBytes} bytes，限制 ${YAML_BRIDGE_MAX_BYTES} bytes`,
-      };
-    }
-    const token = `${Date.now()}_${createRandomString(8)}`;
-    const stagePath = `${targetPath}.kano_stage_${token}`;
-    let uploadedPath = '';
-    try {
-      uploadedPath = await uploadFileToDevice(
-        new File([value], `kano_yaml_stage_${token}.yaml`, { type: 'text/yaml' }),
-      );
-    } catch (e) {
-      return {
-        ok: false,
-        stagePath: '',
-        message: `${label} 上传暂存失败：${e && e.message ? e.message : e}`,
-      };
-    }
-
-    const stageRes = await runShellWithRoot(`
-        set -e
-        TARGET=${shellQuote(targetPath)}
-        STAGE=${shellQuote(stagePath)}
-        UPLOADED=${shellQuote(uploadedPath)}
-        DIR=${shellQuote(stagePath.replace(/\/[^/]*$/, ''))}
-        expected=${expectedBytes}
-        cleanup_yaml_upload() {
-          rc=$?
-          rm -f "$UPLOADED" 2>/dev/null || true
-          if [ "$rc" -ne 0 ]; then rm -f "$STAGE" 2>/dev/null || true; fi
-          trap - EXIT
-          exit "$rc"
-        }
-        trap cleanup_yaml_upload EXIT
-        [ -d "$DIR" ] || { echo "YAML_STAGE_DIR_MISSING: $DIR"; exit 1; }
-        [ ! -L "$TARGET" ] || { echo "YAML_TARGET_SYMLINK_REJECTED: $TARGET"; exit 1; }
-        [ -s "$UPLOADED" ] || { echo "YAML_UPLOAD_MISSING: $UPLOADED"; exit 1; }
-        uploaded_size="$(wc -c < "$UPLOADED" 2>/dev/null || echo 0)"
-        [ "$uploaded_size" = "$expected" ] || {
-          echo "YAML_UPLOAD_SIZE_MISMATCH: expected=$expected actual=$uploaded_size"
-          exit 1
-        }
-        umask 077
-        mv -f "$UPLOADED" "$STAGE" || { echo "YAML_STAGE_MOVE_FAILED: $STAGE"; exit 1; }
-        staged_size="$(wc -c < "$STAGE" 2>/dev/null || echo 0)"
-        [ "$staged_size" = "$expected" ] || {
-          echo "YAML_STAGE_SIZE_MISMATCH: expected=$expected actual=$staged_size"
-          exit 1
-        }
-        echo "YAML_STAGE_BYTES=$staged_size"
-        `, 20 * 1000, 3);
-    if (!stageRes.success) {
-      return { ok: false, stagePath: '', message: stageRes.content || `${label} 上传暂存提交失败` };
-    }
-    return { ok: true, stagePath, message: stageRes.content || '' };
-  };
-
-  const commitStagedYaml = async ({targetPath, stagePath, label = 'YAML', backup = true,
-  backupTag = 'yaml_bridge', configSource = null, preserveSecret = true, sourceStagePath = null, removeSource = false,
-  baseStagePath = null, basePath = null}) => {
-  const withBase = baseStagePath !== null;
-  const withSource = withBase || configSource !== null || sourceStagePath !== null || removeSource;
-  if (withBase && (typeof baseStagePath !== 'string' || typeof basePath !== 'string' || targetPath === CLASH_CONFIG || configSource !== null || sourceStagePath !== null || removeSource)
-    || !withBase && withSource && targetPath !== CLASH_CONFIG || configSource !== null && !['template.yaml','subscription_original','uploaded_config'].includes(configSource) || sourceStagePath !== null && typeof sourceStagePath !== 'string' || removeSource && sourceStagePath !== null) {
-    return {ok:false,content:'F50_ERROR=invalid_config_source'};
+  } catch (_) { return null; }
+}
+let activeUiConfirm = null;
+async function confirmWithDialog(id, title, bodyHtml, messageFallback, ok = '确认', cancel = '取消', opener = null, options = {}) {
+  if (typeof activeUiConfirm === 'function') {
+    const resolvedOpener = opener || (typeof document !== 'undefined' ? document.activeElement : null);
+    return activeUiConfirm(id, title, bodyHtml, ok, cancel, resolvedOpener, options);
   }
-  const safeTag = String(backupTag || 'yaml_bridge').replace(/[^A-Za-z0-9_.-]+/g, '_');
-  const script = `set -e
-umask 077
-TARGET=${shellQuote(targetPath)}
-STAGE=${shellQuote(stagePath)}
-SOURCE_FILE=${shellQuote(withBase ? basePath : CLASH_CONFIG_SOURCE_FILE)}
-SOURCE_VALUE=${shellQuote(configSource || '')}
-WITH_SOURCE=${withSource ? 1 : 0}
-SOURCE_STAGE=${shellQuote(baseStagePath || sourceStagePath || '')}
-SOURCE_DELETE=${removeSource ? 1 : 0}
-PROTECT_SECRET=${targetPath === CLASH_CONFIG && preserveSecret ? 1 : 0}
-BACKUP_REQUESTED=${backup ? 1 : 0}
-BACKUP_TAG=${shellQuote(safeTag)}
-YQ=${shellQuote(`${CLASH_DIR}/Tools/yq_linux_arm64`)}
-${buildF50YamlCommitBody(withBase)}
-`;
-  const res = await runShellWithRoot(script, 45000);
-  if (res.success) invalidateStatusSnapshot();
-  const content = String(res.content || '');
-  const field = (name) => (content.split(/\r?\n/).find(line => line.startsWith(name + '=')) || '').slice(name.length + 1);
-  return {ok:res.success === true && /^YAML_COMMIT_(?:OK|UNCHANGED)=1$/m.test(content),
-    unchanged:/^YAML_COMMIT_UNCHANGED=1$/m.test(content), backupPath:field('YAML_BACKUP'),
-    oldHash:field('YAML_OLD_HASH'),newHash:field('YAML_NEW_HASH'),content,shell:res};
-};
-
-
-  const kprBaseWriteYamlObjectAtomic = async (yamlPath, objectValue, {
-    label = 'YAML',
-    marker = '',
-    backup = true,
-    backupTag = 'yaml_bridge',
-    configSource = null,
-    preserveSecret = true,
-  } = {}) => {
-    try {
-      assertYamlRootMap(objectValue, label);
-      if (yamlPath !== CLASH_CONFIG) assertTemplateShapeForWrite(objectValue, label);
-      f50AssertSafeJsonNumbers(objectValue);
-    } catch (e) {
-      return { ok: false, content: e.message || String(e), shell: null };
+  return typeof window !== 'undefined' && typeof window.confirm === 'function' ? window.confirm(messageFallback) : false;
+}
+async function confirmF50OperationNotInFlight(opener = null) {
+  const pending = readF50OperationInFlight();
+  if (!pending) return true;
+  const started = new Date(pending.at).toLocaleTimeString();
+  const label = String(pending.label || '操作');
+  const plainMsg = `上次${label}（${started} 开始）可能仍在设备上执行。\n继续会被设备租约拒绝。仍要继续？`;
+  if (typeof activeUiConfirm !== 'function') {
+    return typeof window !== 'undefined' && typeof window.confirm === 'function' ? window.confirm(plainMsg) : false;
+  }
+  const htmlMsg = `上次${escapeHtml(label)}（${escapeHtml(started)} 开始）可能仍在设备上执行。<br>继续会被设备租约拒绝，确认仍要继续？`;
+  return confirmWithDialog('mm_operation_inflight_confirm', '检测到未结束的操作', htmlMsg, plainMsg, '仍要继续', '取消', opener);
+}
+// @f50-section:end install_core
+// @f50-section:start install_at_device
+async function installF50PackageAtDevicePath(uploaded) {
+  lastInstallDiagnostic = null;
+  try {
+    operationStage('检查旧运行环境');
+    const checked = await runShellWithRoot(buildF50InspectScript(true), 25000);
+    const text = String(checked?.content || '');
+    if (!checked?.success || !text.includes('F50_INSPECT_OK=1')) {
+      throw new Error(text || 'F50_INSTALL_CODE=old_environment_inspection_failed');
     }
-    const yamlBody = dumpConfigYaml(objectValue);
-    const text = marker ? `${marker}\n${yamlBody}` : yamlBody;
-    const staged = await stageTextBesideTarget(yamlPath, text, label);
-    if (!staged.ok) return { ok: false, content: staged.message || '', shell: null };
-    return commitStagedYaml({
-      targetPath: yamlPath,
-      stagePath: staged.stagePath,
-      label,
-      backup,
-      backupTag,
-      configSource,
-      preserveSecret,
-    });
-  };
+    const hasOld = /^F50_OLD_FOUND=1$/m.test(text);
+    operationStage(hasOld ? '清理旧环境并安装组件' : '解压、校验并安装组件');
+    // 解包 35s、启动 85s、清理与复制用户数据串行执行，150s 在慢盘上不够用。
+    const result = await runShellWithRoot(buildF50InstallScript(uploaded, text), 240000);
+    const output = String(result?.content || '');
+    const componentsInstalled = /^F50_INSTALL_COMPONENTS_OK=1$/m.test(output);
+    if (componentsInstalled) {
+      pluginArtifactsRemoved = false; f50BackendReady = false;
+      invalidateStatusSnapshot(); invalidateBinarySnapshot(); runtimePreflightCache = null;
+    }
+    if (!result?.success || result.deviceCompleted !== true || result.deviceExitCode !== 0 ||
+        !componentsInstalled || !/^F50_INSTALL_TRANSACTION_STATE=complete$/m.test(output) || !/^KANO_INSTALL_OK=1$/m.test(output)) {
+      throw new Error(output || 'F50_INSTALL_CODE=transaction_interrupted');
+    }
+    const state = (output.match(/^F50_INSTALL_STATUS=(.+)$/m) || [])[1];
+    const configState = (output.match(/^F50_CONFIG_STATE=(.+)$/m) || [])[1];
+    let message = state === 'installed_running' ? '组件已安装并启动，网络接管规则已生效'
+      : state === 'installed_waiting_network' ? '组件已安装，联网启动失败，核心保持停止。网络恢复后点“启动”即可，无需重新下载'
+      : state === 'installed_stopped' ? '组件已更新；核心保持停止，接管规则未下发'
+      : configState === 'invalid_subscription' ? '组件已安装，但订阅地址无效；请填写不含账号信息的 HTTP 或 HTTPS 订阅地址后启动'
+      : configState === 'invalid_config' ? '组件已安装，但原配置格式有误；请修正后启动'
+      : '组件已安装；尚未配置订阅，核心未启动';
+    const warning = (output.match(/^F50_INSTALL_WARNING=(.+)$/m) || [])[1];
+    const recoveredWithFallback = /^F50_CLEAN_WARNING=/m.test(output);
+    if (recoveredWithFallback) message += '；旧环境恢复曾报错，已通过兜底清理复查';
+    if (warning) message += warning === 'previous_components_retained' ? '；旧组件回滚目录已保留' : '；安装告警：' + warning;
+    lastInstallDiagnostic = {...f50Diagnostic(output), summary: message, ok: true};
+    if (refreshBootButtonState) await refreshBootButtonState();
+    clearF50OperationInFlight();
+    operationFinish(true, message);
+    createToast(safeTextToHtml(message), warning || recoveredWithFallback || state === 'installed_waiting_network' ? 'yellow' : 'green', 9000);
+    return true;
+  } catch (error) {
+    if (error?.name === 'OperationCancelled') return false;
+    // 设备已经给出明确结局（成功或缺内核这类硬错误）才清标记；用户中止时设备可能还在执行，保留提示。
+    clearF50OperationInFlight();
+    lastInstallDiagnostic = f50Diagnostic(error?.message || String(error), '安装失败：未获取到具体原因');
+    operationFinish(false, lastInstallDiagnostic.summary);
+    return false;
+  }
+}
 
+// @f50-section:end install_at_device
+async function ensureF50InstallLease() {
+  const ready = deviceTaskUncertain ? { success: false, content: 'F50_OPERATION_BUSY', deviceCompleted: false }
+    : await runShellWithRoot(':', 5000);
+  if (!/^F50_OPERATION_(?:RECOVERY_)?BUSY$/m.test(String(ready.content || ''))) return ready;
+  const recovery = await recoverF50IdleLease(false);
+  if (!recovery) return ready;
+  return recovery.released ? runShellWithRoot(':', 5000) : { ...ready, content: ready.content + '\n' + recovery.content };
+}
 
-  const ensurePolicyStorage = async () => {
-    const res = await runShellWithRoot(`
-        set -e
-        mkdir -p ${shellQuote(`${CLASH_DIR}/Tools`)} ${shellQuote(`${CLASH_PROXY_DIR}/proxies`)} ${shellQuote(CLASH_POLICY_DIR)} ${shellQuote(CLASH_SAFE_POLICY_DIR)}
-        for POLICY_FILE in ${shellQuote(CLASH_REJECT_DOMAIN_FILE)} ${shellQuote(CLASH_DIRECT_DOMAIN_FILE)} ${shellQuote(CLASH_DIRECT_IP_FILE)} ${shellQuote(CLASH_PROXY_DOMAIN_FILE)}; do
-          [ -f "$POLICY_FILE" ] || printf '# empty\\n' > "$POLICY_FILE"
-          chmod 600 "$POLICY_FILE" 2>/dev/null || true
-        done
-        ${syncSafePolicyFilesCmd()}
-        echo "POLICY_STORAGE_READY"
-        `, 20 * 1000);
-    return { ok: !!res.success, content: res.content || '', shell: res };
-  };
+const F50_UPLOAD_MARK = 'kano_f50_uploaded_package';
+async function cleanupF50UploadedPackage(uploaded = '') {
+  if (!uploaded) {
+    try { uploaded = localStorage.getItem(F50_UPLOAD_MARK) || ''; } catch (_) { return; }
+  }
+  if (!uploaded) return;
+  if (!uploaded.startsWith(F50_FILES_DIR + '/uploads/') || uploaded.includes('..')) {
+    try { localStorage.removeItem(F50_UPLOAD_MARK); } catch (_) {}
+    return;
+  }
+  const removed = await runShellWithRoot('rm -f ' + shellQuote(uploaded), 5000);
+  if (!removed?.success) throw new Error('F50_INSTALL_CODE=uploaded_package_cleanup_failed');
+  try { localStorage.removeItem(F50_UPLOAD_MARK); } catch (_) {}
+}
 
-  // TProxy 端口属于受控集合：iptables、DNS nat 与启动校验都按固定值下发，不从 options 读取。
-  const buildManagedProxyProviders = (
-    sources = [],
-    { emptyUrls = false, localFiles = false } = {},
-  ) => {
-    let cleanSources = normalizeSubSourceList(sources);
-    // A template without configured sources is an empty mapping, never a live URL placeholder.
-    const providers = {};
-    cleanSources.forEach((source) => {
-      const provider = {
-        type: localFiles || emptyUrls ? 'file' : 'http',
-        path: `./proxies/${source.name}.yaml`,
-        'health-check': {
-          enable: true,
-          url: 'https://www.gstatic.com/generate_204',
-          interval: 900,
-        },
-      };
-      if (!localFiles && !emptyUrls) {
-        provider.url = source.url;
-        provider.interval = subscriptionPreferences?.configured
-          ? (subscriptionPreferences.auto ? subscriptionPreferences.intervalHours * 3600 : 0) : 86400;
-        provider.header = {
-          'User-Agent': [currentProviderUserAgent],
-        };
+// @f50-section:start cached_archive
+async function offerCachedArchive() {
+  // 设备上可能躺着上一次没装完的整包（67MB）。只有「完整 + 与当前插件配套」才谈复用，
+  // 而且必须让用户自己选：三个下载源都是可变地址，缓存包不保证是最新的。
+  const probe = await runShellWithRoot(`set +e
+ZIP=${shellQuote(DOWNLOAD_ZIP)}
+[ -s "$ZIP" ] || { echo CACHE_ABSENT=1; exit 0; }
+command -v unzip >/dev/null 2>&1 || { echo CACHE_ABSENT=1; exit 0; }
+unzip -t "$ZIP" >/dev/null 2>&1 || { echo CACHE_INVALID=1; exit 0; }
+prefix=
+manifest=$(unzip -p "$ZIP" Tools/components.json 2>/dev/null)
+if [ -z "$manifest" ]; then
+  entry=$(unzip -l "$ZIP" 2>/dev/null | awk '/^[[:space:]]*[0-9]+[[:space:]]+[-0-9]+[[:space:]]+[0-9:]+[[:space:]]+/ {sub(/^[[:space:]]*[0-9]+[[:space:]]+[-0-9]+[[:space:]]+[0-9:]+[[:space:]]+/, ""); if ($0 ~ /\\/Tools\\/components\\.json$/) {entry=$0; count++}} END {if (count==1) print entry}')
+  [ -n "$entry" ] || { echo CACHE_INVALID=1; exit 0; }
+  prefix=\${entry%Tools/components.json}
+  manifest=$(unzip -p "$ZIP" "$entry" 2>/dev/null)
+fi
+manifest=$(printf '%s' "$manifest" | tr -d '[:space:]')
+printf '%s' "$manifest" | grep -qF '"plugin":"${F50_COMPAT_VERSION}"' || { echo CACHE_INVALID=1; exit 0; }
+printf '%s' "$manifest" | grep -qF '"controller":"${F50_COMPAT_VERSION}"' || { echo CACHE_INVALID=1; exit 0; }
+echo CACHE_OK=1
+echo "CACHE_CORE_VERSION=$(unzip -p "$ZIP" "$prefix"Tools/mihomo.version 2>/dev/null | head -n 1)"
+echo "CACHE_BYTES=$(wc -c < "$ZIP" | tr -d ' ')"
+`, 25000);
+  const text = String(probe?.content || '');
+  if (!/^CACHE_OK=1$/m.test(text)) {
+    // 不可用的缓存只会白占 67MB，顺手清掉；页面中断留下的日志一并带走。
+    if (/^CACHE_(?:ABSENT|INVALID)=1$/m.test(text)) {
+      await runShellWithRoot('rm -f ' + shellQuote(DOWNLOAD_ZIP) + ' ' + shellQuote(DOWNLOAD_LOG), 5000).catch(() => {});
+    }
+    return false;
+  }
+  const coreVersion = (text.match(/^CACHE_CORE_VERSION=(.+)$/m) || [])[1] || '未知版本';
+  const bytes = Number((text.match(/^CACHE_BYTES=(\d+)$/m) || [])[1] || 0);
+  const sizeText = bytes > 0 ? `，约 ${Math.round(bytes / 1048576)} MB` : '';
+  const plainPrompt = `设备上有一份上次没装完的组件包（内核 ${coreVersion}${sizeText}），与当前插件版本匹配。\n\n`
+    + '确定：直接安装它，不重新下载\n取消：重新下载最新包';
+  if (typeof confirmWithDialog === 'function' && typeof activeUiConfirm === 'function') {
+    const esc = typeof escapeHtml === 'function' ? escapeHtml : (v) => String(v);
+    const htmlPrompt = `设备上有一份上次没装完的组件包（内核 <strong>${esc(coreVersion)}</strong>${esc(sizeText)}），与当前插件版本匹配。<br><br>选择“安装缓存包”可省去重新下载；如需最新组件包请选择“重新下载”。`;
+    return confirmWithDialog('mm_cached_archive_confirm', '复用上次下载的组件包？', htmlPrompt, plainPrompt, '安装缓存包', '重新下载');
+  }
+  return window.confirm(plainPrompt);
+}
+// @f50-section:end cached_archive
+async function installF50PackageFromNetwork() {
+  return runCriticalOperation('安装核心', async () => {
+    if (!(await confirmF50OperationNotInFlight())) return false;
+    lastInstallDiagnostic = null;
+    operationStage('获取安装锁');
+    const ready = await ensureF50InstallLease();
+    if (!ready.success) {
+      lastInstallDiagnostic = f50Diagnostic(ready.content);
+      operationFinish(false, lastInstallDiagnostic.summary);
+      return false;
+    }
+    try { await cleanupF50UploadedPackage(); }
+    catch (error) {
+      if (error?.name === 'OperationCancelled') throw error;
+      lastInstallDiagnostic = f50Diagnostic(error?.message || String(error));
+      operationFinish(false, lastInstallDiagnostic.summary);
+      return false;
+    }
+    // 页面中断或安装事务失败时保留完整包，下次可离线重试。
+    // 能复用就省一次 67MB 传输；不能复用（缺失/损坏/版本不配套）就地清掉。
+    operationStage('检查缓存组件包');
+    const reuseCached = await offerCachedArchive();
+    markF50OperationInFlight('安装');
+    if (reuseCached) operationStage('复用上次下载的组件包');
+    const archive = reuseCached
+      ? { ok: true, source: 'cached', message: '', content: '' }
+      : await downloadCoreArchive();
+    if (!archive.ok) {
+      if (archive.stage !== 'lease') clearF50OperationInFlight();
+      const detail = archive.content || archive.message || '组件包下载失败';
+      lastInstallDiagnostic = f50Diagnostic(detail);
+      operationFinish(false, '组件包下载失败');
+      return false;
+    }
+    const installed = await installF50PackageAtDevicePath(DOWNLOAD_ZIP);
+    if (installed) {
+      const cache = [DOWNLOAD_ZIP, DOWNLOAD_LOG, DOWNLOAD_SOURCE_FILE];
+      for (const id of [1, 2, 3]) {
+        const part = DOWNLOAD_ZIP + '.new.mirror' + id;
+        cache.push(part, part + '.resume', part + '.headers');
       }
-      providers[source.name] = provider;
-    });
-    return providers;
-  };
-
-  const buildManagedRuleProviders = () => ({
-    kano_reject_domain: {
-      type: 'file',
-      behavior: 'classical',
-      path: CLASH_SAFE_REJECT_DOMAIN_FILE,
-      format: 'text',
-    },
-    kano_direct_domain: {
-      type: 'file',
-      behavior: 'classical',
-      path: CLASH_SAFE_DIRECT_DOMAIN_FILE,
-      format: 'text',
-    },
-    kano_direct_ip: {
-      type: 'file',
-      behavior: 'classical',
-      path: CLASH_SAFE_DIRECT_IP_FILE,
-      format: 'text',
-    },
-    kano_proxy_domain: {
-      type: 'file',
-      behavior: 'classical',
-      path: CLASH_SAFE_PROXY_DOMAIN_FILE,
-      format: 'text',
-    },
-  });
-
-  const buildManagedFallbackRules = (proxyGroup = 'Proxy') => [
-    'RULE-SET,kano_reject_domain,REJECT',
-    'RULE-SET,kano_direct_domain,DIRECT',
-    'RULE-SET,kano_direct_ip,DIRECT',
-    `RULE-SET,kano_proxy_domain,${proxyGroup}`,
-    'GEOSITE,private,DIRECT',
-    'GEOSITE,cn,DIRECT',
-    'GEOIP,cn,DIRECT,no-resolve',
-    'GEOSITE,apple@cn,DIRECT',
-    'GEOSITE,microsoft@cn,DIRECT',
-    'GEOSITE,steam@cn,DIRECT',
-    `GEOSITE,geolocation-!cn,${proxyGroup}`,
-    `MATCH,${proxyGroup}`,
-  ];
-
-  const applyManagedDashboardFields = (config, { preserveConfig = false } = {}) => {
-    assertYamlRootMap(config, '配置');
-    // unified-delay 不参与接管、路由与面板校验，仅在用户未设置时补默认值。
-    const needsUnifiedDelay = !preserveConfig && !Object.prototype.hasOwnProperty.call(config, 'unified-delay');
-    const changed = config['external-ui'] == null
-      || Object.prototype.hasOwnProperty.call(config, 'external-ui-name')
-      || config['external-ui-url'] == null
-      || needsUnifiedDelay;
-    config['external-ui'] ??= ZASHBOARD_UI_DIR;
-    config['external-ui-url'] ??= ZASHBOARD_UI_URL;
-    if (needsUnifiedDelay) config['unified-delay'] = true;
-    delete config['external-ui-name'];
-    return changed;
-  };
-
-  const applyRequiredF50Fields = (config, {
-    preservedSecret = '',
-    preserveConfig = false,
-  } = {}) => {
-    assertYamlRootMap(config, '配置');
-    if (typeof config['external-controller'] != 'string' || !config['external-controller'].trim()) {
-      config['external-controller'] = `0.0.0.0:${F50_PORTS.controller}`;
+      const removed = await runShellWithRoot('rm -f ' + cache.map(shellQuote).join(' '), 5000)
+        .catch(error => ({success:false, content:f50Diagnostic(error?.message || String(error)).details}));
+      if (!removed?.success && lastInstallDiagnostic) lastInstallDiagnostic.details += '\nF50_INSTALL_WARNING=download_cache_cleanup_failed';
     }
-    applyManagedDashboardFields(config, { preserveConfig });
-    if (typeof config.secret != 'string' || !config.secret.trim()) config.secret = preservedSecret || F50_DEFAULT_SECRET;
-    if (!Object.prototype.hasOwnProperty.call(config, 'proxies')) config.proxies = [];
-    return config;
-  };
+    return installed;
+  }, null, true);
+}
 
-  const normalizeManagedProxyGroups = (config, providerNames = [], renamedProviders = null) => {
-    if (config['proxy-groups'] != null && !Array.isArray(config['proxy-groups'])) {
-      throw new Error('proxy-groups 必须是数组');
-    }
-    let groups = Array.isArray(config['proxy-groups']) ? cloneJsonValue(config['proxy-groups']) : [];
-    let createdFallback = false;
-    if (groups.length == 0) {
-      createdFallback = true;
-      groups = [
-        {
-          name: 'Proxy',
-          type: 'select',
-          proxies: ['Auto', 'DIRECT'],
-          use: providerNames.slice(),
-        },
-        {
-          name: 'Auto',
-          type: 'url-test',
-          url: 'https://www.gstatic.com/generate_204',
-          interval: 900,
-          tolerance: 80,
-          use: providerNames.slice(),
-        },
-      ];
-    }
-    const names = new Set();
-    groups.forEach((group, index) => {
-      if (!isPlainYamlObject(group)) throw new Error(`proxy-groups[${index}] 必须是映射对象`);
-      const name = String(group.name || '');
-      if (!name.trim()) throw new Error(`proxy-groups[${index}] 缺少非空 name`);
-      if (names.has(name)) throw new Error(`proxy-groups 存在重复组名：${name}`);
-      names.add(name);
-      group.name = name;
-      if (Object.prototype.hasOwnProperty.call(group, 'use')) {
-        if (!Array.isArray(group.use) || group.use.some(name => typeof name !== 'string')) {
-          throw new Error(`proxy-groups[${index}].use 必须是字符串数组`);
+async function chooseF50Package() {
+  if (!f50PackageInput) {
+    f50PackageInput = document.createElement('input');
+    f50PackageInput.type = 'file';
+    f50PackageInput.accept = '.zip,application/zip';
+    f50PackageInput.hidden = true;
+    document.body.appendChild(f50PackageInput);
+    f50PackageInput.onchange = async () => {
+      const file = f50PackageInput.files && f50PackageInput.files[0];
+    f50PackageInput.value = '';
+    if (!file) return;
+    await runCriticalOperation('安装核心', async () => {
+        if (!(await confirmF50OperationNotInFlight())) return false;
+        lastInstallDiagnostic = null;
+        let uploaded = '';
+        let startedInstall = false;
+        try {
+          operationStage('检查本地组件包');
+          const header = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+          if (header.length !== 4 || header[0] !== 0x50 || header[1] !== 0x4b || header[2] !== 0x03 || header[3] !== 0x04) {
+            throw new Error('所选文件不是 ZIP 组件包；请重新选择完整的组件包。');
+          }
+          operationStage('获取安装锁');
+          const ready = await ensureF50InstallLease();
+          if (!ready.success) throw new Error(ready.content);
+          await cleanupF50UploadedPackage();
+          markF50OperationInFlight('安装');
+          operationStage('上传组件包');
+          uploaded = await uploadFileToDevice(file);
+          try { localStorage.setItem(F50_UPLOAD_MARK, uploaded); } catch (_) {}
+          startedInstall = true;
+          return await installF50PackageAtDevicePath(uploaded);
+        } catch (error) {
+          if (error?.name === 'OperationCancelled') return false;
+          if (!startedInstall) clearF50OperationInFlight();
+          lastInstallDiagnostic = f50Diagnostic(error && (error.message || String(error)));
+          operationFinish(false, lastInstallDiagnostic.summary);
+          return false;
+        } finally {
+          if (uploaded) {
+            try {
+              await cleanupF50UploadedPackage(uploaded);
+            } catch (cleanupError) {
+              if (cleanupError?.name !== 'OperationCancelled') {
+                if (lastInstallDiagnostic) lastInstallDiagnostic.details += '\nF50_INSTALL_WARNING=uploaded_package_cleanup_failed';
+                createToast('临时上传文件删除失败；安装结果未受影响。', 'yellow', 7000);
+              }
+            }
+          }
         }
-        // 引用的 provider 被合并或删除时映射为空数组，原样保留（删掉的槽位就不该再被引用）。
-        // 只有在整个 use 被清空、组又没有 proxies 时才会被核心以 "use or proxies missing" 拒绝，
-        // 那时回落到当前全部 provider，比让整份配置校验失败好。
-        let useFallback = false;
-        group.use = group.use.flatMap(name => {
-          const mapped = renamedProviders && Object.prototype.hasOwnProperty.call(renamedProviders, name)
-            ? renamedProviders[name] : null;
-          if (mapped) return mapped;
-          if (providerNames.includes(name)) return [name];
-          useFallback = true;
-          return [];
-        });
-        if (useFallback) group.use.push(...providerNames.filter(name => !group.use.includes(name)));
-        if (!group.use.length && providerNames.length
-          && !(Array.isArray(group.proxies) && group.proxies.length)) group.use = providerNames.slice();
-      }
-    });
-    config['proxy-groups'] = groups;
-    return { groups, proxyGroup: groups[0] ? groups[0].name : 'Proxy', createdFallback };
+      }, null, true);
+    };
+  }
+  f50PackageInput.click();
+}
+  let ruleModeStatusRequestId = 0;
+  const refreshRuleModeStatus = async () => {
+    if (!document.querySelector('#mm_rule_mode_status')) return null;
+    const requestId = ++ruleModeStatusRequestId;
+    const status = await readStatusSnapshot();
+    if (requestId != ruleModeStatusRequestId) return status;
+    const el = document.querySelector('#mm_rule_mode_status');
+    if (!el) return status;
+    const configLabel = status.configReadStatus == 'missing'
+      ? '运行配置未找到'
+      : status.configReadStatus == 'invalid'
+        ? '运行配置解析失败'
+        : status.configReadStatus === 'unavailable' ? '未能解析配置' : '运行配置已加载';
+    const parts = [
+      status.configSource == 'uploaded_config' ? '自定义配置' : status.mode == 'original' || status.configSource == 'subscription_original' ? '旧订阅原配置（待迁移）' : '模板规则',
+      configLabel,
+      status.failedStage ? `失败阶段：${status.failedStage}` : '',
+    ].filter(Boolean);
+    setText(el, parts.join(' · '));
+    return status;
   };
 
-  const MANAGED_RULE_SET_PATTERN = /^RULE-SET\s*,\s*kano_(reject_domain|direct_domain|direct_ip|proxy_domain)\s*,/;
-  const removeLegacyManagedRulePrefix = (rules = [], proxyGroup = 'Proxy') => {
-    let output = rules.slice();
-    const expected = buildManagedFallbackRules(proxyGroup);
-    const legacyProxy = buildManagedFallbackRules('Proxy');
-    const prefixMatches = output.length >= expected.length && output.slice(0, expected.length).every((rule, index) => {
-      return rule === expected[index] || rule === legacyProxy[index];
-    });
-    if (prefixMatches) {
-      output = output.slice(expected.length);
-      if (output[0] === `MATCH,${proxyGroup}` || output[0] === 'MATCH,Proxy') output = output.slice(1);
+
+  const waitForLanHost = async (tries = 20) => {
+    for (let i = 0; i < tries; i++) {
+      const data = typeof UFI_DATA !== 'undefined' ? UFI_DATA : window.UFI_DATA;
+      if (data && data.lan_ipaddr) return data.lan_ipaddr;
+      const host = (window.location && window.location.hostname) || '';
+      if (/^\d+\.\d+\.\d+\.\d+$/.test(host) || host.startsWith('[')) return host;
+      await wait(100);
     }
-    return output.filter((rule) => !MANAGED_RULE_SET_PATTERN.test(String(rule).trim()));
+    return (window.location && window.location.hostname) || '127.0.0.1';
   };
 
-  const applyManagedRules = (config, { generated = false, proxyGroup = 'Proxy' } = {}) => {
-    if (config.rules != null && !Array.isArray(config.rules)) {
-      throw new Error('rules 必须是数组');
-    }
-    if (config['rule-providers'] != null && !isPlainYamlObject(config['rule-providers'])) {
-      throw new Error('rule-providers 必须是映射对象');
-    }
-    const rules = Array.isArray(config.rules) ? config.rules.slice() : [];
-    const cleaned = rules.length > 0 && !generated ? removeLegacyManagedRulePrefix(rules, proxyGroup) : [];
-    if (cleaned.length > 0) {
-      if (config['rule-providers'] != null) {
-        const providers = { ...config['rule-providers'] };
-        delete providers.kano_reject_domain;
-        delete providers.kano_direct_domain;
-        delete providers.kano_direct_ip;
-        delete providers.kano_proxy_domain;
-        if (Object.keys(providers).length > 0) config['rule-providers'] = providers;
-        else delete config['rule-providers'];
+  const buildPanelUrl = async () => {
+    if (panelLoadPromise) return panelLoadPromise;
+    zashboardPanelUrl = '';
+    const generation = statusSnapshotGeneration;
+    const loadPromise = (async () => {
+      const guard = await ensureZashboardPanelReady();
+      if (!guard.ok) throw new Error(guard.message || 'Zashboard 校验失败');
+      if (guard.repaired) createToast('面板配置或文件已自动修复', 'yellow', 7000);
+      const hostPromise = waitForLanHost();
+      try {
+        const [host, info] = await Promise.all([hostPromise, buildControllerInfo()]);
+        const url = `http://${host}:${info.port || F50_PORTS.controller}/ui/?_f50=${Date.now()}#/`;
+        if (panelLoadPromise === loadPromise && generation === statusSnapshotGeneration && !info.usingFallbackController) zashboardPanelUrl = url;
+        return url;
+      } catch (e) {
+        console.error(e);
+        const host = await hostPromise;
+        return `http://${host}:${F50_PORTS.controller}/ui/?_f50=${Date.now()}#/`;
       }
-      config.rules = cleaned;
+    })();
+    panelLoadPromise = loadPromise;
+    try {
+      return await loadPromise;
+    } finally {
+      if (panelLoadPromise === loadPromise) panelLoadPromise = null;
+    }
+  };
+
+  let currentRuntimeUiState = { state: 'unknown', text: '猫猫' };
+  const updateRuntimeGuidance = () => {
+    const { state, text } = currentRuntimeUiState;
+    const isMissing = state === 'stopped' && /未安装/.test(String(text || ''));
+    const bar = document.querySelector('#IFRAME_KANO .kano-mm-quick-bar');
+    if (bar) {
+      const msgEl = bar.querySelector('.kano-mm-quick-text');
+      const actionBtn = bar.querySelector('.kano-mm-quick-primary');
+      const secondaryBtn = bar.querySelector('.kano-mm-quick-secondary');
+      if (state === 'healthy') {
+        bar.hidden = true;
+      } else if (isMissing) {
+        bar.hidden = false;
+        setText(msgEl, '尚未安装猫猫核心组件：请联网安装或导入本地组件包。');
+        if (actionBtn) { actionBtn.textContent = '联网安装核心'; actionBtn.dataset.quickAction = 'install_or_start'; actionBtn.hidden = false; }
+        if (secondaryBtn) { secondaryBtn.textContent = '导入本地组件包'; secondaryBtn.dataset.quickAction = 'local_package'; secondaryBtn.hidden = false; }
+      } else if (state === 'stopped') {
+        bar.hidden = false;
+        setText(msgEl, '核心当前未运行：点击启动即可接管网络并启用面板。');
+        if (actionBtn) { actionBtn.textContent = '启动猫猫'; actionBtn.dataset.quickAction = 'install_or_start'; actionBtn.hidden = false; }
+        if (secondaryBtn) { secondaryBtn.textContent = '订阅设置'; secondaryBtn.dataset.quickAction = 'sub'; secondaryBtn.hidden = false; }
+      } else if (state === 'error') {
+        bar.hidden = false;
+        setText(msgEl, '核心进程存在但控制 API 未通：建议先检查运行日志或面板连接配置。');
+        if (actionBtn) { actionBtn.textContent = '查看状态与日志'; actionBtn.dataset.quickAction = 'logs'; actionBtn.hidden = false; }
+        if (secondaryBtn) { secondaryBtn.textContent = '面板连接'; secondaryBtn.dataset.quickAction = 'controller'; secondaryBtn.hidden = false; }
+      } else {
+        bar.hidden = true;
+      }
+    }
+    const wrap = document.querySelector('#mm_web_panel_wrap');
+    if (wrap) {
+      const emptyBox = wrap.querySelector('.kano-mm-web-empty');
+      const emptyTitle = wrap.querySelector('.kano-mm-web-empty-title');
+      const emptyDesc = wrap.querySelector('.kano-mm-web-empty-desc');
+      const emptyBtn = wrap.querySelector('.kano-mm-web-empty-btn');
+      const iframe = document.querySelector('#mm_iframe');
+      const hasLiveSrc = !!(iframe && iframe.getAttribute('src') && iframe.getAttribute('src') !== 'about:blank');
+      if (emptyBox) {
+        if (state === 'healthy' && hasLiveSrc) {
+          emptyBox.hidden = true;
+        } else if (!hasLiveSrc || state === 'stopped' || state === 'error') {
+          emptyBox.hidden = false;
+          if (isMissing) {
+            setText(emptyTitle, '组件尚未安装');
+            setText(emptyDesc, '请先安装猫猫组件包；安装完成后将自动加载内置 Web 面板。');
+            if (emptyBtn) { emptyBtn.textContent = '联网安装核心'; emptyBtn.dataset.quickAction = 'install_or_start'; emptyBtn.hidden = false; }
+          } else if (state === 'stopped') {
+            setText(emptyTitle, '核心未运行');
+            setText(emptyDesc, '当前核心处于停止状态，启动后可在此查看节点与实时连接。');
+            if (emptyBtn) { emptyBtn.textContent = '启动猫猫'; emptyBtn.dataset.quickAction = 'install_or_start'; emptyBtn.hidden = false; }
+          } else if (state === 'error') {
+            setText(emptyTitle, '控制 API 暂不可用');
+            setText(emptyDesc, '核心已启动但控制接口未响应，可打开“状态与日志”或检查“面板连接”。');
+            if (emptyBtn) { emptyBtn.textContent = '查看状态与日志'; emptyBtn.dataset.quickAction = 'logs'; emptyBtn.hidden = false; }
+          } else {
+            setText(emptyTitle, 'Web 面板尚未加载');
+            setText(emptyDesc, '点击上方或右上角“刷新面板”尝试加载控制界面。');
+            if (emptyBtn) { emptyBtn.textContent = '加载面板'; emptyBtn.dataset.quickAction = 'refresh_panel'; emptyBtn.hidden = false; }
+          }
+        }
+      }
+    }
+  };
+
+  function renderRuntimeStatus(state, text, label = document.querySelector('#running_mm')) {
+    currentRuntimeUiState = { state, text };
+    if (typeof updateRuntimeGuidance === 'function') updateRuntimeGuidance();
+    if (!label) return;
+    resetChildren(label);
+    const dot = document.createElement('span');
+    dot.className = 'mm-status-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    const color = { healthy: '#38c878', stopped: '#ef646a', error: '#ef646a', checking: '#e6b652', unknown: '#8b96a6' }[state] || '#8b96a6';
+    Object.assign(dot.style, { display: 'inline-block', flex: '0 0 10px', width: '10px', height: '10px', borderRadius: '50%', backgroundColor: color, boxShadow: '0 0 0 3px ' + color + '20' });
+    const caption = document.createElement('span');
+    caption.className = 'mm-status-text'; caption.textContent = text;
+    Object.assign(label.style, { display: 'inline-flex', alignItems: 'center', gap: '8px' });
+    label.dataset.state = state;
+    label.setAttribute('aria-label', text);
+    label.appendChild(dot); label.appendChild(caption);
+  }
+
+  let runningStatusRequestId = 0;
+  const isMMRunning = async (runtimeSnapshot = null) => {
+    const requestId = ++runningStatusRequestId;
+    const label = document.querySelector('#running_mm');
+    try {
+      const snapshot = runtimeSnapshot && Object.prototype.hasOwnProperty.call(runtimeSnapshot, 'corePid')
+        ? runtimeSnapshot : await readStatusSnapshot();
+      const pid = String(snapshot.corePid || '');
+      if (requestId !== runningStatusRequestId) return !!pid;
+      if (snapshot.processReadStatus === 'unavailable') {
+        renderRuntimeStatus('unknown', '猫猫 - 进程状态无法读取', label);
+        return false;
+      }
+      if (!pid && snapshot.installState === 'missing') {
+        renderRuntimeStatus('stopped', '猫猫 - 未安装', label);
+        return false;
+      }
+      renderRuntimeStatus(pid ? 'checking' : 'stopped', pid ? '猫猫 - 检查 API' : '猫猫 - 已停止', label);
+      // Badges are supplementary: they must not delay the API indicator.
+      Promise.allSettled([refreshRuleModeStatus(), refreshModeBadge()]);
+      let apiOk = snapshot.apiOk === true;
+      if (pid && typeof snapshot.apiOk !== 'boolean') {
+        const info = snapshot.externalController !== undefined ? { ...normalizeController(snapshot.externalController || `127.0.0.1:${F50_PORTS.controller}`), secret: snapshot.secret || '', secretSet: !!snapshot.secret } : null;
+        const version = await callMihomoApi('/version', 'GET', null, info, 3, { corePid: pid });
+        apiOk = !!version.success;
+      }
+      if (requestId === runningStatusRequestId) renderRuntimeStatus(apiOk ? 'healthy' : pid ? 'error' : 'stopped',
+        apiOk ? '猫猫 - API 正常' : pid ? '猫猫 - API 未通' : '猫猫 - 已停止', label);
+      return !!pid;
+    } catch (error) {
+      if (requestId === runningStatusRequestId) renderRuntimeStatus('unknown', '猫猫 - 状态无法读取', label);
+      return false;
+    }
+  };
+  // 外层也需调整宽度，否则宿主默认的窄窗口会继续限制内容。
+  const fitDialogWidth = (el, target, maxWidth = 760) => {
+    if (!el || !target || target.nodeType !== 1) return;
+    target.classList.add('kano-dialog');
+    target.style.boxSizing = 'border-box';
+    target.style.width = '100%';
+    target.style.maxWidth = '100%';
+    const apply = () => {
+      try {
+        const viewport = document.documentElement.clientWidth || window.innerWidth || 0;
+        if (!viewport) return;
+        const limits = [viewport - 32];
+        const parent = el.parentElement?.id === 'toastContainer' ? el.parentElement.parentElement : el.parentElement;
+        if (parent && parent.clientWidth) limits.push(parent.clientWidth - 32);
+        const room = Math.min.apply(null, limits);
+        if (room <= 0) return;
+        el.style.boxSizing = 'border-box';
+        el.style.width = Math.min(maxWidth, Math.floor(room)) + 'px';
+        el.style.maxWidth = 'calc(100vw - 32px)';
+      } catch (_) { /* 拿不到布局信息时保留默认宽度 */ }
+    };
+    apply();
+    // 首次调用可能发生在弹窗插入文档之前（量到 0），下一帧布局完成后再校正一次。
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(apply);
+  };
+
+  const keyboardDialogs = [];
+  const topKeyboardDialog = () => {
+    while (keyboardDialogs.length && !keyboardDialogs[keyboardDialogs.length - 1].el.isConnected) {
+      keyboardDialogs.pop();
+    }
+    return keyboardDialogs[keyboardDialogs.length - 1];
+  };
+  const ensureDialogButtonTypes = (root) => {
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+    Array.from(root.querySelectorAll('button:not([type])')).forEach((btn) => { btn.type = 'button'; });
+  };
+  const getDialogFocusables = (el) => {
+    if (!el || typeof el.querySelectorAll !== 'function') return [];
+    const selector = 'button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, a[href], [tabindex]:not([tabindex="-1"])';
+    return Array.from(el.querySelectorAll(selector)).filter((node) => {
+      if (!node || node.disabled || node.hidden) return false;
+      const details = node.closest && node.closest('details');
+      if (details && !details.open && node.tagName !== 'SUMMARY') return false;
+      return true;
+    });
+  };
+  const onDialogKeydown = (event) => {
+    const dialog = topKeyboardDialog();
+    if (!dialog) {
+      document.removeEventListener('keydown', onDialogKeydown);
       return;
     }
-    config['rule-providers'] = {
-      ...(isPlainYamlObject(config['rule-providers']) ? config['rule-providers'] : {}),
-      ...buildManagedRuleProviders(),
-    };
-    config.rules = buildManagedFallbackRules(proxyGroup);
+    if (event.key === 'Tab') {
+      const focusables = getDialogFocusables(dialog.el);
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (!dialog.el.contains(active) || active === first) {
+          event.preventDefault();
+          last.focus({ preventScroll: true });
+        }
+      } else if (!dialog.el.contains(active) || active === last) {
+        event.preventDefault();
+        first.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.repeat) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dialog.dismiss.click();
   };
-
-  const validateManagedConfigObject = (config, {
-    expectedProviderCount = null,
-    requireProviderUrls = false,
-  } = {}) => {
-    assertYamlRootMap(config, '配置');
-    if (!isPlainYamlObject(config['proxy-providers'])) throw new Error('proxy-providers 必须是映射对象');
-    const providerEntries = Object.entries(config['proxy-providers']);
-    if (expectedProviderCount != null && providerEntries.length != expectedProviderCount) {
-      throw new Error(`proxy-providers 数量不匹配：expected=${expectedProviderCount} actual=${providerEntries.length}`);
-    }
-    providerEntries.forEach(([name, provider]) => {
-      if (!name.trim() || !isPlainYamlObject(provider)) throw new Error(`proxy-provider ${name || '<empty>'} 格式无效`);
-      if (provider.type == 'http' && requireProviderUrls && !isHttpUrl(provider.url || '')) {
-        throw new Error(`proxy-provider ${name} 缺少有效 http/https URL`);
+  const bindDialogKeyboard = (el, close, opener, dismiss, initialFocus = dismiss) => {
+    topKeyboardDialog();
+    ensureDialogButtonTypes(el);
+    if (el && typeof el.setAttribute === 'function') {
+      if (!el.getAttribute('role')) el.setAttribute('role', 'dialog');
+      if (!el.getAttribute('aria-modal')) el.setAttribute('aria-modal', 'true');
+      if (!el.getAttribute('aria-label') && !el.getAttribute('aria-labelledby')) {
+        const heading = typeof el.querySelector === 'function' && (el.querySelector('.title') || el.querySelector('.kp-title'));
+        if (heading && heading.textContent) el.setAttribute('aria-label', String(heading.textContent).trim());
       }
-      if (provider.type == 'file' && !String(provider.path || '').trim()) {
-        throw new Error(`proxy-provider ${name} 缺少本地 path`);
+    }
+    const dialog = { el, dismiss };
+    keyboardDialogs.push(dialog);
+    document.addEventListener('keydown', onDialogKeydown);
+    initialFocus.focus({ preventScroll: true });
+    return () => {
+      const restoreFocus = topKeyboardDialog() === dialog;
+      const index = keyboardDialogs.indexOf(dialog);
+      if (index < 0) return;
+      keyboardDialogs.splice(index, 1);
+      if (!topKeyboardDialog()) document.removeEventListener('keydown', onDialogKeydown);
+      close();
+      if (!restoreFocus || !opener?.isConnected) return;
+      if (opener.dataset.kanoBusy !== '1') {
+        opener.focus({ preventScroll: true });
+        return;
       }
-      if (!['http', 'file', 'inline'].includes(provider.type)) {
-        throw new Error(`proxy-provider ${name} 类型不支持：${provider.type || '<empty>'}`);
-      }
-    });
-    if (!Array.isArray(config['proxy-groups'])) throw new Error('proxy-groups 必须是数组');
-    const names = new Set();
-    config['proxy-groups'].forEach((group, index) => {
-      if (!isPlainYamlObject(group)) throw new Error(`proxy-groups[${index}] 必须是映射对象`);
-      const name = String(group.name || '');
-      if (!name.trim()) throw new Error(`proxy-groups[${index}] 缺少 name`);
-      if (names.has(name)) throw new Error(`proxy-groups 存在重复组名：${name}`);
-      names.add(name);
-    });
-    if (!Array.isArray(config.rules)) throw new Error('rules 必须是数组');
-    if (config.rules.length == 0) throw new Error('rules 为空，拒绝生成无规则配置');
-    if (config.proxies != null && !Array.isArray(config.proxies)) throw new Error('proxies 必须是数组');
-    if (config['rule-providers'] != null && !isPlainYamlObject(config['rule-providers'])) {
-      throw new Error('rule-providers 必须是映射对象');
-    }
-    return true;
-  };
-
-  const normalizeManagedTemplateObject = (rawConfig, sources = [], {
-    generated = false,
-    emptyProviderUrls = true,
-    localProviderFiles = false,
-  } = {}) => {
-    const config = cloneJsonValue(assertYamlRootMap(rawConfig, 'template.yaml'));
-    const providerNames = providerNamesForTemplate(sources);
-    // 生成的模板统一补默认面板字段；用户已有模板则尊重其 unified-delay 设置。
-    applyRequiredF50Fields(config, { preserveConfig: !generated });
-    delete config['Proxy-Providers'];
-    delete config['proxy-Providers'];
-    delete config['Proxy-providers'];
-    const originalProviders = config['proxy-providers'] == null ? {} : config['proxy-providers'];
-    if (!isPlainYamlObject(originalProviders)) throw new Error('proxy-providers 必须是映射对象');
-    const cleanSources = normalizeSubSourceList(sources);
-    const managedFile = ([name, provider]) => provider && provider.type === 'file'
-      && /^Provider[1-9]\d*$/.test(name) && provider.path === `./proxies/${name}.yaml`;
-    const entries = Object.entries(originalProviders);
-    const managedSlot = (name) => /^Provider[1-9]\d*$/.test(name);
-    const candidates = entries.filter(entry => entry[1] && entry[1].type === 'http' || managedFile(entry));
-    const used = new Set(), bindings = new Map();
-    // 中间模板的受管 file 已有稳定身份，不能被同 URL 的 HTTP 别名替换。
-    for (const source of cleanSources) {
-      const matched = candidates.find(entry => managedFile(entry) && entry[0] === source.name);
-      if (matched) { bindings.set(source.name, matched); used.add(matched[0]); }
-    }
-    // 其余先按 URL 匹配全部来源，避免删掉首个订阅后错用它的覆写。
-    for (const source of cleanSources) {
-      if (bindings.has(source.name)) continue;
-      const matches = candidates.filter(([name, provider]) => !used.has(name) && provider.type === 'http' && provider.url === source.url);
-      const matched = matches.find(([name]) => name === source.name) || matches[0];
-      if (matched) { bindings.set(source.name, matched); used.add(matched[0]); }
-    }
-    // 只有受管槽位（ProviderN）能按位置回收给剩余来源。用户自建的其它 http provider 不参与，
-    // 否则旧订阅留下的 override/filter 会被静默套到另一个订阅上。
-    for (const source of cleanSources) {
-      if (bindings.has(source.name)) continue;
-      const matched = candidates.find(([name, provider]) => !used.has(name) && managedSlot(name) && !cleanSources.some(source => provider.url === source.url));
-      if (matched) { bindings.set(source.name, matched); used.add(matched[0]); }
-    }
-    const renamedProviders = Object.fromEntries(candidates.map(([name]) => [name, []]));
-    for (const [name, bound] of bindings) renamedProviders[bound[0]] = [name];
-    const aliases = candidates.filter(([name, provider]) => !used.has(name) && provider.type === 'http'
-      && cleanSources.some(source => provider.url === source.url));
-    // 未绑定也不是别名的槽位直接丢弃：它对应已删除的订阅，留着会继续去下载那个地址。
-    const manual = entries.filter(entry => !candidates.includes(entry)).filter(([name, provider]) => {
-      const cache = provider && provider.type === 'file' && /^\.\/proxies\/(Provider[1-9]\d*)\.yaml$/.exec(provider.path || '');
-      if (!cache || !Object.prototype.hasOwnProperty.call(renamedProviders, cache[1])) return true;
-      const target = renamedProviders[cache[1]][0];
-      if (!target) { renamedProviders[name] = []; return false; }
-      provider.path = `./proxies/${target}.yaml`;
-      return true;
-    });
-    const providers = {};
-    for (const [name, provider] of manual) {
-      let target = name;
-      while (providerNames.includes(target) || Object.prototype.hasOwnProperty.call(providers, target)
-        || target !== name && Object.prototype.hasOwnProperty.call(originalProviders, target)) target += '_alias';
-      Object.defineProperty(providers, target, { value: provider, enumerable: true, writable: true, configurable: true });
-      if (target !== name) renamedProviders[name] = [target];
-    }
-    const defaults = buildManagedProxyProviders(cleanSources, { emptyUrls: emptyProviderUrls, localFiles: localProviderFiles });
-    for (const source of cleanSources) {
-      const bound = bindings.get(source.name), previous = bound ? bound[1] : {};
-      const provider = { ...defaults[source.name], ...cloneJsonValue(previous), type: defaults[source.name].type, path: defaults[source.name].path };
-      if (provider.type === 'http') {
-        provider.url = source.url;
-        if (subscriptionPreferences?.configured) provider.interval = defaults[source.name].interval;
-        if (provider.header != null && !isPlainYamlObject(provider.header)) throw new Error(`proxy-provider ${source.name}.header 必须是映射对象`);
-        provider.header = { ...(provider.header || {}), 'User-Agent': defaults[source.name].header['User-Agent'] };
-      } else delete provider.url;
-      providers[source.name] = provider;
-      if (bound) renamedProviders[bound[0]] = [source.name];
-    }
-    for (const [name, previous] of aliases) {
-      let target = name;
-      while (Object.prototype.hasOwnProperty.call(providers, target)
-        || target !== name && Object.prototype.hasOwnProperty.call(originalProviders, target)) target += '_alias';
-      const provider = cloneJsonValue(previous);
-      if (localProviderFiles) {
-        const source = cleanSources.find(source => source.url === provider.url);
-        provider.type = 'file';
-        provider.path = `./proxies/${source.name}.yaml`;
-        delete provider.url;
-      }
-      Object.defineProperty(providers, target, { value: provider, enumerable: true, writable: true, configurable: true });
-      renamedProviders[name] = [target];
-    }
-    config['proxy-providers'] = providers;
-    const groupResult = normalizeManagedProxyGroups(config, Object.keys(providers), renamedProviders);
-    applyManagedRules(config, { generated, proxyGroup: groupResult.proxyGroup });
-    validateManagedConfigObject(config, {
-      expectedProviderCount: providerNames.length + manual.length + aliases.length,
-      requireProviderUrls: !emptyProviderUrls,
-    });
-    return {
-      config,
-      providerNames,
-      proxyGroup: groupResult.proxyGroup,
-      rulesCount: config.rules.length,
-      groupCount: config['proxy-groups'].length,
+      const observer = new MutationObserver(() => {
+        if (opener.dataset.kanoBusy === '1') return;
+        observer.disconnect();
+        const active = document.activeElement;
+        if (opener.isConnected && (active === document.body || el.contains(active))) {
+          opener.focus({ preventScroll: true });
+        }
+      });
+      observer.observe(opener, { attributes: true, attributeFilter: ['disabled'] });
     };
   };
 
-  const buildF50TemplateObject = (sources = [], controllerSettings = {}) => ({
-    port: F50_PORTS.http,
-    'socks-port': F50_PORTS.socks,
-    'mixed-port': F50_PORTS.mixed,
-    'redir-port': 0,
-    'tproxy-port': F50_PORTS.tproxy,
-    'allow-lan': true,
-    'bind-address': '*',
-    mode: 'rule',
-    'log-level': 'info',
-    ipv6: false,
-    'external-controller': String(controllerSettings.controller || `0.0.0.0:${F50_PORTS.controller}`),
-    'external-ui': ZASHBOARD_UI_DIR,
-    'external-ui-url': ZASHBOARD_UI_URL,
-    'unified-delay': true,
-    secret: String(controllerSettings.secret || F50_DEFAULT_SECRET),
-    profile: {
-      'store-selected': true,
-      'store-fake-ip': false,
-    },
-    dns: {
-      enable: true,
-      listen: `0.0.0.0:${F50_PORTS.dns}`,
-      ipv6: false,
-      'enhanced-mode': 'redir-host',
-      'default-nameserver': ['223.5.5.5', '119.29.29.29'],
-      nameserver: ['https://dns.alidns.com/dns-query', 'https://doh.pub/dns-query'],
-    },
-    'proxy-providers': buildManagedProxyProviders(sources, { emptyUrls: true }),
-    'proxy-groups': [],
-    'rule-providers': {},
-    rules: [],
-    proxies: [],
+  const bindTextareaTabIndent = (textarea) => {
+    if (!textarea || typeof textarea.addEventListener !== 'function') return;
+    textarea.addEventListener('keydown', (event) => {
+      if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey || textarea.readOnly || textarea.disabled) return;
+      event.preventDefault();
+      const start = textarea.selectionStart ?? 0;
+      const end = textarea.selectionEnd ?? start;
+      const value = textarea.value || '';
+      let from = start, to = end, replacement = '  ';
+      let nextStart = start + 2, nextEnd = nextStart;
+      if (event.shiftKey || start !== end) {
+        from = value.slice(0, start).lastIndexOf('\n') + 1;
+        const lastSelected = end > start && value[end - 1] === '\n' ? end - 1 : end;
+        const lineEnd = value.indexOf('\n', lastSelected);
+        to = lineEnd === -1 ? value.length : lineEnd;
+        const lines = value.slice(from, to);
+        replacement = event.shiftKey ? lines.replace(/^ {1,2}/gm, '') : lines.replace(/^/gm, '  ');
+        if (replacement === lines) return;
+        const firstDelta = event.shiftKey ? -(lines.match(/^ {1,2}/)?.[0].length || 0) : 2;
+        nextStart = Math.max(from, start + firstDelta);
+        nextEnd = Math.max(nextStart, end + replacement.length - lines.length);
+      }
+      if (typeof textarea.setRangeText === 'function') {
+        textarea.setRangeText(replacement, from, to);
+      } else {
+        textarea.value = value.slice(0, from) + replacement + value.slice(to);
+      }
+      textarea.selectionStart = nextStart;
+      textarea.selectionEnd = nextEnd;
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+
+  const askConfirm = (id, title, body, ok = '确认', cancel = '取消', opener = document.activeElement, options = {}) => new Promise((resolve) => {
+    const progress = activeCriticalOperation && activeCriticalOperation.progress;
+    if (progress) progress.pause(true);
+    const dangerClass = options && options.danger ? ' kano-danger' : '';
+    const { el, close: closeToast } = createFixedToast(
+      id,
+      `<div style="pointer-events:all;width:auto;max-width:520px;">
+        <div class="title" style="margin:0">${escapeHtml(title)}</div>
+        <div style="margin-top:10px;font-size:clamp(12px,.72rem,15px);line-height:1.75">${body}</div>
+        <div class="kano-dialog-actions kano-actions-2" style="--kano-action-count:2;margin-top:14px;">
+          <button type="button" class="ok${dangerClass}">${escapeHtml(ok)}</button>
+          <button type="button" class="cancel">${escapeHtml(cancel)}</button>
+        </div>
+      </div>`,
+    );
+    fitDialogWidth(el, el.firstElementChild, 520);
+    const okBtn = el.querySelector('.ok');
+    const cancelBtn = el.querySelector('.cancel');
+    const close = bindDialogKeyboard(el, closeToast, opener, cancelBtn);
+    const done = (value) => {
+      close();
+      if (progress) progress.pause(false);
+      resolve(value);
+    };
+    if (okBtn) okBtn.addEventListener('click', () => done(true));
+    if (cancelBtn) cancelBtn.addEventListener('click', () => done(false));
   });
+  activeUiConfirm = askConfirm;
 
-
-  const updateAirportDnsTemplate = (template, policy) => {
-    const config = cloneJsonValue(assertYamlRootMap(template, '基础模板'));
-    if (config.dns != null && !isPlainYamlObject(config.dns)) throw new Error('模板中的 DNS 必须是映射对象');
-    if (!isPlainYamlObject(policy)) throw new Error('节点 DNS 策略必须是“域名 → DNS”的映射');
-    const entries = Object.entries(policy).map(([domain, value]) => {
-      const name = domain.trim();
-      if (!name || /[\s/?#]/.test(name)) throw new Error('填写节点域名或域名后缀，不要填写订阅链接');
-      const servers = Array.isArray(value) ? value : [value];
-      if (!servers.length || servers.some((server) => typeof server !== 'string' || !server.trim() || /\s/.test(server.trim()))) {
-        throw new Error('每个节点域名至少需要一个 DNS 地址，每行一个');
-      }
-      const clean = [...new Set(servers.map((server) => server.trim()))];
-      return [name, Array.isArray(value) ? clean : clean[0]];
-    });
-    config.dns = config.dns || {};
-    if (entries.length) {
-      config.dns['proxy-server-nameserver-policy'] = Object.fromEntries(entries);
-      const defaults = config.dns['proxy-server-nameserver'];
-      if (defaults == null || Array.isArray(defaults) && defaults.length === 0) {
-        config.dns['proxy-server-nameserver'] = cloneJsonValue(PROFILE_BASE.dns['proxy-server-nameserver']);
-      }
-    } else {
-      delete config.dns['proxy-server-nameserver-policy'];
-    }
-    return config;
-  };
-
-  const readAirportDnsTemplate = async () => {
-    const probe = await runShellWithRoot(`
-      if [ -s ${shellQuote(CLASH_TEMPLATE_BASE)} ]; then printf base;
-      elif [ -s ${shellQuote(CLASH_TEMPLATE)} ]; then printf current;
-      elif [ -s ${shellQuote(CLASH_CONFIG)} ]; then printf runtime; fi
-    `, 5000);
-    if (!probe.success) return { ok: false, message: '无法读取模板状态' };
-    const kind = String(probe.content || '').trim();
-    if (!['base', 'current', 'runtime'].includes(kind)) return { ok: false, message: '请先上传模板或配置文件' };
-    const path = kind === 'base' ? CLASH_TEMPLATE_BASE : kind === 'current' ? CLASH_TEMPLATE : CLASH_CONFIG;
-    const read = await readYamlObject(path, '基础模板', { generatedMarker: true });
-    if (!read.ok) return read;
-    const generated = read.generated;
-    try {
-      updateAirportDnsTemplate(read.value, read.value.dns && read.value.dns['proxy-server-nameserver-policy'] || {});
-      return { ...read, generated };
-    } catch (error) {
-      return { ok: false, message: error.message };
-    }
-  };
-
-  const saveAirportDnsPolicy = async (policy) => {
-    const read = await readAirportDnsTemplate();
-    if (!read.ok) { createToast(safeTextToHtml(read.message), 'red', 8000); return false; }
-    try {
-      const write = await writeYamlObjectAtomic(CLASH_TEMPLATE_BASE, updateAirportDnsTemplate(read.value, policy), {
-        label: '基础模板', marker: read.generated ? GENERATED_TEMPLATE_MARKER : '', backup: true, backupTag: 'airport_dns',
-      });
-      if (!write.ok) { createToast(`节点 DNS 策略保存失败<br>${safeTextToHtml(write.content || '')}`, 'red', 8000); return false; }
-      return true;
-    } catch (error) {
-      createToast(safeTextToHtml(error.message), 'red', 8000);
-      return false;
-    }
-  };
-
-  const extractAirportDnsPolicy = (value) => {
-    const source = value && value.dns || value;
-    if (!isPlainYamlObject(source)) throw new Error('请粘贴域名与 DNS 的 YAML 映射');
-    const policy = source['proxy-server-nameserver-policy'] || source;
-    const normalized = updateAirportDnsTemplate({}, policy);
-    const result = normalized.dns['proxy-server-nameserver-policy'] || {};
-    if (!Object.keys(result).length) throw new Error('没有可导入的节点 DNS 策略');
-    return result;
-  };
-
-  const parseAirportDnsText = async (text) => {
-    if (!String(text || '').trim()) throw new Error('请先粘贴节点 DNS 策略配置');
-    const staged = await stageTextBesideTarget(CLASH_TEMPLATE_BASE, text, '节点 DNS 策略');
-    if (!staged.ok) throw new Error('节点 DNS 策略暂存失败；请检查设备连接与可用空间');
-    try {
-      const read = await readYamlObject(staged.stagePath, '节点 DNS 策略');
-      if (!read.ok) throw new Error('无法解析粘贴内容；请检查 YAML 缩进与 DNS 地址');
-      return extractAirportDnsPolicy(read.value);
-    } finally {
-      await runShellWithRoot('rm -f ' + shellQuote(staged.stagePath), 5000);
-    }
-  };
-
-  const readRuleOverrideConfig = async () => {
-    const res = await runShellWithRoot(`
-        if [ -f ${shellQuote(CLASH_RULE_OVERRIDE_JSON)} ]; then timeout 5s cat ${shellQuote(CLASH_RULE_OVERRIDE_JSON)}; fi
-        `);
-    if (!res.success) throw new Error('无法读取图形规则，请重试');
-    const text = String(res.content || '').trim();
-    if (!text) return defaultRuleOverrideConfig();
-    try {
-      const parsed = JSON.parse(text);
-      if (!isPlainYamlObject(parsed)) throw new Error();
-      return normalizeRuleOverrideConfig(parsed);
-    } catch (_) {
-      throw new Error('图形规则文件无效，请在“配置文件”中修复');
-    }
-  };
-
-  const saveOverrideText = async (target, text, label) => {
-    const res = await runShellWithRoot(`
-        set -e
-        mkdir -p ${shellQuote(`${CLASH_DIR}/Tools`)}
-        TARGET=${shellQuote(target)}
-        TMP="$TARGET.kano_new.$$"
-        trap 'rm -f "$TMP" 2>/dev/null || true' EXIT
-        printf '%s' ${shellQuote(text)} > "$TMP"
-        chmod 600 "$TMP"
-        mv -f "$TMP" "$TARGET"
-        trap - EXIT
-        `);
-    if (!res.success) {
-      createToast(`保存${label}失败<br>${safeTextToHtml(res.content || '')}`, 'red', 8000);
-    }
-    return !!res.success;
-  };
-  const saveRuleOverrideConfig = async (config = {}) =>
-    saveOverrideText(CLASH_RULE_OVERRIDE_JSON, JSON.stringify(normalizeRuleOverrideConfig(config), null, 2) + '\n', '图形规则');
-
-
-
-
-
-
-
-  const buildDefaultOverrideJs = () => [
-    '/**',
-    ' * F50 JS 覆写：写法尽量贴近桌面端 mihomo/Clash Verge 覆写脚本。',
-    ' * 保存后会基于 template.base.yaml 生成 template.yaml，不会直接把整份模板替换成固定内容。',
-    ' * 常用写法：只改 config.rules，或少量改 proxy-groups。',
-    ' */',
-    'function main(config) {',
-    '  config.rules = config.rules || [];',
-    '',
-    '  // 示例 1：让某个域名直连，放到规则最前面',
-    '  // config.rules.unshift("DOMAIN-SUFFIX,apple.com,DIRECT");',
-    '',
-    '  // 示例 2：让某个域名强制走代理组 Proxy',
-    '  // config.rules.unshift("DOMAIN-SUFFIX,google.com,Proxy");',
-    '',
-    '  // 示例 3：拦截广告域名',
-    '  // config.rules.unshift("DOMAIN-SUFFIX,doubleclick.net,REJECT");',
-    '',
-    '  return config;',
-    '}',
-    '',
-  ].join('\n');
-
-  const normalizeOverrideJs = (code = '') => String(code || '')
-    .replace(/export\s+default\s+function\s+main\s*\(/g, 'function main(')
-    .replace(/export\s+default\s+function\s*\(/g, 'function main(')
-    // 其余 `export default (config) => ...` / `export default {...}` 统一转成 CommonJS 形式。
-    .replace(/\bexport\s+default\s+/g, 'module.exports = ');
-
-  // 静态层只拦"能在 Worker 内重新获得执行能力"的写法。浏览器/网络能力（fetch、WebSocket、
-  // importScripts、document、location 等）由 Worker 运行时逐个 defineProperty 成 undefined，
-  // 静态层再拦它们只会误伤正常内容：规则里的 `.top` 域名、注释里的 document/fetch 都会被判违规。
-  const OVERRIDE_JS_MAX_BYTES = 60000;
-  const validateOverrideJsSafety = (code = '') => {
-    const safeCode = normalizeOverrideJs(code);
-    const blockedPattern = /\b(eval|Function|WebAssembly|import|importScripts|self|globalThis|constructor|__proto__|prototype|runShellWithRoot|KANO_baseURL|common_headers)\b/;
-    if (utf8ByteLength(safeCode.trim() ? safeCode.trimEnd() + '\n' : '') > OVERRIDE_JS_MAX_BYTES) {
-      throw new Error('JS 覆写内容超过 60,000 字节，请精简后保存');
-    }
-    const decoded = safeCode.replace(/\\(?:u([0-9a-fA-F]{4})|u\{([0-9a-fA-F]{1,6})\}|x([0-9a-fA-F]{2}))/g,
-      (match, utf16, point, byte) => {
-        const value = parseInt(utf16 || point || byte, 16);
-        return value <= 0x10ffff ? String.fromCodePoint(value) : match;
-      });
-    if (blockedPattern.test(decoded)) {
-      throw new Error('JS 覆写包含被禁止的动态执行、动态导入或原型访问写法；已拒绝保存');
-    }
-    return safeCode;
-  };
-
-  const readJsOverrideText = async () => {
-    const res = await runShellWithRoot(`
-        if [ -f ${shellQuote(CLASH_OVERRIDE_JS)} ]; then timeout 5s cat ${shellQuote(CLASH_OVERRIDE_JS)}; fi
-        `);
-    if (!res.success) throw new Error('无法读取 JS 覆写，请重试');
-    return String(res.content || '');
-  };
-
-  const saveJsOverrideText = async (text = '') => {
-    let code;
-    try {
-      code = validateOverrideJsSafety(String(text || '').replace(/\r\n/g, '\n'));
-    } catch (e) {
-      createToast(textToHtml(e.message || e), 'red', 8000);
-      return false;
-    }
-    const output = code.trim() ? `${code.replace(/\s+$/, '')}\n` : '';
-    return saveOverrideText(CLASH_OVERRIDE_JS, output, ' JS 覆写');
-  };
-
-
-  const hasSavedJsOverride = async () => {
-    const res = await runShellWithRoot(`[ -s ${shellQuote(CLASH_OVERRIDE_JS)} ] && echo 1 || echo 0`);
-    if (!res.success) throw new Error('无法检查 JS 覆写，请重试');
-    return String(res.content || '').trim() == '1';
-  };
-
-  const runJsOverrideOnConfig = async (code = '', config = {}) => {
-    const safeCode = validateOverrideJsSafety(code);
-    if (typeof Worker != 'function' || typeof Blob != 'function' || !globalThis.URL || typeof globalThis.URL.createObjectURL != 'function') {
-      throw new Error('当前浏览器不支持隔离 Worker；已拒绝在主线程执行 JS 覆写');
-    }
-
-    const input = JSON.parse(JSON.stringify(config || {}));
-    delete input.secret;
-    const workerSource = `
-      "use strict";
-      (() => {
-      const FunctionConstructor = Function;
-      const safePostMessage = self.postMessage.bind(self);
-      const safeAddEventListener = self.addEventListener.bind(self);
-      for (const prototype of [Function.prototype, Object.getPrototypeOf(async function() {}), Object.getPrototypeOf(function*() {}), Object.getPrototypeOf(async function*() {})]) {
-        Object.defineProperty(prototype, "constructor", { value: undefined, writable: false, configurable: false });
-      }
-      const blockedGlobals = [
-        "Function", "eval",
-        "fetch", "XMLHttpRequest", "WebSocket", "WebSocketStream", "EventSource", "WebTransport",
-        "FontFace", "fonts", "Notification",
-        "Worker", "SharedWorker", "importScripts", "indexedDB", "caches",
-        "navigator", "location", "postMessage", "close", "setTimeout", "setInterval", "BroadcastChannel",
-        "addEventListener", "removeEventListener", "dispatchEvent"
-      ];
-      // Worker APIs can also be reached through WorkerGlobalScope.prototype.
-      for (let scope = self; scope; scope = Object.getPrototypeOf(scope)) {
-        for (const name of blockedGlobals) {
-          if (scope !== self && !Object.prototype.hasOwnProperty.call(scope, name)) continue;
-          Object.defineProperty(scope, name, { value: undefined, writable: false, configurable: false });
-        }
-      }
-      safeAddEventListener("message", (event) => {
-        try {
-          const code = String(event.data && event.data.code || "");
-          const config = event.data && event.data.config;
-          const module = { exports: {} };
-          const exports = module.exports;
-          const runnerBody =
-            '\"use strict\";\\n' + code + '\\n' +
-            'let fn = null;\\n' +
-            'if (typeof main === "function") fn = main;\\n' +
-            'else if (typeof module.exports === "function") fn = module.exports;\\n' +
-            'else if (module.exports && typeof module.exports.default === "function") fn = module.exports.default;\\n' +
-            'else if (module.exports && typeof module.exports.main === "function") fn = module.exports.main;\\n' +
-            'else if (typeof exports.default === "function") fn = exports.default;\\n' +
-            'if (!fn) return config;\\n' +
-            'const out = fn(config);\\n' +
-            'return out || config;\\n';
-          const runner = new FunctionConstructor("config", "module", "exports", runnerBody);
-          const output = runner(config, module, exports);
-          safePostMessage({ ok: true, output });
-        } catch (error) {
-          safePostMessage({
-            ok: false,
-            error: String(error && (error.stack || error.message) || error)
-          });
-        }
-      });
-      })();
-    `;
-
-    const blobUrl = URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' }));
-    let worker = null;
-    try {
-      worker = new Worker(blobUrl);
-      const output = await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          try { worker.terminate(); } catch (_) {}
-          reject(new Error('JS 覆写执行超时（3.5 秒）；隔离 Worker 已终止'));
-        }, 3500);
-        worker.onmessage = (event) => {
-          clearTimeout(timer);
-          const data = event.data || {};
-          if (!data.ok) {
-            reject(new Error(data.error || 'JS 覆写执行失败'));
-            return;
-          }
-          resolve(data.output);
-        };
-        worker.onerror = (event) => {
-          clearTimeout(timer);
-          reject(new Error(event.message || '隔离 Worker 启动失败'));
-        };
-        worker.postMessage({ code: safeCode, config: input });
-      });
-      if (!output || typeof output != 'object' || Array.isArray(output)) {
-        throw new Error('JS 覆写必须返回配置对象');
-      }
-      if (output.rules && !Array.isArray(output.rules)) {
-        throw new Error('config.rules 必须是数组');
-      }
-      if (output['proxy-groups'] && !Array.isArray(output['proxy-groups'])) {
-        throw new Error('config["proxy-groups"] 必须是数组');
-      }
-      if (Object.prototype.hasOwnProperty.call(config, 'secret')) output.secret = config.secret;
-      else delete output.secret;
-      const serialized = JSON.stringify(output);
-      if (serialized.length > 5 * 1024 * 1024) {
-        throw new Error('JS 覆写输出超过 5 MiB；已拒绝写入');
-      }
-      return JSON.parse(serialized);
-    } finally {
-      if (worker) {
-        try { worker.terminate(); } catch (_) {}
-      }
-      URL.revokeObjectURL(blobUrl);
-    }
-  };
-
-  const prepareTemplateFromBase = async (
-    sources = [],
-    { templateBasePath = CLASH_TEMPLATE_BASE, templatePath = CLASH_TEMPLATE, backup = true } = {},
-  ) => {
-    const cleanSources = normalizeSubSourceList(sources);
-    const candidate = `${templatePath}.kano_candidate_${Date.now()}_${createRandomString(6)}`;
-    const baseCandidate = candidate + '.base';
-    try {
-      const pre = await runShellWithRoot(`set -e
-umask 077
-mkdir -p ${shellQuote(`${CLASH_DIR}/Tools`)}
-[ ! -L ${shellQuote(templateBasePath)} ] && [ ! -L ${shellQuote(templatePath)} ] || exit 1
-if [ -s ${shellQuote(templateBasePath)} ]; then
-  cp ${shellQuote(templateBasePath)} ${shellQuote(candidate)}
-  echo BASE_TEMPLATE_PRESENT
-elif [ -s ${shellQuote(templatePath)} ]; then
-  cp ${shellQuote(templatePath)} ${shellQuote(candidate)}
-  cp ${shellQuote(templatePath)} ${shellQuote(baseCandidate)}
-fi`, 20000);
-      if (!pre.success) throw new Error(pre.content || '无法准备候选模板');
-      if (!(await ensureTemplateForF50(cleanSources, { showToast: false, templatePath: candidate, backup: false }))) return false;
-      const newBase = !/^BASE_TEMPLATE_PRESENT$/m.test(String(pre.content || ''));
-      if (newBase) {
-        const base = await runShellWithRoot(`[ -s ${shellQuote(baseCandidate)} ] || cp ${shellQuote(candidate)} ${shellQuote(baseCandidate)}`, 10000);
-        if (!base.success) throw new Error(base.content || '无法准备基础模板');
-      }
-      if (!(await applyJsOverrideToTemplate(candidate))) return false;
-      const committed = await commitStagedYaml({ targetPath: templatePath, stagePath: candidate,
-        label: 'template.yaml', backup, backupTag: 'template',
-        baseStagePath: newBase ? baseCandidate : null, basePath: templateBasePath });
-      if (!committed.ok) throw new Error(committed.content || '模板事务提交失败');
-      return true;
-    } catch (error) {
-      createToast(`准备模板失败；旧模板与运行配置已保留<br>${safeTextToHtml(error.message || error)}`, 'red', 9000);
-      return false;
-    } finally {
-      await runShellWithRoot('rm -f ' + shellQuote(candidate) + ' ' + shellQuote(baseCandidate), 10000);
-    }
-  };
-
-  const applyJsOverrideToTemplate = async (templatePath) => {
-    const saved = await hasSavedJsOverride();
-    const ruleOverrideConfig = await readRuleOverrideConfig();
-    const hasUiOverride = hasActiveRuleOverride(ruleOverrideConfig);
-    if (!saved && !hasUiOverride) return true;
-
-    const read = await readYamlObject(templatePath, 'template.yaml');
-    if (!read.ok) {
-      createToast(`无法读取 template.yaml<br>${safeTextToHtml(read.message || '')}`, 'red', 9000);
-      return false;
-    }
-
-    let outputObj = read.value;
-    const preservedSecret = typeof read.value.secret == 'string' ? read.value.secret : '';
-    const generated = await yamlHasGeneratedMarker(templatePath);
-    if (generated === null) {
-      createToast('无法读取 template.yaml 生成标记；操作已中止，原文件未改写。', 'red', 9000);
-      return false;
-    }
-    try {
-      if (hasUiOverride) outputObj = applyUiRuleOverridesToConfig(outputObj, ruleOverrideConfig);
-      if (saved) {
-        const code = await readJsOverrideText();
-        outputObj = await runJsOverrideOnConfig(code, outputObj);
-      }
-      applyRequiredF50Fields(outputObj, { preservedSecret, preserveConfig: !generated });
-      assertYamlRootMap(outputObj, 'template.yaml 覆写结果');
-    } catch (e) {
-      createToast(`覆写执行失败<br>${safeTextToHtml(e.message || e)}`, 'red', 9000);
-      return false;
-    }
-
-    const write = await writeYamlObjectAtomic(templatePath, outputObj, {
-      label: 'template.yaml',
-      marker: generated ? GENERATED_TEMPLATE_MARKER : '',
-      backup: false,
-      backupTag: 'override',
-    });
-    if (!write.ok) {
-      createToast(`覆写结果写入失败；原模板未被覆盖<br>${safeTextToHtml(write.content || '')}`, 'red', 10000);
-      return false;
-    }
-    return true;
-  };
-
-
-
-
-  const writeRuntimeConfigFromTemplate = async (
-    sources = [],
-    {
-      backup = true,
-      showToast = false,
-      forceTemplate = false,
-      localProviderFiles = false,
-    } = {},
-  ) => {
-    await loadProviderUserAgent();
-    const cleanSources = normalizeSubSourceList(sources);
-    appendTemplateFlowDebug(`enter writeRuntimeConfigFromTemplate json_bridge=1 forceTemplate=${forceTemplate ? '1' : '0'} sources=${cleanSources.length}`);
-
-    const writeCheckStart = async () => {
-      await runShellWithRoot(`
-        cat > ${shellQuote(KANO_TEMPLATE_WRITE_CHECK)} <<'KANO_WRITE_CHECK_EOF'
-mode=template
-step=enter
-sources_count=${cleanSources.length}
-forceTemplate=${forceTemplate ? '1' : '0'}
-template=${CLASH_TEMPLATE}
-config=${CLASH_CONFIG}
-yaml_bridge=${YAML_BRIDGE_VERSION}
-KANO_WRITE_CHECK_EOF
-        printf 'time=%s\\n' "$(date +%Y-%m-%dT%H:%M:%S%z 2>/dev/null)" >> ${shellQuote(KANO_TEMPLATE_WRITE_CHECK)}
-        `, 10 * 1000);
-    };
-
-    let configCommitted = false;
-    const fail = async (step, message) => {
-      const detail = sanitizeSubscriptionSecrets(String(message || 'unknown error'));
-      await runShellWithRoot(`
-        {
-          echo 'failed_rc=1'
-          echo ${shellQuote(`failed_step=${step}`)}
-          printf 'failed_time=%s\\n' "$(date +%Y-%m-%dT%H:%M:%S%z 2>/dev/null)"
-        } >> ${shellQuote(KANO_TEMPLATE_WRITE_CHECK)}
-        `, 10 * 1000);
-      appendTemplateFlowDebug(`writeRuntimeConfigFromTemplate failed step=${step} detail=${detail.replace(/[\r\n]+/g, ' ').slice(0, 500)}`);
-      const checkRes = await runShellWithRoot(`cat ${shellQuote(KANO_TEMPLATE_WRITE_CHECK)} 2>/dev/null || true`, 10 * 1000);
-      createToast(
-        `${configCommitted ? "配置已写入，但来源标记提交失败；本次应用失败" : "生成运行配置失败，config.yaml 未提交"}<br>${safeTextToHtml(detail)}<br><br>[kano_template_write_check.out]<br>${safeTextToHtml(checkRes.content || '')}`,
-        'red',
-        12000,
-      );
-      return false;
-    };
-
-    await writeCheckStart();
-
-    if (cleanSources.length == 0) return fail('validate_sources', '没有订阅链接；无法生成运行配置');
-    const invalidSource = cleanSources.find((source) => !isHttpUrl(source.url));
-    if (invalidSource) return fail('validate_sources', `订阅链接格式不正确：${invalidSource.url}`);
-
-    const storage = await ensurePolicyStorage();
-    if (!storage.ok) return fail('prepare_policy_storage', storage.content || '策略文件目录准备失败');
-
-    const read = await readYamlObject(CLASH_TEMPLATE, 'template.yaml', { generatedMarker: true });
-    if (!read.ok) return fail('read_template', read.message || 'template.yaml 无法读取');
-
-    const generated = read.generated;
-    let normalized;
-    try {
-      normalized = normalizeManagedTemplateObject(read.value, cleanSources, {
-        generated,
-        emptyProviderUrls: false,
-        localProviderFiles,
-      });
-    } catch (e) {
-      return fail('normalize_runtime_object', e.message || String(e));
-    }
-
-    const runtimeOptions = await kprReadOptions().catch(() => null);
-    if (runtimeOptions && typeof syncConfigIpv6Preference === 'function') syncConfigIpv6Preference(normalized.config, runtimeOptions, { force: true });
-
-    const write = await writeYamlObjectAtomic(CLASH_CONFIG, normalized.config, {
-      label: 'config.yaml',
-      marker: generated ? GENERATED_TEMPLATE_MARKER : '',
-      backup,
-      backupTag: 'runtime',
-      configSource: 'template.yaml',
-      runtimeOptions,
-    });
-    if (!write.ok) return fail('validate_or_commit_runtime', write.content || '运行配置验证或提交失败');
-
-    configCommitted = true;
-
-
-    const oldSize = ((write.content.split('\n').find((line) => line.startsWith('YAML_OLD_SIZE=')) || '').replace(/^YAML_OLD_SIZE=/, '').trim());
-    const newSize = ((write.content.split('\n').find((line) => line.startsWith('YAML_NEW_SIZE=')) || '').replace(/^YAML_NEW_SIZE=/, '').trim());
-    await runShellWithRoot(`
-        {
-          echo ${shellQuote(`old_sha=${write.oldHash || ''}`)}
-          echo ${shellQuote(`old_size=${oldSize || '0'}`)}
-          echo ${shellQuote(`new_sha=${write.newHash || ''}`)}
-          echo ${shellQuote(`new_size=${newSize || '0'}`)}
-          echo 'step=committed'
-          echo ${shellQuote(`provider_count=${cleanSources.length}`)}
-          echo ${shellQuote(`provider_url_count=${cleanSources.length}`)}
-          echo ${shellQuote(`runtime_rules_count=${normalized.rulesCount}`)}
-          echo ${shellQuote(`runtime_group_count=${normalized.groupCount}`)}
-          echo ${shellQuote(`providers=${normalized.providerNames.join(',')}`)}
-          echo ${shellQuote(`commit_unchanged=${write.unchanged ? '1' : '0'}`)}
-          printf 'committed_time=%s\\n' "$(date +%Y-%m-%dT%H:%M:%S%z 2>/dev/null)"
-        } >> ${shellQuote(KANO_TEMPLATE_WRITE_CHECK)}
-        `, 15 * 1000);
-
-    appendTemplateFlowDebug(`writeRuntimeConfigFromTemplate committed json_bridge=1 providers=${normalized.providerNames.join(',')} unchanged=${write.unchanged ? '1' : '0'}`);
-    if (showToast) {
-      createToast(
-        '运行配置已通过结构检查并写入',
-        'green',
-        8000,
-      );
-    }
-    return true;
-  };
-
-
-  const inspectTemplateNodeSources = async () => {
-    const res = await runShellWithRoot(`
-        TEMPLATE=${shellQuote(CLASH_TEMPLATE_BASE)}
-        [ -s "$TEMPLATE" ] || TEMPLATE=${shellQuote(CLASH_TEMPLATE)}
-        YQ=${shellQuote(`${CLASH_DIR}/Tools/yq_linux_arm64`)}
-        ${prepareYqRuntimeCmd()}
-        if [ ! -s "$TEMPLATE" ]; then
-          echo "TEMPLATE_NODE_CHECK=missing"
-          exit 0
-        fi
-        if [ ! -x "$YQ" ]; then
-          if grep -Eq '^[[:space:]]*-[[:space:]]*name[[:space:]]*:' "$TEMPLATE" 2>/dev/null || grep -Eq '^[[:space:]]*url[[:space:]]*:[[:space:]]*https?://' "$TEMPLATE" 2>/dev/null; then
-            echo "TEMPLATE_NODE_CHECK=has_nodes"
-          else
-            echo "TEMPLATE_NODE_CHECK=no_nodes"
-          fi
-          exit 0
-        fi
-        "$YQ" e '.' "$TEMPLATE" >/dev/null 2>/data/kano_template_node_check.err || {
-          echo "TEMPLATE_NODE_CHECK=invalid"
-          cat /data/kano_template_node_check.err 2>/dev/null
-          rm -f /data/kano_template_node_check.err
-          exit 0
-        }
-        rm -f /data/kano_template_node_check.err
-        proxy_count="$("$YQ" e '(.proxies // []) | length' "$TEMPLATE" 2>/dev/null)"
-        provider_url_count="$("$YQ" e '[(."proxy-providers" // {})[] | (.url // "")] | .[]' "$TEMPLATE" 2>/dev/null | grep -Ec '^https?://' || true)"
-        echo "$proxy_count" | grep -Eq '^[0-9]+$' || proxy_count=0
-        echo "$provider_url_count" | grep -Eq '^[0-9]+$' || provider_url_count=0
-        if [ "$proxy_count" -gt 0 ] || [ "$provider_url_count" -gt 0 ]; then
-          echo "TEMPLATE_NODE_CHECK=has_nodes"
-        else
-          echo "TEMPLATE_NODE_CHECK=no_nodes"
-        fi
-        echo "proxy_count=$proxy_count"
-        echo "provider_url_count=$provider_url_count"
-        `);
-    const status = ((String(res.content || '').split('\n').find((line) => line.startsWith('TEMPLATE_NODE_CHECK=')) || '')
-      .replace(/^TEMPLATE_NODE_CHECK=/, '')
-      .trim());
-    return {
-      ok: res.success,
-      status,
-      hasNodes: status == 'has_nodes',
-      content: res.content || '',
+  const createDirtyCloseGuard = (closeFn, isDirty, opener, { title = '放弃未保存的修改？', body = '当前窗口有未保存的修改；关闭后这些更改将丢失。' } = {}) => {
+    let confirming = false;
+    return async () => {
+      if (confirming) return;
+      if (!isDirty()) { closeFn(); return; }
+      confirming = true;
+      try {
+        if (await askConfirm('mm_unsaved_close_confirm', title, body, '放弃修改', '继续编辑', opener)) closeFn();
+      } finally { confirming = false; }
     };
   };
 
-
-  const getCurlBinCmd = () => `
-        ${buildF50CurlLocator()}
-        f50_find_curl || exit 1
-        CURL_BIN=$F50_CURL_BIN
-        `;
-
-  const getCorePid = async () => (await readStatusSnapshot()).corePid;
-
+  // 单行文本输入框，返回输入内容；取消返回 null。备注编辑走这里。
+  const askText = (id, title, body, defaultValue = '', opener = document.activeElement) => new Promise((resolve) => {
+    const progress = activeCriticalOperation && activeCriticalOperation.progress;
+    if (progress) progress.pause(true);
+    const { el, close: closeToast } = createFixedToast(
+      id,
+      `<div style="pointer-events:all;width:auto;max-width:520px;min-width:0;">
+        <div class="title" style="margin:0">${escapeHtml(title)}</div>
+        <div style="margin-top:10px;font-size:clamp(12px,.7rem,15px);line-height:1.7;overflow-wrap:anywhere;">${body}</div>
+        <input class="k-text-input" type="text" maxlength="40" spellcheck="false" autocomplete="off" value="${escapeHtml(defaultValue)}" style="width:100%;margin-top:10px;padding:9px;font-size:clamp(12px,.7rem,15px);background:rgba(15,23,42,.9);">
+        <div class="kano-dialog-actions kano-actions-2" style="--kano-action-count:2;margin-top:12px;">
+          <button type="button" class="ok">保存</button>
+          <button type="button" class="cancel">取消</button>
+        </div>
+      </div>`,
+    );
+    fitDialogWidth(el, el.firstElementChild, 520);
+    const input = el.querySelector('.k-text-input');
+    const okBtn = el.querySelector('.ok');
+    const cancelBtn = el.querySelector('.cancel');
+    const close = bindDialogKeyboard(el, closeToast, opener, cancelBtn, input);
+    const done = (value) => {
+      close();
+      if (progress) progress.pause(false);
+      resolve(value);
+    };
+    if (okBtn) okBtn.addEventListener('click', () => done(input ? input.value : ''));
+    if (cancelBtn) cancelBtn.addEventListener('click', () => done(null));
+    if (input) {
+      input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') { event.preventDefault(); done(input.value); }
+      });
+      input.select();
+    }
+  });
   const normalizeController = (value = '') => {
     let controller = String(value || '').trim() || `127.0.0.1:${F50_PORTS.controller}`;
     controller = controller.replace(/^['"]|['"]$/g, '').replace(/\/+$/g, '');
@@ -8452,1153 +9498,6 @@ KANO_WRITE_CHECK_EOF
       zashboardGuardPromise = null;
     }
   };
-
-
-
-
-
-
-  const buildProviderUpdateResult = (providers = [], metadata = {}) => {
-    const results = Array.isArray(providers) ? providers : [];
-    const success = results.filter((item) => item.ok).length;
-    const total = results.length;
-    return { ...metadata, total, success, failed: total - success, providers: results };
-  };
-
-  const mapWithConcurrency = async (items = [], limit = 2, worker = async (item) => item) => {
-    const source = Array.from(items);
-    const results = new Array(source.length);
-    let cursor = 0, failure = null;
-    const runNext = async () => {
-      while (!failure && cursor < source.length) {
-        const index = cursor++;
-        try { results[index] = await worker(source[index], index); }
-        catch (error) { if (!failure) failure = { error }; }
-      }
-    };
-    const count = Number.isFinite(Number(limit)) ? Math.max(1, Math.floor(Number(limit))) : 1;
-    await Promise.all(Array.from({ length: Math.min(source.length, count) }, runNext));
-    if (failure) throw failure.error;
-    return results;
-  };
-
-  const deriveSubscriptionUpdateOutcome = (
-    configValidationResult = {},
-    providerUpdateResult = null,
-  ) => {
-    const providerResult = providerUpdateResult || buildProviderUpdateResult([]);
-    const providerNotRun = !!providerResult.notRunReason;
-    const providerExpected = Number(configValidationResult.providerCount || 0) > 0;
-    const providerOk = providerResult.total > 0
-      ? providerResult.failed == 0
-      : !providerExpected;
-    const failedProviders = providerResult.providers.filter((item) => !item.ok);
-    const confirmedNoCache = failedProviders.length > 0 && failedProviders.every((item) => item.proxyCount === 0);
-    const noUsableProvider = providerResult.total > 0 && providerResult.success == 0 && failedProviders.every(
-      (item) => item.proxyCount === 0 || item.errorType == 'provider_missing',
-    );
-    const configOk = !!configValidationResult.ok;
-    const allOk = configOk && providerOk;
-    const title = !configOk
-      ? '订阅配置检查未通过'
-      : providerNotRun
-        ? '订阅配置正常，节点来源未更新'
-        : allOk
-          ? '订阅更新成功'
-          : providerResult.success > 0
-            ? '订阅配置正常，部分节点来源更新失败'
-            : '订阅配置正常，节点来源更新失败';
-    const color = !configOk || (!providerNotRun && (confirmedNoCache || noUsableProvider))
-      ? 'red'
-      : allOk
-        ? 'green'
-        : 'yellow';
-    const summary = !configOk
-      ? '订阅配置检查未通过；详见下方检查结果。'
-      : providerNotRun
-        ? `配置检查通过；节点来源未更新（${providerResult.notRunReason || '未执行更新'}）。`
-        : allOk
-          ? `订阅更新成功：已更新 ${providerResult.success}/${providerResult.total} 个节点来源`
-          : `配置检查通过；已更新 ${providerResult.success}/${providerResult.total} 个节点来源`;
-    return {
-      providerResult,
-      providerNotRun,
-      providerExpected,
-      providerOk,
-      failedProviders,
-      confirmedNoCache,
-      noUsableProvider,
-      configOk,
-      allOk,
-      title,
-      color,
-      summary,
-    };
-  };
-
-  const forceUpdateProvidersFromConfig = async ({showToast=false,providerNames=null,config=null,refreshRemote=false}={}) => {
-  const read = config ? {ok:true,value:config} : await readYamlObject(CLASH_CONFIG,'config.yaml');
-  if (!read.ok) return buildProviderUpdateResult([{name:'config.yaml',ok:false,proxyCount:null,errorType:'config_read_failed',message:read.message || 'config read failed'}]);
-  const defs = read.value['proxy-providers'] || {};
-  // 自定义配置的 HTTP 订阅可以使用任意名称和缓存路径。
-  const remoteSources = read.value['x-f50-provider-sources'] || {};
-  const names = Object.keys(defs).filter(name =>
-    (isManagedProviderEntry(name, defs[name]) || (refreshRemote &&
-      (defs[name]?.type === 'http' || (defs[name]?.type === 'file' && Object.prototype.hasOwnProperty.call(remoteSources, name) && remoteSources[name])))) &&
-    (!providerNames || providerNames.includes(name)));
-  if (!names.length) return buildProviderUpdateResult([{name:'config.yaml',ok:false,proxyCount:null,errorType:'provider_missing',message:'当前配置没有可更新的节点来源'}]);
-  if (refreshRemote && names.some(name => Object.prototype.hasOwnProperty.call(remoteSources, name) && remoteSources[name])) {
-    const refreshed=await f50Command('refresh-remote-providers',100000);
-    if (!refreshed.success) return buildProviderUpdateResult(names.map(name=>({name,ok:false,proxyCount:null,errorType:'remote_refresh_failed',message:f50Error(refreshed.content)})));
-  }
-  const info=await buildControllerInfo({fresh:true}),pid=await getCorePid();
-  const results=await mapWithConcurrency(names,2,async name=>{
-    if (!pid) return {type:'proxy-provider',name,ok:false,attempts:0,proxyCount:null,cacheAvailable:false,errorType:'not_run_core_stopped',message:'核心未运行',connectivity:'unverified'};
-    const path='/providers/proxies/'+encodeURIComponent(name);
-    // 前后快照仅比较节点数量，不能据此判断节点内容是否变化。
-    const before=await callMihomoApi(path,'GET',null,info,5,{corePid:pid});
-    let previousCount=null;
-    if (before.success) {
-      try { const value=JSON.parse(before.responseText || ''); if (Array.isArray(value.proxies)) previousCount=value.proxies.length; }
-      catch (_) {}
-    }
-    const updated=await callMihomoApi(path,'PUT',null,info,defs[name]?.type==='http'?30:5,{corePid:pid});
-    // An update error says nothing about the still-loaded cache. Observe it independently.
-    const snap=await callMihomoApi(path,'GET',null,info,5,{corePid:pid});
-    let count=null,parseFailed=false;
-    if (snap.success) {
-      try { const value=JSON.parse(snap.responseText || ''); if (!Array.isArray(value.proxies)) throw Error('missing proxies'); count=value.proxies.length; }
-      catch (_) { parseFailed=true; }
-    }
-    const ok=updated.success===true && snap.success===true && count>0;
-    const failure=!updated.success ? updated : snap;
-    const rawMessage=sanitizeSubscriptionSecrets(failure.responseText || failure.message || failure.content || '');
-    const http=defs[name]?.type==='http';
-    const upstream390=http && (updated.statusCode===390 || /(?:HTTP|status(?: code)?)\s*[:=]?\s*390\b/i.test(rawMessage));
-    const pending=http && !updated.success && updated.errorType==='timeout';
-    const errorType=ok ? '' : pending ? 'update_pending' : upstream390 ? 'upstream_390' : !updated.success ? (updated.statusCode===404 ? 'provider_missing' : updated.errorType || 'provider_update_failed')
-      : !snap.success ? snap.errorType || 'provider_snapshot_failed' : parseFailed ? 'provider_parse_failed' : 'provider_empty';
-    return {type:'proxy-provider',name,ok,attempts:1,proxyCount:count,previousProxyCount:previousCount,
-       filtersNodes: Boolean(defs[name]?.filter || defs[name]?.['exclude-filter'] || defs[name]?.['exclude-type']),
-      countUnchanged:previousCount!==null && count===previousCount,
-      cacheAvailable:count>0,
-      updateSucceeded:updated.success===true,loadObserved:snap.success===true && !parseFailed,connectivity:'unverified',
-      statusCode:updated.statusCode || 0,snapshotStatusCode:snap.statusCode || 0,errorType,rawMessage,
-      message:ok ? '' : pending ? '节点来源更新仍待确认，请稍后重新检查' : rawMessage || (count===0 ? '节点来源已响应，但未返回可用节点' : '无法读取节点加载状态')};
-  });
-  const result=buildProviderUpdateResult(results,{controllerInfo:info,corePid:pid,
-    notRunReason:!pid && names.length ? '核心未运行' : '',via:names.some(name=>defs[name]?.type==='http')?'http':'file'});
-  if (showToast) createToast(result.failed?'部分节点来源更新失败':'节点已加载；代理连通性未测试',result.failed?'yellow':'green');
-  return result;
-};
-
-
-
-  const formatSubscriptionDownloadError = (provider = {}, detail = '') => {
-    const status = Number(provider.statusCode || 0);
-    const reason = String(provider.message || detail || '');
-    if (status === 401 || status === 403) return `订阅服务器拒绝访问（HTTP ${status}）；请检查链接是否有效或已到期`;
-    if (status === 404) return '订阅链接不存在（HTTP 404）；请检查下载地址';
-    if (status >= 300 && status < 400) return `订阅返回重定向（HTTP ${status}）；请使用最终下载链接`;
-    if (status >= 500) return `订阅服务器暂时不可用（HTTP ${status}）；请稍后重试`;
-    if (/certificate|x509|tls handshake/i.test(reason)) return '订阅服务器的 HTTPS 校验失败；请检查证书与设备时间';
-    if (/timeout|timed out|deadline exceeded/i.test(reason)) return '订阅下载超时；请检查网络或稍后重试';
-    if (/resolve|no such host|dns/i.test(reason)) return '订阅服务器域名解析失败；请检查网络与 DNS';
-    if (/yaml|json|parse|html|empty|no proxies|unsupported|no nodes/i.test(reason)) return '订阅返回内容无法识别；请检查是否为有效的节点订阅或完整 Mihomo 配置';
-    return '订阅下载或解析失败；请检查链接与返回格式';
-  };
-
-  const convertSubscriptionsLocally = async (sources = [], { preserveNames = false } = {}) => {
-  const clean = preserveNames ? sources : normalizeSubSourceList(sources);
-  if (!clean.length) return buildProviderUpdateResult([]);
-  const subUrlChecks = clean.map((source) => ({ source, check: validateLocalSubscriptionUrl(source.url) }));
-  if (subUrlChecks.some((item) => !item.check.ok)) {
-    return buildProviderUpdateResult(subUrlChecks.map(({ source, check }) => ({
-      type: 'proxy-provider',
-      name: source.name,
-      ok: false,
-      attempts: 1,
-      message: check.ok ? '订阅地址校验未通过；本地转换已停止' : (check.message || '订阅地址无效'),
-      errorType: 'invalid_subscription_url',
-    })));
-  }
-  if (!(await ensureCompatBackend())) return buildProviderUpdateResult(clean.map(s => ({type:'proxy-provider',name:s.name,ok:false,attempts:1,proxyCount:null,statusCode:0,message:'订阅下载组件未就绪；请先修复组件',errorType:'local_components_missing',rawMessage:'',cacheAvailable:null})), {ok:false,via:'local',committed:false,message:'订阅下载组件未就绪；请先修复组件'});
-  const path = '/data/kano_compat_fetch_' + Date.now() + '_' + createRandomString(6) + '.json';
-  const staged = await stageTextBesideTarget(path, JSON.stringify({ sources: clean.map(s => ({name:s.name,url:s.url})), userAgent: await loadProviderUserAgent() }), 'subscription request');
-  if (!staged.ok) return buildProviderUpdateResult(clean.map(s => ({type:'proxy-provider',name:s.name,ok:false,attempts:1,proxyCount:null,statusCode:0,message:'订阅下载请求暂存失败；请检查设备连接与可用空间',errorType:'local_stage_failed',rawMessage:'',cacheAvailable:null})), {ok:false,via:'local',committed:false,message:'订阅下载请求暂存失败；请检查设备连接与可用空间'});
-  let r;
-  try {
-    operationStage('下载并验证订阅');
-    const settings = await loadSubscriptionPreferences();
-    if (settings?.rescueConfigured) {
-      const reply = await f50GistExec(['subscription-fetch', staged.stagePath], 300000, '', runShellWithRoot);
-      if (!reply.ok) throw Object.assign(Error(f50GistMessage(reply.code)), { name: 'SubscriptionDownloadError' });
-      // The user should know the backup node carried the download; direct access is the problem to fix.
-      if (reply.rescued && reply.committed) createToast('直连下载失败；已通过备用节点更新订阅', 'yellow', 9000);
-      r = { success: true, content: 'F50_FETCH_RESULT=' + JSON.stringify(reply) };
-    } else r = await f50Command('fetch-batch', 100000, [staged.stagePath]);
-    const line = String(r.content || '').split(/\r?\n/).find(s => s.startsWith('F50_FETCH_RESULT='));
-    let data = null;
-    try { if (line) data = JSON.parse(line.slice('F50_FETCH_RESULT='.length)); } catch (_) {}
-    const committed = !!r.success && data && data.ok === true && data.committed === true;
-    const results = clean.map(s => {
-      const found = data && Array.isArray(data.providers) && data.providers.find(p => p.name === s.name);
-      return {type:'proxy-provider',name:s.name,ok:!!(committed && found && found.ok),attempts:1,
-        proxyCount:found ? found.proxyCount : null,statusCode:found ? found.statusCode : 0,
-        message:committed ? '' : formatSubscriptionDownloadError(found || {}, r.content),errorType:committed ? '' : 'local_download_failed',
-        rawMessage:'',cacheAvailable:null};
-    });
-    return buildProviderUpdateResult(results, {ok:!!committed,via:'local',committed:!!committed, message:committed ? '' : (results.find(provider => !provider.ok)?.message || formatSubscriptionDownloadError({}, r.content))});
-  } catch (error) {
-    const message = error?.name === 'SubscriptionDownloadError' ? error.message : '订阅下载失败：无法确认下载结果；请检查设备连接后重试';
-    return buildProviderUpdateResult(clean.map(source => ({ type: 'proxy-provider', name: source.name, ok: false, attempts: 1,
-      statusCode: 0, message, errorType: 'local_download_failed' })), { ok: false, via: 'local', committed: false, message });
-  } finally {
-    await runShellWithRoot('rm -f ' + shellQuote(staged.stagePath), 5000).catch(() => {});
-  }
-};
-
-  const mergeLocalConversionReloadResult = (conversionResult = {}, reloadResult = {}) => {
-    const reloadByName = new Map(((reloadResult && reloadResult.providers) || [])
-      .map((item) => [item.name, item]));
-    const providers = ((conversionResult && conversionResult.providers) || []).map((converted) => {
-      if (!converted.ok) return converted;
-      const reloaded = reloadByName.get(converted.name);
-      if (!reloaded) {
-        return {
-          ...converted,
-          ok: false,
-          attempts: 0,
-          errorType: 'provider_reload_missing',
-          message: '本地转换已提交，但核心未返回节点来源刷新结果',
-          proxyCount: null,
-          cacheAvailable: null,
-        };
-      }
-      const proxyCount = Number.isInteger(reloaded.proxyCount)
-        ? reloaded.proxyCount
-        : null;
-      const emptyProvider = reloaded.ok && proxyCount === 0;
-      const countMismatch = reloaded.ok && !reloaded.filtersNodes && Number.isInteger(converted.proxyCount) && reloaded.proxyCount !== converted.proxyCount;
-      const ok = reloaded.ok && !emptyProvider && !countMismatch;
-      return {
-        ...converted,
-        ...reloaded,
-        ok,
-        errorType: ok ? '' : (emptyProvider ? 'empty_provider' : countMismatch ? 'provider_count_mismatch' : reloaded.errorType),
-        message: ok ? '' : (emptyProvider ? '节点来源已刷新，但未返回可用节点' : countMismatch ? (proxyCount === null ? `订阅已下载 ${converted.proxyCount} 个节点，但无法读取核心节点数量` : `订阅已下载 ${converted.proxyCount} 个节点，核心加载 ${proxyCount} 个，数量不一致`) : reloaded.message),
-        proxyCount,
-        cacheAvailable: proxyCount === null ? null : proxyCount > 0,
-        format: converted.format,
-        via: 'local+mihomo',
-      };
-    });
-    return buildProviderUpdateResult(providers, {
-      controllerInfo: reloadResult && reloadResult.controllerInfo || null,
-      corePid: reloadResult && reloadResult.corePid || '',
-      apiStatusCode: reloadResult && reloadResult.apiStatusCode || 0,
-      apiErrorType: reloadResult && reloadResult.apiErrorType || '',
-      notRunReason: reloadResult && reloadResult.notRunReason || '',
-      runtimeState: reloadResult && reloadResult.runtimeState || '',
-      via: 'local+mihomo',
-      committed: !!(conversionResult && conversionResult.committed),
-    });
-  };
-
-  const reloadLocalSubscriptionProviders = async (sources = [], conversionResult = null) => {
-    const conversion = conversionResult || buildProviderUpdateResult([]);
-    if (conversion.failed > 0 || conversion.total == 0) return conversion;
-    const runtimeReload = await forceUpdateProvidersFromConfig({
-      showToast: false,
-      providerNames: normalizeSubSourceList(sources).map((source) => source.name),
-    });
-    return mergeLocalConversionReloadResult(conversion, runtimeReload);
-  };
-
-  let ruleModeStatusRequestId = 0;
-  const refreshRuleModeStatus = async () => {
-    if (!document.querySelector('#mm_rule_mode_status')) return null;
-    const requestId = ++ruleModeStatusRequestId;
-    const status = await readStatusSnapshot();
-    if (requestId != ruleModeStatusRequestId) return status;
-    const el = document.querySelector('#mm_rule_mode_status');
-    if (!el) return status;
-    const configLabel = status.configReadStatus == 'missing'
-      ? '运行配置未找到'
-      : status.configReadStatus == 'invalid'
-        ? '运行配置解析失败'
-        : status.configReadStatus === 'unavailable' ? '未能解析配置' : '运行配置已加载';
-    const parts = [
-      status.configSource == 'uploaded_config' ? '自定义配置' : status.mode == 'original' || status.configSource == 'subscription_original' ? '旧订阅原配置（待迁移）' : '模板规则',
-      configLabel,
-      status.failedStage ? `失败阶段：${status.failedStage}` : '',
-    ].filter(Boolean);
-    setText(el, parts.join(' · '));
-    return status;
-  };
-
-
-  const waitForLanHost = async (tries = 20) => {
-    for (let i = 0; i < tries; i++) {
-      const data = typeof UFI_DATA !== 'undefined' ? UFI_DATA : window.UFI_DATA;
-      if (data && data.lan_ipaddr) return data.lan_ipaddr;
-      const host = (window.location && window.location.hostname) || '';
-      if (/^\d+\.\d+\.\d+\.\d+$/.test(host) || host.startsWith('[')) return host;
-      await wait(100);
-    }
-    return (window.location && window.location.hostname) || '127.0.0.1';
-  };
-
-  const buildPanelUrl = async () => {
-    if (panelLoadPromise) return panelLoadPromise;
-    zashboardPanelUrl = '';
-    const generation = statusSnapshotGeneration;
-    const loadPromise = (async () => {
-      const guard = await ensureZashboardPanelReady();
-      if (!guard.ok) throw new Error(guard.message || 'Zashboard 校验失败');
-      if (guard.repaired) createToast('面板配置或文件已自动修复', 'yellow', 7000);
-      const hostPromise = waitForLanHost();
-      try {
-        const [host, info] = await Promise.all([hostPromise, buildControllerInfo()]);
-        const url = `http://${host}:${info.port || F50_PORTS.controller}/ui/?_f50=${Date.now()}#/`;
-        if (panelLoadPromise === loadPromise && generation === statusSnapshotGeneration && !info.usingFallbackController) zashboardPanelUrl = url;
-        return url;
-      } catch (e) {
-        console.error(e);
-        const host = await hostPromise;
-        return `http://${host}:${F50_PORTS.controller}/ui/?_f50=${Date.now()}#/`;
-      }
-    })();
-    panelLoadPromise = loadPromise;
-    try {
-      return await loadPromise;
-    } finally {
-      if (panelLoadPromise === loadPromise) panelLoadPromise = null;
-    }
-  };
-
-  let currentRuntimeUiState = { state: 'unknown', text: '猫猫' };
-  const updateRuntimeGuidance = () => {
-    const { state, text } = currentRuntimeUiState;
-    const isMissing = state === 'stopped' && /未安装/.test(String(text || ''));
-    const bar = document.querySelector('#IFRAME_KANO .kano-mm-quick-bar');
-    if (bar) {
-      const msgEl = bar.querySelector('.kano-mm-quick-text');
-      const actionBtn = bar.querySelector('.kano-mm-quick-primary');
-      const secondaryBtn = bar.querySelector('.kano-mm-quick-secondary');
-      if (state === 'healthy') {
-        bar.hidden = true;
-      } else if (isMissing) {
-        bar.hidden = false;
-        setText(msgEl, '尚未安装猫猫核心组件：请联网安装或导入本地组件包。');
-        if (actionBtn) { actionBtn.textContent = '联网安装核心'; actionBtn.dataset.quickAction = 'install_or_start'; actionBtn.hidden = false; }
-        if (secondaryBtn) { secondaryBtn.textContent = '导入本地组件包'; secondaryBtn.dataset.quickAction = 'local_package'; secondaryBtn.hidden = false; }
-      } else if (state === 'stopped') {
-        bar.hidden = false;
-        setText(msgEl, '核心当前未运行：点击启动即可接管网络并启用面板。');
-        if (actionBtn) { actionBtn.textContent = '启动猫猫'; actionBtn.dataset.quickAction = 'install_or_start'; actionBtn.hidden = false; }
-        if (secondaryBtn) { secondaryBtn.textContent = '订阅设置'; secondaryBtn.dataset.quickAction = 'sub'; secondaryBtn.hidden = false; }
-      } else if (state === 'error') {
-        bar.hidden = false;
-        setText(msgEl, '核心进程存在但控制 API 未通：建议先检查运行日志或面板连接配置。');
-        if (actionBtn) { actionBtn.textContent = '查看状态与日志'; actionBtn.dataset.quickAction = 'logs'; actionBtn.hidden = false; }
-        if (secondaryBtn) { secondaryBtn.textContent = '面板连接'; secondaryBtn.dataset.quickAction = 'controller'; secondaryBtn.hidden = false; }
-      } else {
-        bar.hidden = true;
-      }
-    }
-    const wrap = document.querySelector('#mm_web_panel_wrap');
-    if (wrap) {
-      const emptyBox = wrap.querySelector('.kano-mm-web-empty');
-      const emptyTitle = wrap.querySelector('.kano-mm-web-empty-title');
-      const emptyDesc = wrap.querySelector('.kano-mm-web-empty-desc');
-      const emptyBtn = wrap.querySelector('.kano-mm-web-empty-btn');
-      const iframe = document.querySelector('#mm_iframe');
-      const hasLiveSrc = !!(iframe && iframe.getAttribute('src') && iframe.getAttribute('src') !== 'about:blank');
-      if (emptyBox) {
-        if (state === 'healthy' && hasLiveSrc) {
-          emptyBox.hidden = true;
-        } else if (!hasLiveSrc || state === 'stopped' || state === 'error') {
-          emptyBox.hidden = false;
-          if (isMissing) {
-            setText(emptyTitle, '组件尚未安装');
-            setText(emptyDesc, '请先安装猫猫组件包；安装完成后将自动加载内置 Web 面板。');
-            if (emptyBtn) { emptyBtn.textContent = '联网安装核心'; emptyBtn.dataset.quickAction = 'install_or_start'; emptyBtn.hidden = false; }
-          } else if (state === 'stopped') {
-            setText(emptyTitle, '核心未运行');
-            setText(emptyDesc, '当前核心处于停止状态，启动后可在此查看节点与实时连接。');
-            if (emptyBtn) { emptyBtn.textContent = '启动猫猫'; emptyBtn.dataset.quickAction = 'install_or_start'; emptyBtn.hidden = false; }
-          } else if (state === 'error') {
-            setText(emptyTitle, '控制 API 暂不可用');
-            setText(emptyDesc, '核心已启动但控制接口未响应，可打开“状态与日志”或检查“面板连接”。');
-            if (emptyBtn) { emptyBtn.textContent = '查看状态与日志'; emptyBtn.dataset.quickAction = 'logs'; emptyBtn.hidden = false; }
-          } else {
-            setText(emptyTitle, 'Web 面板尚未加载');
-            setText(emptyDesc, '点击上方或右上角“刷新面板”尝试加载控制界面。');
-            if (emptyBtn) { emptyBtn.textContent = '加载面板'; emptyBtn.dataset.quickAction = 'refresh_panel'; emptyBtn.hidden = false; }
-          }
-        }
-      }
-    }
-  };
-
-  function renderRuntimeStatus(state, text, label = document.querySelector('#running_mm')) {
-    currentRuntimeUiState = { state, text };
-    if (typeof updateRuntimeGuidance === 'function') updateRuntimeGuidance();
-    if (!label) return;
-    resetChildren(label);
-    const dot = document.createElement('span');
-    dot.className = 'mm-status-dot';
-    dot.setAttribute('aria-hidden', 'true');
-    const color = { healthy: '#38c878', stopped: '#ef646a', error: '#ef646a', checking: '#e6b652', unknown: '#8b96a6' }[state] || '#8b96a6';
-    Object.assign(dot.style, { display: 'inline-block', flex: '0 0 10px', width: '10px', height: '10px', borderRadius: '50%', backgroundColor: color, boxShadow: '0 0 0 3px ' + color + '20' });
-    const caption = document.createElement('span');
-    caption.className = 'mm-status-text'; caption.textContent = text;
-    Object.assign(label.style, { display: 'inline-flex', alignItems: 'center', gap: '8px' });
-    label.dataset.state = state;
-    label.setAttribute('aria-label', text);
-    label.appendChild(dot); label.appendChild(caption);
-  }
-
-  let runningStatusRequestId = 0;
-  const isMMRunning = async (runtimeSnapshot = null) => {
-    const requestId = ++runningStatusRequestId;
-    const label = document.querySelector('#running_mm');
-    try {
-      const snapshot = runtimeSnapshot && Object.prototype.hasOwnProperty.call(runtimeSnapshot, 'corePid')
-        ? runtimeSnapshot : await readStatusSnapshot();
-      const pid = String(snapshot.corePid || '');
-      if (requestId !== runningStatusRequestId) return !!pid;
-      if (snapshot.processReadStatus === 'unavailable') {
-        renderRuntimeStatus('unknown', '猫猫 - 进程状态无法读取', label);
-        return false;
-      }
-      if (!pid && snapshot.installState === 'missing') {
-        renderRuntimeStatus('stopped', '猫猫 - 未安装', label);
-        return false;
-      }
-      renderRuntimeStatus(pid ? 'checking' : 'stopped', pid ? '猫猫 - 检查 API' : '猫猫 - 已停止', label);
-      // Badges are supplementary: they must not delay the API indicator.
-      Promise.allSettled([refreshRuleModeStatus(), refreshModeBadge()]);
-      let apiOk = snapshot.apiOk === true;
-      if (pid && typeof snapshot.apiOk !== 'boolean') {
-        const info = snapshot.externalController !== undefined ? { ...normalizeController(snapshot.externalController || `127.0.0.1:${F50_PORTS.controller}`), secret: snapshot.secret || '', secretSet: !!snapshot.secret } : null;
-        const version = await callMihomoApi('/version', 'GET', null, info, 3, { corePid: pid });
-        apiOk = !!version.success;
-      }
-      if (requestId === runningStatusRequestId) renderRuntimeStatus(apiOk ? 'healthy' : pid ? 'error' : 'stopped',
-        apiOk ? '猫猫 - API 正常' : pid ? '猫猫 - API 未通' : '猫猫 - 已停止', label);
-      return !!pid;
-    } catch (error) {
-      if (requestId === runningStatusRequestId) renderRuntimeStatus('unknown', '猫猫 - 状态无法读取', label);
-      return false;
-    }
-  };
-
-  // 外层也需调整宽度，否则宿主默认的窄窗口会继续限制内容。
-  const fitDialogWidth = (el, target, maxWidth = 760) => {
-    if (!el || !target || target.nodeType !== 1) return;
-    target.classList.add('kano-dialog');
-    target.style.boxSizing = 'border-box';
-    target.style.width = '100%';
-    target.style.maxWidth = '100%';
-    const apply = () => {
-      try {
-        const viewport = document.documentElement.clientWidth || window.innerWidth || 0;
-        if (!viewport) return;
-        const limits = [viewport - 32];
-        const parent = el.parentElement?.id === 'toastContainer' ? el.parentElement.parentElement : el.parentElement;
-        if (parent && parent.clientWidth) limits.push(parent.clientWidth - 32);
-        const room = Math.min.apply(null, limits);
-        if (room <= 0) return;
-        el.style.boxSizing = 'border-box';
-        el.style.width = Math.min(maxWidth, Math.floor(room)) + 'px';
-        el.style.maxWidth = 'calc(100vw - 32px)';
-      } catch (_) { /* 拿不到布局信息时保留默认宽度 */ }
-    };
-    apply();
-    // 首次调用可能发生在弹窗插入文档之前（量到 0），下一帧布局完成后再校正一次。
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(apply);
-  };
-
-  const keyboardDialogs = [];
-  const topKeyboardDialog = () => {
-    while (keyboardDialogs.length && !keyboardDialogs[keyboardDialogs.length - 1].el.isConnected) {
-      keyboardDialogs.pop();
-    }
-    return keyboardDialogs[keyboardDialogs.length - 1];
-  };
-  const ensureDialogButtonTypes = (root) => {
-    if (!root || typeof root.querySelectorAll !== 'function') return;
-    Array.from(root.querySelectorAll('button:not([type])')).forEach((btn) => { btn.type = 'button'; });
-  };
-  const getDialogFocusables = (el) => {
-    if (!el || typeof el.querySelectorAll !== 'function') return [];
-    const selector = 'button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, a[href], [tabindex]:not([tabindex="-1"])';
-    return Array.from(el.querySelectorAll(selector)).filter((node) => {
-      if (!node || node.disabled || node.hidden) return false;
-      const details = node.closest && node.closest('details');
-      if (details && !details.open && node.tagName !== 'SUMMARY') return false;
-      return true;
-    });
-  };
-  const onDialogKeydown = (event) => {
-    const dialog = topKeyboardDialog();
-    if (!dialog) {
-      document.removeEventListener('keydown', onDialogKeydown);
-      return;
-    }
-    if (event.key === 'Tab') {
-      const focusables = getDialogFocusables(dialog.el);
-      if (!focusables.length) return;
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement;
-      if (event.shiftKey) {
-        if (!dialog.el.contains(active) || active === first) {
-          event.preventDefault();
-          last.focus({ preventScroll: true });
-        }
-      } else if (!dialog.el.contains(active) || active === last) {
-        event.preventDefault();
-        first.focus({ preventScroll: true });
-      }
-      return;
-    }
-    if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.repeat) return;
-    event.preventDefault();
-    event.stopPropagation();
-    dialog.dismiss.click();
-  };
-  const bindDialogKeyboard = (el, close, opener, dismiss, initialFocus = dismiss) => {
-    topKeyboardDialog();
-    ensureDialogButtonTypes(el);
-    if (el && typeof el.setAttribute === 'function') {
-      if (!el.getAttribute('role')) el.setAttribute('role', 'dialog');
-      if (!el.getAttribute('aria-modal')) el.setAttribute('aria-modal', 'true');
-      if (!el.getAttribute('aria-label') && !el.getAttribute('aria-labelledby')) {
-        const heading = typeof el.querySelector === 'function' && (el.querySelector('.title') || el.querySelector('.kp-title'));
-        if (heading && heading.textContent) el.setAttribute('aria-label', String(heading.textContent).trim());
-      }
-    }
-    const dialog = { el, dismiss };
-    keyboardDialogs.push(dialog);
-    document.addEventListener('keydown', onDialogKeydown);
-    initialFocus.focus({ preventScroll: true });
-    return () => {
-      const restoreFocus = topKeyboardDialog() === dialog;
-      const index = keyboardDialogs.indexOf(dialog);
-      if (index < 0) return;
-      keyboardDialogs.splice(index, 1);
-      if (!topKeyboardDialog()) document.removeEventListener('keydown', onDialogKeydown);
-      close();
-      if (!restoreFocus || !opener?.isConnected) return;
-      if (opener.dataset.kanoBusy !== '1') {
-        opener.focus({ preventScroll: true });
-        return;
-      }
-      const observer = new MutationObserver(() => {
-        if (opener.dataset.kanoBusy === '1') return;
-        observer.disconnect();
-        const active = document.activeElement;
-        if (opener.isConnected && (active === document.body || el.contains(active))) {
-          opener.focus({ preventScroll: true });
-        }
-      });
-      observer.observe(opener, { attributes: true, attributeFilter: ['disabled'] });
-    };
-  };
-
-  const bindTextareaTabIndent = (textarea) => {
-    if (!textarea || typeof textarea.addEventListener !== 'function') return;
-    textarea.addEventListener('keydown', (event) => {
-      if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey || textarea.readOnly || textarea.disabled) return;
-      event.preventDefault();
-      const start = textarea.selectionStart ?? 0;
-      const end = textarea.selectionEnd ?? start;
-      const value = textarea.value || '';
-      let from = start, to = end, replacement = '  ';
-      let nextStart = start + 2, nextEnd = nextStart;
-      if (event.shiftKey || start !== end) {
-        from = value.slice(0, start).lastIndexOf('\n') + 1;
-        const lastSelected = end > start && value[end - 1] === '\n' ? end - 1 : end;
-        const lineEnd = value.indexOf('\n', lastSelected);
-        to = lineEnd === -1 ? value.length : lineEnd;
-        const lines = value.slice(from, to);
-        replacement = event.shiftKey ? lines.replace(/^ {1,2}/gm, '') : lines.replace(/^/gm, '  ');
-        if (replacement === lines) return;
-        const firstDelta = event.shiftKey ? -(lines.match(/^ {1,2}/)?.[0].length || 0) : 2;
-        nextStart = Math.max(from, start + firstDelta);
-        nextEnd = Math.max(nextStart, end + replacement.length - lines.length);
-      }
-      if (typeof textarea.setRangeText === 'function') {
-        textarea.setRangeText(replacement, from, to);
-      } else {
-        textarea.value = value.slice(0, from) + replacement + value.slice(to);
-      }
-      textarea.selectionStart = nextStart;
-      textarea.selectionEnd = nextEnd;
-      textarea.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-  };
-
-  const askConfirm = (id, title, body, ok = '确认', cancel = '取消', opener = document.activeElement, options = {}) => new Promise((resolve) => {
-    const progress = activeCriticalOperation && activeCriticalOperation.progress;
-    if (progress) progress.pause(true);
-    const dangerClass = options && options.danger ? ' kano-danger' : '';
-    const { el, close: closeToast } = createFixedToast(
-      id,
-      `<div style="pointer-events:all;width:auto;max-width:520px;">
-        <div class="title" style="margin:0">${escapeHtml(title)}</div>
-        <div style="margin-top:10px;font-size:clamp(12px,.72rem,15px);line-height:1.75">${body}</div>
-        <div class="kano-dialog-actions kano-actions-2" style="--kano-action-count:2;margin-top:14px;">
-          <button type="button" class="ok${dangerClass}">${escapeHtml(ok)}</button>
-          <button type="button" class="cancel">${escapeHtml(cancel)}</button>
-        </div>
-      </div>`,
-    );
-    fitDialogWidth(el, el.firstElementChild, 520);
-    const okBtn = el.querySelector('.ok');
-    const cancelBtn = el.querySelector('.cancel');
-    const close = bindDialogKeyboard(el, closeToast, opener, cancelBtn);
-    const done = (value) => {
-      close();
-      if (progress) progress.pause(false);
-      resolve(value);
-    };
-    if (okBtn) okBtn.addEventListener('click', () => done(true));
-    if (cancelBtn) cancelBtn.addEventListener('click', () => done(false));
-  });
-  activeUiConfirm = askConfirm;
-
-  const createDirtyCloseGuard = (closeFn, isDirty, opener, { title = '放弃未保存的修改？', body = '当前窗口有未保存的修改；关闭后这些更改将丢失。' } = {}) => {
-    let confirming = false;
-    return async () => {
-      if (confirming) return;
-      if (!isDirty()) { closeFn(); return; }
-      confirming = true;
-      try {
-        if (await askConfirm('mm_unsaved_close_confirm', title, body, '放弃修改', '继续编辑', opener)) closeFn();
-      } finally { confirming = false; }
-    };
-  };
-
-  // 单行文本输入框，返回输入内容；取消返回 null。备注编辑走这里。
-  const askText = (id, title, body, defaultValue = '', opener = document.activeElement) => new Promise((resolve) => {
-    const progress = activeCriticalOperation && activeCriticalOperation.progress;
-    if (progress) progress.pause(true);
-    const { el, close: closeToast } = createFixedToast(
-      id,
-      `<div style="pointer-events:all;width:auto;max-width:520px;min-width:0;">
-        <div class="title" style="margin:0">${escapeHtml(title)}</div>
-        <div style="margin-top:10px;font-size:clamp(12px,.7rem,15px);line-height:1.7;overflow-wrap:anywhere;">${body}</div>
-        <input class="k-text-input" type="text" maxlength="40" spellcheck="false" autocomplete="off" value="${escapeHtml(defaultValue)}" style="width:100%;margin-top:10px;padding:9px;font-size:clamp(12px,.7rem,15px);background:rgba(15,23,42,.9);">
-        <div class="kano-dialog-actions kano-actions-2" style="--kano-action-count:2;margin-top:12px;">
-          <button type="button" class="ok">保存</button>
-          <button type="button" class="cancel">取消</button>
-        </div>
-      </div>`,
-    );
-    fitDialogWidth(el, el.firstElementChild, 520);
-    const input = el.querySelector('.k-text-input');
-    const okBtn = el.querySelector('.ok');
-    const cancelBtn = el.querySelector('.cancel');
-    const close = bindDialogKeyboard(el, closeToast, opener, cancelBtn, input);
-    const done = (value) => {
-      close();
-      if (progress) progress.pause(false);
-      resolve(value);
-    };
-    if (okBtn) okBtn.addEventListener('click', () => done(input ? input.value : ''));
-    if (cancelBtn) cancelBtn.addEventListener('click', () => done(null));
-    if (input) {
-      input.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter') { event.preventDefault(); done(input.value); }
-      });
-      input.select();
-    }
-  });
-
-  // 检测是否开机自启
-  const checkIsBootUp = async () => {
-    const state = await inspectBootIntegration();
-    return state.enabled;
-  };
-
-  let runtimePreflightCache = null;
-  let runtimePreflightCacheExpiresAt = 0;
-  let runtimePreflightLoadPromise = null;
-  const checkInstallState = async ({ fresh = false, run = runShellWithRoot } = {}) => {
-    if (!fresh && runtimePreflightCache && runtimePreflightCacheExpiresAt > Date.now()) {
-      return runtimePreflightCache;
-    }
-    if (!fresh && runtimePreflightLoadPromise) return runtimePreflightLoadPromise;
-    const loadPromise = runtimePreflight({ run });
-    runtimePreflightLoadPromise = loadPromise;
-    try {
-      const state = await loadPromise;
-      if (runtimePreflightLoadPromise == loadPromise) {
-        runtimePreflightCache = state;
-        runtimePreflightCacheExpiresAt = Date.now() + 1500;
-      }
-      return state;
-    } finally {
-      if (runtimePreflightLoadPromise == loadPromise) runtimePreflightLoadPromise = null;
-    }
-  };
-
-  // 监测是否已经安装过了
-
-  const ensureInstalled = async () => await ensureCompatBackend();
-
-  const ensureReady = async (options = {}) =>
-    (await ensureAdvanced()) && (options.readOnly === true || (await ensureInstalled()));
-
-
-
-
-
-  const buildOwnedCoreFunctions = () => `
-CORE=${shellQuote(CLASH_CORE)}
-kano_is_owned_core() (
-  case "$1" in ''|*[!0-9]*) exit 1 ;; esac
-  exe="$(readlink "/proc/$1/exe" 2>/dev/null)"
-  case "$exe" in "$CORE"|"$CORE (deleted)") ;; *) exit 1 ;; esac
-  if [ "$2" != all ]; then
-    cmd="$(tr '\\0' ' ' < "/proc/$1/cmdline" 2>/dev/null)"
-    case " $cmd " in *" -t "*|*" --test "*) exit 1 ;; esac
-  fi
-)
-kano_core_pids() (
-  found=0
-  candidates="$(pidof Clash.Core 2>/dev/null) $(pidof mihomo 2>/dev/null)"
-  for pid in $candidates; do
-    if kano_is_owned_core "$pid" "$1"; then printf '%s\\n' "$pid"; found=1; fi
-  done
-  [ "$found" = 0 ] || exit 0
-  for p in /proc/[0-9]*; do
-    IFS= read -r name < "$p/comm" 2>/dev/null || continue
-    case "$name" in Clash.Core|mihomo) ;; *) continue ;; esac
-    pid="\${p##*/}"
-    kano_is_owned_core "$pid" "$1" && printf '%s\\n' "$pid"
-  done
-  exit 0
-)
-find_runtime_pid() {
-  kano_core_pids runtime | head -n 1
-}
-`;
-
-
-
-
-  const removePluginOwnedArtifactsCmd = () => `(
-  cleanup_rc=0
-  for lock in /dev/kano_boot_write.lock /dev/kano_clash_boot.lock /dev/kano_policy_apply.lock; do
-    [ -d "$lock" ] || continue
-    owner="$(cat "$lock/pid" 2>/dev/null)"
-    case "$owner" in
-      ''|*[!0-9]*) rm -rf "$lock" || cleanup_rc=1 ;;
-      *) if kill -0 "$owner" 2>/dev/null; then echo "UNINSTALL_LOCK_BUSY:$lock"; cleanup_rc=1
-         else rm -rf "$lock" || cleanup_rc=1; fi ;;
-    esac
-  done
-  [ "$cleanup_rc" -eq 0 ] || { echo KANO_ERROR_STAGE=uninstall_artifact_cleanup; echo KANO_ERROR_CODE=artifact_remains; }
-  exit "$cleanup_rc"
-)`;
-
-
-  // 安装锁判定失败时，设备端只给出原因码；这里换成用户能照做的说明。
-  const f50InstallLockSummary = (reason, pid) => {
-    const owner = pid ? `（pid ${pid}）` : '';
-    switch (reason) {
-      case 'installer_running': return `安装或更新仍在进行${owner}，等它结束后重试`;
-      case 'legacy_lock_record': return `安装锁是旧版本留下的记录${owner}；确认没有安装在运行后，可在“检查修复”中清理安装锁`;
-      case 'extra_lock_entry': return '安装锁目录里有额外文件，无法自动回收；请在“检查修复”中清理安装锁';
-      case 'unsafe_lock_path': return '安装锁路径异常（符号链接），需要人工处理';
-      case 'lock_not_removable': return '安装锁残留但无法自动删除；请在“检查修复”中清理安装锁';
-      case 'process_table_unreadable': return '无法读取进程表，不能判断安装是否结束；请检查设备状态后重试';
-      default: return '安装事务未结束；详见“状态与日志”';
-    }
-  };
-
-  const networkRescue = async ({ showOutput = true, preempt = false, opener } = {}) => {
-  if (recoveryInProgress) return false;
-  recoveryInProgress = true;
-  const interruptedOperations = [];
-  if (preempt) {
-    try {
-      const checked = f50ShellReply(await hostRunShellWithRoot.call(globalThis,
-        buildF50ShellBase() + buildF50ProcessHelpers() + buildF50RecoveryEligibilityFunctions() + '\nF50_RECOVERY_PREEMPT=1 f50_recovery_eligible', 10000));
-      if (!checked?.success || !/^F50_RECOVERY_ELIGIBLE=1$/m.test(String(checked.content || ''))) {
-        const content = String(checked?.content || '');
-        const detail = f50Diagnostic(content || 'F50_RECOVERY_STATE=check_unconfirmed').details;
-        const lockReason = (content.match(/^F50_INSTALL_LOCK_REASON=(.+)$/m) || [])[1] || '';
-        const lockPid = (content.match(/^F50_INSTALL_LOCK_PID=(\d+)$/m) || [])[1] || '';
-        const summary = /^F50_RECOVERY_ELIGIBLE=0$/m.test(content)
-          ? '恢复失败：' + f50InstallLockSummary(lockReason, lockPid)
-          : '恢复失败：无法读取设备状态；请检查设备连接后重试';
-        createToast(summary, 'red', 12000);
-        lastInstallDiagnostic = { ...f50Diagnostic(detail), ok: false, summary };
-        recoveryInProgress = false;
-        return false;
-      }
-    } catch (error) {
-      lastInstallDiagnostic = { ...f50Diagnostic(error.message || String(error)), ok: false, summary: '恢复失败：无法读取设备状态' };
-      createToast('恢复失败：无法读取设备状态；请检查设备连接后重试', 'red', 12000);
-      recoveryInProgress = false;
-      return false;
-    }
-    for (const op of [activeCriticalOperation, transientShellOperation]) {
-      if (!op) continue;
-      interruptedOperations.push(op);
-      op.token.cancelled = true;
-      clearInterval(op.heartbeat);
-    }
-  }
-  const own = preempt || !activeCriticalOperation;
-  const progress = own ? createOperationProgress('恢复网络') : activeCriticalOperation.progress;
-  try {
-    if (progress) progress.stage('停止进程并释放接管规则');
-    let nativeDetail = '';
-    // Normal stop/rollback retains the known backend's journal restoration. Manual rescue never needs it.
-    if (!preempt && !deviceTaskUncertain) {
-      try {
-        const trusted = await runShellWithRoot(`hash=$(sha256sum ${shellQuote(CLASH_SERVICE)} 2>/dev/null | awk '{print $1}')
-case "$hash" in ${F50_TRUSTED_SERVICE_HASHES.join('|')}) echo F50_NATIVE_RECOVERY_TRUSTED=1 ;; esac`, 5000);
-        if (trusted.success && /^F50_NATIVE_RECOVERY_TRUSTED=1$/m.test(String(trusted.content || ''))) {
-          const native = await f50Command('recover', 60000);
-          nativeDetail = 'F50_NATIVE_RECOVERY_RC=' + (native.success ? '0' : '1') + '\n' + f50Diagnostic(native.content).details + '\n';
-        }
-      } catch (error) { nativeDetail = 'F50_NATIVE_RECOVERY_UNCONFIRMED=1\n' + f50Diagnostic(error.message || String(error)).details + '\n'; }
-    }
-    if (!preempt && activeCriticalOperation && !activeCriticalOperation.leaseOwned) {
-      throw new Error('未取得设备操作租约；停止操作未执行，请等待其他页面任务结束');
-    }
-    const canResume = !preempt && activeCriticalOperation?.leaseOwned && !activeCriticalOperation.uncertain &&
-      !activeCriticalOperation.token.cancelled && !activeCriticalOperation.requests;
-    const resumeTag = canResume ? f50TaskTag(activeCriticalOperation.token) : '';
-    const r = f50ShellReply(await hostRunShellWithRoot.call(globalThis, buildF50EmergencyScript(resumeTag, !preempt && !canResume), 120000));
-    const ok = !!r.success && /^RECOVERY_VERIFIED$/m.test(String(r.content || ''));
-    if (ok) {
-      for (const op of interruptedOperations) { op.recovered = true; op.leaseOwned = false; }
-      deviceTaskUncertain = false;
-    } else deviceTaskUncertain = true;
-    const confirmed = ok || /^F50_(CLEAN_ERROR=|RECOVERY_(PARTIAL=1|ELIGIBLE=0|STATE=))/m.test(String(r.content || ''));
-    const summary = ok ? (/^F50_RECOVERY_BACKUP=/m.test(r.content) ? '网络接管已释放，配置备份已保留' : '网络接管已释放')
-      : /^F50_NETWORK_RELEASED=1$/m.test(r.content) ? (/^F50_RECOVERY_CONFIG_FAILED=1$/m.test(r.content)
-        ? '网络接管已释放，但配置恢复失败；详见“状态与日志”' : '网络规则已释放，但配置恢复失败；详见“状态与日志”')
-      : confirmed ? '恢复失败；详见“状态与日志”' : '恢复失败：无法读取执行结果；请检查设备连接后重试';
-    lastInstallDiagnostic = { ...f50Diagnostic(nativeDetail + r.content), ok,
-      summary };
-    invalidateStatusSnapshot(); invalidateBinarySnapshot(); runtimePreflightCache = null;
-    const resultDetail = ok ? '已停止核心并释放网络接管' : summary;
-    if (own) { if (progress) progress.finish(ok, resultDetail); }
-    else { operationFinish(ok, resultDetail); if (progress && ok) progress.stage('网络清理完成；正在等待设备租约释放'); }
-    if (ok) renderRuntimeStatus('stopped', '猫猫 - 已停止', document.querySelector('#running_mm'));
-    const resultToast = [summary, ok ? 'green' : 'red', ok ? 5000 : 15000];
-    if (!own && ok) activeCriticalOperation.finalToast = resultToast;
-    else createToast(...resultToast);
-    if (showOutput || !ok) showInfoDialog('mm_network_rescue', ok ? (own ? '恢复完成' : '网络清理完成；正在收尾') : '恢复失败', '<pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:400px;overflow:auto">' + safeTextToHtml(sanitizeSubscriptionSecrets(r.content || '')) + '</pre>', opener);
-    return ok;
-  } catch (error) {
-    deviceTaskUncertain = true;
-    lastInstallDiagnostic = { ...f50Diagnostic(error.message || String(error)), ok: false, summary: '恢复失败：无法读取执行结果' };
-    if (own) { if (progress) progress.finish(false, '恢复失败；请检查设备连接后重试'); }
-    else operationFinish(false, '恢复失败；请检查设备连接后重试');
-    createToast('恢复失败：无法读取执行结果；请检查设备连接后重试', 'red', 12000); return false;
-  } finally { recoveryInProgress = false; syncCriticalOperationStatus(); }
-};
-
-  const startClashServiceClean = async ({stopFirst=false}={}) => {
-    let response;
-    try {
-      if (!(await ensureCompatBackend())) response = {success:false, content:'F50_BACKEND_REQUIRED'};
-      else response = await runShellWithRoot(buildF50StartScript(stopFirst ? 'restart' : 'start'), 120000);
-    } catch (error) {
-      if (error?.name === 'OperationCancelled') throw error;
-      response = {success:false, content:error?.message || String(error)};
-    }
-    invalidateStatusSnapshot();
-    return f50StartResult(response);
-  };
-
-
-
-
-
-
-  const createConfigRollbackPoint = async (label = 'runtime') => {
-    const safeLabel = String(label || 'runtime').replace(/[^A-Za-z0-9_]/g, '_');
-    const res = await runShellWithRoot(`
-        CONFIG=${shellQuote(CLASH_CONFIG)}
-        stamp="$(date +%Y%m%d%H%M%S 2>/dev/null)"
-        [ -n "$stamp" ] || stamp="$(cat /proc/uptime 2>/dev/null | cut -d. -f1)"
-        backup="$CONFIG.before_${safeLabel}_\${stamp}_$$"
-        if [ -f "$CONFIG" ]; then
-          cp "$CONFIG" "$backup" || exit 1
-          rm -f "$backup.source" "$backup.source.absent" || exit 1
-          if [ -f ${shellQuote(CLASH_CONFIG_SOURCE_FILE)} ]; then
-            cp ${shellQuote(CLASH_CONFIG_SOURCE_FILE)} "$backup.source" || exit 1
-          else
-            touch "$backup.source.absent" || exit 1
-          fi
-          chmod 600 "$backup" || exit 1
-          echo "CONFIG_ROLLBACK=$backup"
-        else
-          echo "CONFIG_ROLLBACK="
-        fi
-        `);
-    if (!res.success) return null;
-    const line = String(res.content || '').split('\n').find((item) => item.startsWith('CONFIG_ROLLBACK='));
-    if (line === undefined) return null;
-    return line.replace(/^CONFIG_ROLLBACK=/, '').trim();
-  };
-
-  const restoreConfigRollbackPoint = async (rollbackPath='',context='回滚',{showToast=true}={}) => {
-  if (!rollbackPath) return false;
-  const stagePath=CLASH_CONFIG+'.kano_rollback_'+Date.now()+'_'+createRandomString(6);
-  const prepared=await runShellWithRoot(`set -e
-umask 077
-BACKUP=${shellQuote(rollbackPath)}
-STAGE=${shellQuote(stagePath)}
-[ -s "$BACKUP" ] && [ ! -L "$BACKUP" ] || exit 1
-cp "$BACKUP" "$STAGE" && chmod 600 "$STAGE" || exit 1
-if [ -f "$BACKUP.source" ]; then echo SOURCE_STATE=present
-elif [ -f "$BACKUP.source.absent" ]; then echo SOURCE_STATE=absent
-else echo SOURCE_STATE=unchanged; fi`,15000);
-  let restored={ok:false,content:prepared.content};
-  if (prepared.success) restored=await commitStagedYaml({targetPath:CLASH_CONFIG,stagePath,backup:false,
-    preserveSecret:false,sourceStagePath:/^SOURCE_STATE=present$/m.test(prepared.content)?rollbackPath+'.source':null,
-    removeSource:/^SOURCE_STATE=absent$/m.test(prepared.content)});
-  if (showToast) createToast(escapeHtml(context)+(restored.ok?'失败；已恢复旧配置与来源标记':'失败，且配置未能回滚'),restored.ok?'yellow':'red',9000);
-  return restored.ok;
-};
-
-  const restoreOrRemoveConfigAtRollback = async (rollbackPath = '', context = '回滚') => {
-    if (rollbackPath) {
-      return await restoreConfigRollbackPoint(rollbackPath, context, { showToast: false });
-    }
-    const removed = await runShellWithRoot(`
-      rm -f ${shellQuote(CLASH_CONFIG)} 2>/dev/null || exit 1
-      [ ! -e ${shellQuote(CLASH_CONFIG)} ] || exit 1
-      echo CONFIG_ROLLBACK_RESTORED_ABSENT
-    `, 15 * 1000);
-    return !!removed.success && String(removed.content || '').includes('CONFIG_ROLLBACK_RESTORED_ABSENT');
-  };
-
-  const restartClashWithConfigRollback = async (rollbackPath = null, context = '重启') => {
-    appendTemplateFlowDebug(`enter restartClashWithConfigRollback context=${context}`);
-    const ok = await restartClashOk({ skipCheck: true });
-    appendTemplateFlowDebug(`leave restartClashWithConfigRollback ok=${ok ? '1' : '0'} context=${context}`);
-    if (ok) return true;
-
-    if (rollbackPath === null) {
-      createToast(
-        `${escapeHtml(context)}失败，且没有可用的 config.yaml 回滚点；已清理运行规则以避免断网。`,
-        'red',
-        12000,
-      );
-      await isMMRunning();
-      return false;
-    }
-
-    if (rollbackPath === '') {
-      const removed = await restoreOrRemoveConfigAtRollback('', context);
-      await networkRescue({ showOutput: false });
-      createToast(
-        removed
-          ? `${escapeHtml(context)}失败；写入前没有 config.yaml，已移除新配置并清理网络规则。`
-          : `${escapeHtml(context)}失败；写入前没有 config.yaml，且新配置移除失败。`,
-        removed ? 'yellow' : 'red',
-        12000,
-      );
-      await isMMRunning();
-      return false;
-    }
-
-    appendTemplateFlowDebug(`restart failed, restoring config rollback=${rollbackPath}`);
-    const restored = await restoreConfigRollbackPoint(rollbackPath, context, { showToast: false });
-    if (!restored) {
-      createToast(`${escapeHtml(context)}失败，且上一份 config.yaml 未能回滚。`, 'red', 12000);
-      await isMMRunning();
-      return false;
-    }
-
-    createToast('新配置启动失败，正在尝试用上一份 config.yaml 恢复核心…', 'yellow', 9000);
-    const recoveryOk = await restartClashOk({ skipCheck: true });
-    appendTemplateFlowDebug(`rollback recovery restart result=${recoveryOk ? '1' : '0'} context=${context}`);
-    if (recoveryOk) {
-      createToast(`${escapeHtml(context)}失败；上一份 config.yaml 已恢复，核心已重新启动。`, 'yellow', 12000);
-    } else {
-      await networkRescue({ showOutput: false });
-      createToast(`${escapeHtml(context)}失败；旧配置也未能启动，已停止核心并清理 TProxy/DNS 规则。`, 'red', 12000);
-    }
-    await isMMRunning();
-    return false;
-  };
-
-
-  const saveTemplate = async (file, opener) => {
-    const txId = `${Date.now()}_${createRandomString(6)}`;
-    const txBase = `/data/kano_template_upload_${txId}.base.yaml`;
-    const txTemplate = `/data/kano_template_upload_${txId}.yaml`;
-    let subRollbackPath = '';
-    let subSourcesPersisted = false;
-    let uploadedPath = '';
-    try {
-      const preserveSubscription = ['uploaded_config', 'subscription_original'].includes(await readConfigSource());
-      uploadedPath = await uploadFileToDevice(file);
-      const foundFile = await runShellWithRoot(`
-                        [ -s ${shellQuote(uploadedPath)} ] && echo 1 || echo 0
-                    `);
-      if (String(foundFile.content || '').trim() != '1') {
-        throw '上传失败';
-      }
-
-      const stageRes = await runShellWithRoot(`
-        set -e
-        mkdir -p /data ${shellQuote(`${CLASH_DIR}/Tools`)}
-        mv ${shellQuote(uploadedPath)} ${shellQuote(txBase)}
-        cp ${shellQuote(txBase)} ${shellQuote(txTemplate)}
-        chmod 600 ${shellQuote(txBase)} ${shellQuote(txTemplate)}
-        [ -s ${shellQuote(txBase)} ] && [ -s ${shellQuote(txTemplate)} ] && echo TEMPLATE_STAGED
-      `);
-      if (!stageRes.success || !String(stageRes.content || '').includes('TEMPLATE_STAGED')) {
-        throw stageRes.content || '模板临时落盘失败';
-      }
-      const yamlCheckRes = await runShellWithRoot(`
-        YQ=${shellQuote(`${CLASH_DIR}/Tools/yq_linux_arm64`)}
-        ${prepareYqRuntimeCmd()}
-        TEMPLATE=${shellQuote(txBase)}
-        ${yqExecutableCheckCmd()}
-        "$YQ" e '.' "$TEMPLATE" >/dev/null 2>/data/kano_template_upload_check.err || {
-          echo "TEMPLATE_YAML_INVALID:"
-          cat /data/kano_template_upload_check.err 2>/dev/null
-          rm -f /data/kano_template_upload_check.err
-          exit 1
-        }
-        upload_root_type="$("$YQ" e 'type' "$TEMPLATE" 2>/dev/null)"
-        [ "$upload_root_type" = "!!map" ] || {
-          echo "TEMPLATE_ROOT_NOT_MAP: 上传模板顶层必须是 YAML 映射，当前类型=$upload_root_type"
-          exit 1
-        }
-        rm -f /data/kano_template_upload_check.err
-        echo "TEMPLATE_YAML_OK"
-      `, 30 * 1000);
-      if (!yamlCheckRes.success) {
-        throw yamlCheckRes.content || '模板 YAML 校验未通过；已保留原 template.base.yaml 与 template.yaml';
-      }
-
-      let savedSources = await readSavedSubSourcesForTemplate();
-      let templateSubSourcesToPersist = [];
-      let templateSubSyncMessage = '';
-      const templateSources = await readTemplateProviderSubSources(txBase, txTemplate);
-      if (preserveSubscription) {
-        savedSources = templateSources;
-      } else if (templateSources.length > 0) {
-        const savedKey = normalizeSubSourceList(savedSources).map((source) => source.url).join('\n');
-        const templateKey = normalizeSubSourceList(templateSources).map((source) => source.url).join('\n');
-        if (savedSources.length == 0) {
-          savedSources = templateSources;
-          templateSubSourcesToPersist = templateSources;
-          templateSubSyncMessage = '已从模板 proxy-providers 导入订阅链接，并统一命名为 Provider1、Provider2 等。';
-        } else if (savedKey != templateKey) {
-          const oldSources = normalizeSubSourceList(savedSources);
-          const newSources = normalizeSubSourceList(templateSources);
-          const confirmed = await askConfirm(
-            `mm_template_sub_replace_confirm_${createRandomString(4)}`,
-            '替换订阅链接？',
-            `模板包含 ${newSources.length} 个订阅链接；将替换当前已保存的 ${oldSources.length} 个链接。`,
-            '替换',
-            '取消',
-            opener,
-          );
-          if (!confirmed) return false;
-          const oldCount = savedSources.length;
-          savedSources = templateSources;
-          templateSubSourcesToPersist = templateSources;
-          templateSubSyncMessage = `已按新模板的 proxy-providers 替换订阅链接：${oldCount} 个 → ${templateSources.length} 个。`;
-        } else {
-          savedSources = templateSources;
-        }
-      }
-      if (!(await prepareTemplateFromBase(savedSources, { templateBasePath: txBase, templatePath: txTemplate, backup: false }))) {
-        throw '准备模板失败；已保留原 template.base.yaml 与 template.yaml';
-      }
-      if (templateSubSourcesToPersist.length > 0) {
-        const subBackupRes = await runShellWithRoot(`
-          SUB=${shellQuote(CLASH_SUB_URLS)}
-          BACKUP=${shellQuote(`/data/kano_subscription_urls_before_template_${txId}.txt`)}
-          if [ -f "$SUB" ]; then
-            cp "$SUB" "$BACKUP" || exit 1
-            echo "SUB_ROLLBACK=$BACKUP"
-          else
-            echo "SUB_ROLLBACK="
-          fi
-        `, 10 * 1000);
-        if (!subBackupRes.success) {
-          throw `备份旧订阅链接失败\n${subBackupRes.content || ''}`.trim();
-        }
-        subRollbackPath = ((String(subBackupRes.content || '').split('\n').find((line) => line.startsWith('SUB_ROLLBACK=')) || '')
-          .replace(/^SUB_ROLLBACK=/, '')
-          .trim());
-        subSourcesPersisted = true;
-        if (!(await persistSubSourcesForTemplate(
-          templateSubSourcesToPersist,
-          SUB_RULE_MODE_TEMPLATE,
-          await readSavedSubConvertMode(),
-        ))) {
-          throw '订阅链接写入失败；已保留原 template.base.yaml 与 template.yaml';
-        }
-      }
-      const committed = await commitStagedYaml({
-        targetPath: CLASH_TEMPLATE,
-        stagePath: txTemplate,
-        label: 'template.yaml',
-        backup: true,
-        backupTag: 'template_upload',
-        baseStagePath: txBase,
-        basePath: CLASH_TEMPLATE_BASE,
-      });
-      if (!committed.ok) {
-        throw committed.content || '模板提交失败；已尝试恢复原模板';
-      }
-      await runShellWithRoot(pruneKanoBackupsCmd(), 10 * 1000).catch(() => {});
-      if (templateSubSyncMessage) {
-        createToast(templateSubSyncMessage, 'yellow', 7000);
-      }
-      createToast('模板已保存；请在“配置与规则”中点击“应用模板”写入 config.yaml。', 'green');
-      return true;
-    } catch (e) {
-      console.error(e);
-      if (subSourcesPersisted) {
-        await runShellWithRoot(`
-          SUB=${shellQuote(CLASH_SUB_URLS)}
-          BACKUP=${shellQuote(subRollbackPath)}
-          mkdir -p ${shellQuote(CLASH_PROXY_DIR)}
-          if [ -n "$BACKUP" ] && [ -f "$BACKUP" ]; then
-            cp "$BACKUP" "$SUB" 2>/dev/null || true
-          else
-            : > "$SUB"
-          fi
-          chmod 600 "$SUB" 2>/dev/null || true
-        `, 10 * 1000);
-      }
-      createToast(
-        `模板上传失败<br>${textToHtml(sanitizeSubscriptionSecrets(e && e.message ? e.message : e || '未返回错误信息'))}`,
-        'red',
-        9000,
-      );
-      return false;
-    } finally {
-      if (uploadedPath) await hostRunShellWithRoot.call(globalThis, `rm -f ${shellQuote(uploadedPath)}`, 5000);
-      await runShellWithRoot(`
-        rm -f ${shellQuote(txBase)} ${shellQuote(txTemplate)} ${shellQuote(`${txBase}.new`)} ${shellQuote(`${txTemplate}.new`)} ${shellQuote(subRollbackPath)} 2>/dev/null || true
-      `, 5000);
-    }
-  };
-
   const showInfoDialog = (id, title, bodyHtml, opener = document.activeElement) => {
     const closeId = `close_${id}_${createRandomString(4)}`;
     const { el, close: closeToast } = createFixedToast(
@@ -9942,7 +9841,7 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
         healthy: '运行正常', installed_stopped: '已安装未运行', running_api_unavailable: '运行中但 API 不可用',
         not_installed: '未安装', damaged: '文件缺失或不可执行',
       };
-      const bootLabels = { disabled: '未配置', direct: '原生自启', managed: '托管自启', manager_damaged: '自启配置损坏', incomplete: '自启不完整' };
+      const bootLabels = { disabled: '未配置', direct: '原生自启', managed: '托管自启', manager_damaged: '自启配置损坏', incomplete: '自启不完整', unknown: '状态未知' };
       const modeLabel = !policyState.options.traffic_mode
         ? '模式未读取'
         : (policyState.options.traffic_mode == 'tun' ? 'TUN' : (policyState.options.traffic_mode == 'off' ? '接管已关闭' : 'TProxy'));
@@ -10022,7 +9921,7 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
           ['遗留测试进程', proc.STALE_TEST_FAILED ? '读取失败' : (proc.STALE_TEST_PIDS || '无')],
           ['Core 文件', `${proc.CORE_SIZE || 0} bytes${proc.CORE_ELF == '1' ? '，ELF' : '，非ELF/不可识别'}`],
           ['预检信息', runtimeState.message || '无'],
-          ['开机自启', `${bootState.state}${bootState.message ? `：${bootState.message}` : ''}`],
+          ['开机自启', `${bootState.state}${bootState.state == 'unknown' && bootState.rawState ? ` (${bootState.rawState})` : ''}${bootState.message ? `：${bootState.message}` : ''}`],
         ];
         if (summaryEl) summaryEl.innerHTML = renderRows(rows);
         if (detailEl) detailEl.innerHTML = renderRows(detailRows);
@@ -10075,190 +9974,6 @@ else echo SOURCE_STATE=unchanged; fi`,15000);
     }
     await runProbes();
   };
-
-
-
-  const sanitizeConfigForTProxy = async ({ showToast = false, errorToast = true } = {}) => {
-    let runtimeOptions;
-    try {
-      runtimeOptions = await kprReadOptions();
-    } catch (error) {
-      if (errorToast) createToast(safeTextToHtml(error.message || String(error)), 'red', 9000);
-      return false;
-    }
-    const runtimeRes = await runShellWithRoot(`
-        echo "config_source=$(sed -n 's/^KANO_CONFIG_SOURCE=//p' ${shellQuote(CLASH_CONFIG_SOURCE_FILE)} 2>/dev/null | head -n 1)"
-        `, 15 * 1000);
-    if (!runtimeRes.success) {
-      if (errorToast) createToast(`无法读取配置自检环境<br>${safeTextToHtml(runtimeRes.content || '')}`, 'red', 9000);
-      return false;
-    }
-    const values = {};
-    String(runtimeRes.content || '').split('\n').forEach((line) => {
-      const index = line.indexOf('=');
-      if (index > 0) values[line.slice(0, index).trim()] = line.slice(index + 1).trim();
-    });
-    const trafficMode = runtimeOptions.traffic_mode;
-    const ipv6Enabled = runtimeOptions.ipv6 == 'on';
-    const storage = await ensurePolicyStorage();
-    if (!storage.ok) {
-      if (errorToast) createToast(`配置自检失败<br>${safeTextToHtml(storage.content || '')}`, 'red', 9000);
-      return false;
-    }
-
-    const read = await readYamlObject(CLASH_CONFIG, 'config.yaml');
-    if (!read.ok) {
-      if (errorToast) createToast(`配置自检与修复失败；原 config.yaml 未改写<br>${safeTextToHtml(read.message || '')}`, 'red', 10000);
-      return false;
-    }
-
-    let config;
-    try {
-      config = cloneJsonValue(read.value);
-      applyRequiredF50Fields(config, { preserveConfig: values.config_source === 'subscription_original' });
-      if (typeof syncConfigIpv6Preference === 'function') {
-        syncConfigIpv6Preference(config, runtimeOptions, {
-          force: !['subscription_original', 'uploaded_config'].includes(values.config_source),
-        });
-      }
-
-      const preserveUserRules = ['subscription_original', 'uploaded_config'].includes(values.config_source);
-      if (config['rule-providers'] != null) {
-        if (!isPlainYamlObject(config['rule-providers'])) throw new Error('rule-providers 必须是映射对象');
-        const managedPaths = {
-          kano_reject_domain: CLASH_SAFE_REJECT_DOMAIN_FILE,
-          kano_direct_domain: CLASH_SAFE_DIRECT_DOMAIN_FILE,
-          kano_direct_ip: CLASH_SAFE_DIRECT_IP_FILE,
-          kano_proxy_domain: CLASH_SAFE_PROXY_DOMAIN_FILE,
-        };
-        if (!preserveUserRules) {
-          Object.entries(managedPaths).forEach(([name, path]) => {
-            if (isPlainYamlObject(config['rule-providers'][name])) config['rule-providers'][name].path = path;
-          });
-        }
-      }
-    } catch (e) {
-      if (errorToast) createToast(`配置自检与修复失败；原 config.yaml 未改写<br>${safeTextToHtml(e.message || e)}`, 'red', 10000);
-      return false;
-    }
-
-    let shaped;
-    try { shaped = await kprShapeRuntimeConfig(config, runtimeOptions); }
-    catch (error) { if (errorToast) createToast(safeTextToHtml(error.message || String(error)), 'red', 9000); return false; }
-    if (!['subscription_original', 'uploaded_config'].includes(values.config_source)) {
-      const wantIpv6 = runtimeOptions.ipv6 === 'on';
-      const syncNotices = [];
-      if (Object.prototype.hasOwnProperty.call(read.value, 'ipv6') && typeof read.value.ipv6 === 'boolean' && read.value.ipv6 !== wantIpv6) syncNotices.push('ipv6');
-      if (isPlainYamlObject(read.value.dns) && Object.prototype.hasOwnProperty.call(read.value.dns, 'ipv6') && typeof read.value.dns.ipv6 === 'boolean' && read.value.dns.ipv6 !== wantIpv6) syncNotices.push('dns.ipv6');
-      if (syncNotices.length) shaped['x-f50-overridden'] = [...new Set([...(shaped['x-f50-overridden'] || []), ...syncNotices])];
-    }
-    const write = JSON.stringify(shaped) === JSON.stringify(read.value)
-      ? { ok: true }
-      : await kprBaseWriteYamlObjectAtomic(CLASH_CONFIG, shaped, { label: 'config.yaml', backup: true, backupTag: 'f50_sanitize' });
-    if (!write.ok) {
-      if (errorToast) createToast(`配置自检与修复失败；原 config.yaml 未改写<br>${safeTextToHtml(write.content || '')}`, 'red', 12000);
-      return false;
-    }
-    const overridden = shaped['x-f50-overridden'] || [];
-    if (showToast || overridden.length) {
-      createToast(
-        `配置已整理<br>${escapeHtml(trafficMode.toUpperCase())} · IPv6 ${ipv6Enabled ? '已开启' : '已关闭'} · 端口 ${F50_PORTS.tproxy}`
-          + (overridden.length ? `<br>已按接管要求纠正：${escapeHtml(overridden.join('、'))}` : ''),
-        overridden.length ? 'yellow' : 'green',
-        6000,
-      );
-    }
-    return true;
-  };
-
-
-
-  const createActionButton = (label, ...classes) => {
-    const button = document.createElement('button');
-    button.classList.add('btn', ...classes);
-    button.textContent = label;
-    return button;
-  };
-
-  const btn_enabled = createActionButton('在线安装/更新');
-  btn_enabled.onclick = async () => {
-    setButtonBusy(btn_enabled, true, '安装中…');
-    try { return await installF50PackageFromNetwork(); }
-    finally { setButtonBusy(btn_enabled, false); }
-  };
-  const localPackageBtn = createActionButton('导入组件包');
-  localPackageBtn.onclick = chooseF50Package;
-  // 上个页面没跑完就消失了，设备端可能还在装：先给个提示，别让人以为是没装过。
-  const pendingOperation = readF50OperationInFlight();
-  if (pendingOperation) {
-    createToast(`上次${escapeHtml(pendingOperation.label)}（${new Date(pendingOperation.at).toLocaleTimeString()} 开始）可能仍在设备上执行；请先在“状态与日志”确认设备空闲，再开始新的操作。`, 'yellow', 12000);
-  }
-  const btn_disabled = createActionButton('卸载插件', 'kano-danger');
-
-btn_disabled.onclick = async () => {
-  if (!(await confirmF50OperationNotInFlight(btn_disabled))) return;
-  // 卸载会 rm -rf /data/clash，含订阅链接与 Gist 私钥，误触无法挽回：先要一次明确确认。
-  const uninstallPlain = '卸载将删除 /data/clash 下的全部组件、运行配置、订阅链接和 Gist 私钥，无法撤销。\n\n卸载后需要重新导入组件包并重新配置订阅。确认继续？';
-  const uninstallConfirmed = typeof askConfirm === 'function'
-    ? await askConfirm(
-        'mm_uninstall_confirm',
-        '确认卸载猫猫插件？',
-        '卸载将删除 <code>/data/clash</code> 下的全部组件、运行配置、订阅链接和 Gist 私钥，无法撤销。<br><br>卸载后需要重新导入组件包并重新配置订阅。',
-        '确认卸载',
-        '取消',
-        btn_disabled,
-        { danger: true },
-      )
-    : window.confirm(uninstallPlain);
-  if (!uninstallConfirmed) return;
-  const operationToken = acquireCriticalOperation('卸载猫猫', null, true);
-  if (!operationToken) return;
-  markF50OperationInFlight('卸载');
-  setButtonBusy(btn_disabled, true, '卸载中\u2026');
-  pluginArtifactsRemoved = true;
-  let result;
-  try {
-    if (templateFlowTimer !== null) clearTimeout(templateFlowTimer);
-    templateFlowTimer = null;
-    templateFlowMessages.length = 0;
-    result = await performF50Uninstall();
-    if (result.ok) {
-      clearF50OperationInFlight();
-      runtimePreflightCache = null; runtimePreflightLoadPromise = null; f50BackendReady = false;
-      invalidateBinarySnapshot(); invalidateStatusSnapshot();
-      try { localStorage.removeItem('kano_mm_web_panel_visible'); localStorage.removeItem('#collapse_mm'); } catch (_) {}
-      const frame = document.getElementById('mm_iframe'); if (frame) frame.src = 'about:blank';
-      renderRuntimeStatus('stopped', '猫猫 - 未安装', document.querySelector('#running_mm'));
-      const ruleStatus = document.querySelector('#mm_rule_mode_status'); if (ruleStatus) ruleStatus.textContent = '猫猫组件已删除';
-      if (refreshBootButtonState) await refreshBootButtonState();
-    } else {
-      pluginArtifactsRemoved = false;
-      if (result.code !== 'operation_busy') clearF50OperationInFlight();
-    }
-    operationFinish(result.ok, result.summary);
-  } catch (error) {
-    pluginArtifactsRemoved = false;
-    // 用户主动取消不是失败；卸载中途取消时组件状态未知，仍需提示去“状态与日志”确认。
-    if (error?.name === 'OperationCancelled') {
-      lastInstallDiagnostic = f50Diagnostic(error?.message || '卸载已取消');
-      operationFinish(false, '卸载已取消');
-      createToast('卸载已取消；若已开始停止核心，请在“状态与日志”确认当前状态', 'yellow', 10000);
-      return false;
-    }
-    lastInstallDiagnostic = f50Diagnostic(error?.message || String(error));
-    operationFinish(false, lastInstallDiagnostic.summary);
-    createToast(safeTextToHtml(lastInstallDiagnostic.summary), 'red', 12000);
-    return false;
-  } finally {
-    await releaseCriticalOperation(operationToken);
-    setButtonBusy(btn_disabled, false);
-  }
-  if (operationToken.cancelled) return false;
-  createToast(safeTextToHtml(result.summary), result.ok ? 'green' : 'red', result.ok ? 5000 : 12000);
-  return result.ok;
-};
-
-
   const normalizeMac = (value = '') => {
     const text = String(value || '').replace(/#.*$/g, '').trim();
     if (!/^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}:){5}[0-9a-f]{2}|(?:[0-9a-f]{2}-){5}[0-9a-f]{2}|(?:[0-9a-f]{4}\.){2}[0-9a-f]{4})$/i.test(text)) return '';
@@ -10699,7 +10414,6 @@ btn_disabled.onclick = async () => {
       mappings: Array.from(mappings.values()).sort((a, b) => a.suffix.localeCompare(b.suffix)),
     };
   };
-
   const showPolicyStatus = async (opener) => {
     const exists = await runShellWithRoot(`[ -x ${shellQuote(CLASH_POLICY_SCRIPT)} ] && echo 1 || echo 0`, 10 * 1000);
     if (String(exists.content || '').trim() != '1') {
@@ -11236,7 +10950,231 @@ exit 1`, 10000);
     });
   };
 
+  const setButtonBusy = (button, busy, busyText = '') => {
+    if (!button) return;
+    if (busy) {
+      if (button.dataset.kanoBusy !== '1') {
+        button.dataset.rawText = button.textContent || '';
+        button.dataset.rawDisabled = button.disabled ? '1' : '0';
+      }
+      button.dataset.kanoBusy = '1';
+      button.disabled = true;
+      if (busyText) button.textContent = busyText;
+    } else if (button.dataset.kanoBusy === '1') {
+      button.disabled = button.dataset.rawDisabled === '1';
+      button.textContent = button.dataset.rawText;
+      delete button.dataset.rawText;
+      delete button.dataset.rawDisabled;
+      delete button.dataset.kanoBusy;
+    }
+  };
 
+  let activeCriticalOperation = null;
+  let refreshSubscriptionAfterRestore = null;
+  const syncCriticalOperationStatus = () => {
+    const statusEl = document.querySelector('#mm_task_status');
+    if (!statusEl) return;
+    const label = activeCriticalOperation && activeCriticalOperation.label
+      ? activeCriticalOperation.label
+      : '';
+    statusEl.dataset.state = deviceTaskUncertain ? 'failed' : label ? 'running' : 'idle';
+    statusEl.textContent = deviceTaskUncertain ? '任务：失败' : label ? `任务：${label}` : '任务：空闲';
+  };
+  const acquireCriticalOperation = (label = '关键操作', token = null, allowUninstallRecovery = false, allowInstallRecovery = false) => {
+    if ((deviceTaskUncertain && !allowUninstallRecovery && !allowInstallRecovery) || transientShellOperation) {
+      createToast(deviceTaskUncertain ? '上次操作失败；请先执行“恢复网络”后重试' : '设备读取尚未结束；请稍后重试', 'yellow');
+      return null;
+    }
+    if (recoveryInProgress) {
+      createToast('网络恢复正在执行，请等待完成', 'yellow');
+      return null;
+    }
+    if (activeCriticalOperation) {
+      if (token && activeCriticalOperation.token === token) return token;
+      createToast(`“${escapeHtml(activeCriticalOperation.label)}”正在执行；请等待完成后再试。`, 'yellow', 5000);
+      return null;
+    }
+    const operationToken = token || { id: `${Date.now()}_${createRandomString(6)}` };
+    activeCriticalOperation = { label: String(label || '关键操作'), token: operationToken, progress: createOperationProgress(label), uninstall: allowUninstallRecovery };
+    invalidateStatusSnapshot();
+    syncCriticalOperationStatus();
+    return operationToken;
+  };
+
+  const releaseCriticalOperation = async (token) => {
+    const op = activeCriticalOperation;
+    if (!op || op.token !== token) return;
+    op.closing = true;
+    if (op.requests) await new Promise(resolve => { op.drained = resolve; });
+    await f50ReleaseLease(op);
+    if (activeCriticalOperation === op) {
+      if (op.progress && !token.cancelled) {
+        const final = op.finalResult || { ok: null, detail: '' };
+        op.progress.finish(final.ok, final.detail);
+        if (final.ok !== false && op.finalToast) createToast(...op.finalToast);
+      }
+      activeCriticalOperation = null;
+      invalidateStatusSnapshot();
+      syncCriticalOperationStatus();
+    }
+  };
+
+  const runCriticalOperation = async (label, action, token = null, allowInstallRecovery = false) => {
+    const reentrant = !!(token && activeCriticalOperation && activeCriticalOperation.token === token);
+    const operationToken = acquireCriticalOperation(label, token, false, allowInstallRecovery);
+    if (!operationToken) return false;
+    const ownsLock = !reentrant;
+    let result = false;
+    try {
+      result = await action(operationToken);
+      if (ownsLock) operationFinish(typeof result === 'boolean' ? result : null);
+    } catch (error) {
+      if (ownsLock) operationFinish(false, sanitizeSubscriptionSecrets(error.message || String(error)));
+      if (error.name !== 'OperationCancelled') throw error;
+      result = false;
+    } finally {
+      if (ownsLock) await releaseCriticalOperation(operationToken);
+    }
+    return operationToken.cancelled ? false : result;
+  };
+
+  const runCriticalButtonOperation = async (label, button, busyText, action) => {
+    const token = acquireCriticalOperation(label);
+    if (!token) return;
+    let result;
+    try {
+      setButtonBusy(button, true, busyText);
+      result = await action();
+    } finally {
+      try { setButtonBusy(button, false); }
+      finally { await releaseCriticalOperation(token); }
+    }
+    return token.cancelled ? false : result;
+  };
+
+  let advancedAccessCache = null;
+  let advancedAccessCacheExpiresAt = 0;
+  let advancedAccessLoadPromise = null;
+
+  const checkAdvanceFunc = async ({ fresh = false } = {}) => {
+    const now = Date.now();
+    if (!fresh && advancedAccessCache !== null && advancedAccessCacheExpiresAt > now) {
+      return advancedAccessCache;
+    }
+    if (!fresh && advancedAccessLoadPromise) return advancedAccessLoadPromise;
+    const loadPromise = (async () => {
+      try {
+        const res = await hostRunShellWithRoot.call(globalThis, 'whoami', 5000);
+        return !!(res.success && String(res.content || '').includes('root'));
+      } catch (e) {
+        console.error(e);
+        return false;
+      }
+    })();
+    if (!fresh) advancedAccessLoadPromise = loadPromise;
+    try {
+      const allowed = await loadPromise;
+      advancedAccessCache = allowed;
+      advancedAccessCacheExpiresAt = Date.now() + (allowed
+        ? ADVANCED_ACCESS_CACHE_TTL
+        : ADVANCED_ACCESS_FAILURE_CACHE_TTL);
+      return allowed;
+    } finally {
+      if (advancedAccessLoadPromise == loadPromise) advancedAccessLoadPromise = null;
+    }
+  };
+
+  // ===== Subscription helpers =====
+
+  const ensureAdvanced = async () => {
+    if (await checkAdvanceFunc()) return true;
+    createToast('未开启高级功能；无法执行此操作', 'red');
+    return false;
+  };
+  const createActionButton = (label, ...classes) => {
+    const button = document.createElement('button');
+    button.classList.add('btn', ...classes);
+    button.textContent = label;
+    return button;
+  };
+
+  const btn_enabled = createActionButton('在线安装/更新');
+  btn_enabled.onclick = async () => {
+    setButtonBusy(btn_enabled, true, '安装中…');
+    try { return await installF50PackageFromNetwork(); }
+    finally { setButtonBusy(btn_enabled, false); }
+  };
+  const localPackageBtn = createActionButton('导入组件包');
+  localPackageBtn.onclick = chooseF50Package;
+  // 上个页面没跑完就消失了，设备端可能还在装：先给个提示，别让人以为是没装过。
+  const pendingOperation = readF50OperationInFlight();
+  if (pendingOperation) {
+    createToast(`上次${escapeHtml(pendingOperation.label)}（${new Date(pendingOperation.at).toLocaleTimeString()} 开始）可能仍在设备上执行；请先在“状态与日志”确认设备空闲，再开始新的操作。`, 'yellow', 12000);
+  }
+  const btn_disabled = createActionButton('卸载插件', 'kano-danger');
+
+btn_disabled.onclick = async () => {
+  if (!(await confirmF50OperationNotInFlight(btn_disabled))) return;
+  // 卸载会 rm -rf /data/clash，含订阅链接与 Gist 私钥，误触无法挽回：先要一次明确确认。
+  const uninstallPlain = '卸载将删除 /data/clash 下的全部组件、运行配置、订阅链接和 Gist 私钥，无法撤销。\n\n卸载后需要重新导入组件包并重新配置订阅。确认继续？';
+  const uninstallConfirmed = typeof askConfirm === 'function'
+    ? await askConfirm(
+        'mm_uninstall_confirm',
+        '确认卸载猫猫插件？',
+        '卸载将删除 <code>/data/clash</code> 下的全部组件、运行配置、订阅链接和 Gist 私钥，无法撤销。<br><br>卸载后需要重新导入组件包并重新配置订阅。',
+        '确认卸载',
+        '取消',
+        btn_disabled,
+        { danger: true },
+      )
+    : window.confirm(uninstallPlain);
+  if (!uninstallConfirmed) return;
+  const operationToken = acquireCriticalOperation('卸载猫猫', null, true);
+  if (!operationToken) return;
+  markF50OperationInFlight('卸载');
+  setButtonBusy(btn_disabled, true, '卸载中\u2026');
+  pluginArtifactsRemoved = true;
+  let result;
+  try {
+    if (templateFlowTimer !== null) clearTimeout(templateFlowTimer);
+    templateFlowTimer = null;
+    templateFlowMessages.length = 0;
+    result = await performF50Uninstall();
+    if (result.ok) {
+      clearF50OperationInFlight();
+      runtimePreflightCache = null; runtimePreflightLoadPromise = null; f50BackendReady = false;
+      invalidateBinarySnapshot(); invalidateStatusSnapshot();
+      try { localStorage.removeItem('kano_mm_web_panel_visible'); localStorage.removeItem('#collapse_mm'); } catch (_) {}
+      const frame = document.getElementById('mm_iframe'); if (frame) frame.src = 'about:blank';
+      renderRuntimeStatus('stopped', '猫猫 - 未安装', document.querySelector('#running_mm'));
+      const ruleStatus = document.querySelector('#mm_rule_mode_status'); if (ruleStatus) ruleStatus.textContent = '猫猫组件已删除';
+      if (refreshBootButtonState) await refreshBootButtonState();
+    } else {
+      pluginArtifactsRemoved = false;
+      if (result.code !== 'operation_busy') clearF50OperationInFlight();
+    }
+    operationFinish(result.ok, result.summary);
+  } catch (error) {
+    pluginArtifactsRemoved = false;
+    // 用户主动取消不是失败；卸载中途取消时组件状态未知，仍需提示去“状态与日志”确认。
+    if (error?.name === 'OperationCancelled') {
+      lastInstallDiagnostic = f50Diagnostic(error?.message || '卸载已取消');
+      operationFinish(false, '卸载已取消');
+      createToast('卸载已取消；若已开始停止核心，请在“状态与日志”确认当前状态', 'yellow', 10000);
+      return false;
+    }
+    lastInstallDiagnostic = f50Diagnostic(error?.message || String(error));
+    operationFinish(false, lastInstallDiagnostic.summary);
+    createToast(safeTextToHtml(lastInstallDiagnostic.summary), 'red', 12000);
+    return false;
+  } finally {
+    await releaseCriticalOperation(operationToken);
+    setButtonBusy(btn_disabled, false);
+  }
+  if (operationToken.cancelled) return false;
+  createToast(safeTextToHtml(result.summary), result.ok ? 'green' : 'red', result.ok ? 5000 : 12000);
+  return result.ok;
+};
   const restartClash = async ({ skipCheck = false } = {}) => {
   if (!skipCheck && !(await ensureReady())) return f50StartResult({success:false,content:'F50_START_CODE=backend_not_ready'});
   operationStage('验证固定配置并启动核心');
@@ -11294,7 +11232,6 @@ exit 1`, 10000);
     return input;
   };
   const uploadEl = createImportInput('.yaml,.yml,text/yaml,text/plain', '上传模板', saveTemplate, 2 * 1024 * 1024);
-
   const packageOutputValues = (output, prefix) => String(output || '').split('\n')
     .filter((line) => line.startsWith(prefix)).map((line) => line.slice(prefix.length).trim()).filter(Boolean);
 
@@ -11733,6 +11670,7 @@ EOF_F50_RESTORE_MEMBERS
     a.click();
     a.remove();
   };
+  // @f50-section:end export_config_package
 
   (async () => {
     let waitTimes = 0;
@@ -11938,7 +11876,6 @@ EOF_F50_RESTORE_MEMBERS
       }
     };
 
-  // @f50-section:end export_config_package
     const controllerSettingsBtn = createActionButton('面板连接');
     controllerSettingsBtn.onclick = async () => {
       if (!(await ensureAdvanced())) return;
@@ -11950,17 +11887,17 @@ EOF_F50_RESTORE_MEMBERS
         },
       });
     };
-
     const boot_on = createActionButton('开机自启');
     boot_on.id = 'clash_boot_on';
     boot_on.style.background = '';
     const applyBootButtonState = (state) => {
       const status = state && state.state || 'disabled';
       boot_on.dataset.bootState = status;
-      boot_on.style.background = status == 'disabled' ? '' : 'var(--dark-btn-color-active)';
+      boot_on.style.background = status == 'disabled' || status == 'unknown' ? '' : 'var(--dark-btn-color-active)';
       // 按钮文字必须反映真实状态：只改背景色会让用户看不出自启到底开没开。
       boot_on.textContent = status == 'direct' || status == 'managed' ? '已开启自启'
-        : status == 'incomplete' ? '自启待修复'
+        : status == 'incomplete' || status == 'manager_damaged' ? '自启待修复'
+        : status == 'unknown' ? '自启状态未知'
         : '开机自启';
       if (boot_on.dataset.kanoBusy === '1') boot_on.dataset.rawText = boot_on.textContent;
       boot_on.title = state && state.message || '';
@@ -11969,6 +11906,11 @@ EOF_F50_RESTORE_MEMBERS
       if (!(await ensureReady({ readOnly: true }))) return;
       return runCriticalButtonOperation('修改开机自启', boot_on, '处理中…', async () => {
         const before = await inspectBootIntegration();
+        if (before.state == 'unknown') {
+          applyBootButtonState(before);
+          createToast(`检测到未识别的开机自启状态（${escapeHtml(before.rawState || 'unknown')}），已跳过修改以免误覆盖`, 'yellow', 8000);
+          return;
+        }
         const disable = before.enabled && before.state != 'incomplete' && before.state != 'manager_damaged';
         if (!disable && (!(await ensureServiceWrapper()).success || !(await ensurePolicyToolsScript()))) {
           createToast('自启组件修复失败；请重试', 'red');
@@ -12153,7 +12095,6 @@ EOF_F50_RESTORE_MEMBERS
         );
       });
     };
-
     const parseLegacySubConfig = (content = '') => {
       const first = String(content).split('\n').map((line) => line.trim()).find((line) => line && !line.startsWith('#'));
       const urls = first ? first.split(/\s+/) : [];
@@ -12448,7 +12389,6 @@ EOF_F50_RESTORE_MEMBERS
         apiStatusCode: retryResult && retryResult.apiStatusCode || previousResult && previousResult.apiStatusCode || 0,
       });
     };
-
     const showSubscriptionUpdateResultDialog = ({
       sources,
       mode,
@@ -12657,7 +12597,6 @@ EOF_F50_RESTORE_MEMBERS
       }
       await updateSubProviders(sources, mode, convertMode);
     };
-
     const updateSubProviders = async (sources, mode = SUB_RULE_MODE_TEMPLATE, convertMode = SUB_CONVERT_MODE_PROVIDER, opener) => {
   if (!(await ensureCompatBackend())) return false;
   const configSource = await readConfigSource();
@@ -13077,7 +13016,6 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
       }
       return restarted;
     };
-
     const readEditableLocalFile = async (fileInfo) => {
       const allowedFile = fileInfo && findEditableLocalFile(fileInfo.path);
       if (!allowedFile) return { ok: false, exists: false, content: '', message: '该文件不在允许编辑的列表中' };
@@ -13392,7 +13330,6 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
         createToast(`无法打开配置文件<br>${safeTextToHtml(error && error.message ? error.message : error)}`, 'red', 9000);
       }
     };
-
     // 订阅链接功能
     const importSub = async (opener = document.activeElement) => {
       operationStage('读取已保存的订阅');
@@ -13775,7 +13712,6 @@ echo SUBSCRIPTION_TRANSACTION_RESTORED`, 30000);
         createToast(safeTextToHtml(error.message || String(error)), 'red', 10000);
       }
     });
-
     const applySavedOverrides = async () => {
       createToast('正在重建配置并应用自定义规则…', 'yellow');
       return await overwriteConfigByTemplate({ confirm: false });

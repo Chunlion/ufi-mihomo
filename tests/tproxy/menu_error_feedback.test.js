@@ -138,7 +138,13 @@ for (const ok of [true, false]) test('安装后只在确认完成时重新读取
   assert.equal(refreshes, ok ? 1 : 0);
 });
 
-for (const state of ['direct', 'disabled']) test('自启按钮解除忙碌时保留新状态文案 / ' + state, () => {
+for (const [state, expectedText] of [
+  ['direct', '已开启自启'],
+  ['disabled', '开机自启'],
+  ['incomplete', '自启待修复'],
+  ['manager_damaged', '自启待修复'],
+  ['unknown', '自启状态未知'],
+]) test('自启按钮解除忙碌时保留新状态文案 / ' + state, () => {
   const button = { textContent: '处理中…', disabled: true, style: {},
     dataset: { kanoBusy: '1', rawText: state === 'direct' ? '开机自启' : '已开启自启', rawDisabled: '0' } };
   const api = vm.runInNewContext(
@@ -147,6 +153,6 @@ for (const state of ['direct', 'disabled']) test('自启按钮解除忙碌时保
   api.apply({ state });
   api.busy(button, false);
   assert.equal(button.dataset.bootState, state);
-  assert.equal(button.textContent, state === 'direct' ? '已开启自启' : '开机自启');
+  assert.equal(button.textContent, expectedText);
   assert.equal(button.disabled, false);
 });

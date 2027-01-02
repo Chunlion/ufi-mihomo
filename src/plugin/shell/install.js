@@ -1,4 +1,3 @@
-// @part start
 const rotateClashLogCmd = () => `if [ -f '/data/clash/Proxy/Clash.log' ]; then
   kano_log_size=$(wc -c < '/data/clash/Proxy/Clash.log' 2>/dev/null || echo 0)
   case "$kano_log_size" in ''|*[!0-9]*) ;; *) [ "$kano_log_size" -gt 5242880 ] && mv -f '/data/clash/Proxy/Clash.log' '/data/clash/Proxy/Clash.log.1' 2>/dev/null || true ;; esac
@@ -11,7 +10,6 @@ function buildF50StartScript(action) {
   if (!['start', 'restart'].includes(action)) throw new Error('invalid_start_action');
   return rotateClashLogCmd() + buildF50MaintenanceFunctions('start') + '\nf50_start_service ' + shellQuote(action) + ' 85\n';
 }
-// @part maintenance
 async function f50Command(action, timeout = 60000, args = []) {
   if (!(await ensureCompatBackend())) return { success: false, content: 'F50_BACKEND_REQUIRED' };
   if (/^(?:stop|recover|restart)$/.test(action) && !(await ensureOriginalSubscriptionService())) {
@@ -60,8 +58,6 @@ function buildF50MaintenanceFunctions(operation = 'all', stagedPatch) {
       ? script.replace(/^ +/gm, '').replace(/^# [^\n]*\n/gm, '') : script;
   }).join('\n');
 }
-// @part package
-// @f50-section:start inspect_helpers
 function buildF50InspectHelpers() { return `f50_inspect() {
   f50_scan "$F50_WORK/pids" || return 1
   f50_network_snapshot "$F50_WORK/net" || return 1

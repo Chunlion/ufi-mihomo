@@ -37,8 +37,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.assets[] | select(.name=="tproxy-yq.zip" and .state=="uploaded")' > "$RUNNER_TEMP/component.json"
-      - name: Install mirror sync dependencies
-        run: python3 -m pip install --disable-pip-version-check --requirement scripts/requirements.txt
       - name: Sync only tproxy-yq.zip to existing v1 releases
         env:
           MIRROR_TOKEN: ${{ secrets[format('{0}_TOKEN', matrix.mirror)] }}

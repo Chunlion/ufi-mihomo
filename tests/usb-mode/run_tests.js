@@ -384,6 +384,21 @@ STOP=907' ]
     launchContext.runShellWithRoot = async script => rpcReply(script, 'JOB_DONE=0', script.includes('JOB_RUNNING=1') ? 1 : 0);
     await assert.rejects(launchContext.api.launch(['repair'], 'repair'), /读取任务结果失败/);
     passed++; console.log('PASS confirmed startup and query failures never report job success');
+
+    let pollsAfterClose = 0;
+    const closeContext = {
+      document: { hidden: false }, setInterval() { return 1; }, clearInterval() {},
+      setTimeout(fn) { fn(); return 1; }, Date, Math, Promise,
+      runShellWithRoot: async script => {
+        if (script.includes('JOB_RUNNING=1')) { pollsAfterClose++; return rpcReply(script, 'JOB_RUNNING=1'); }
+        closeContext.api.session.closed = true;
+        return rpcReply(script, 'JOB_PID=99');
+      },
+    };
+    exposeApi('launch, session', closeContext);
+    await assert.rejects(closeContext.api.launch(['repair'], 'repair'), /插件已关闭/);
+    assert.equal(pollsAfterClose, 0, 'destroyed plugin must stop job polling immediately');
+    passed++; console.log('PASS job polling stops immediately when plugin session is destroyed');
     console.log(`${passed} tests passed`);
   } finally {
     assert.equal(path.dirname(path.resolve(root)), path.resolve(os.tmpdir()));

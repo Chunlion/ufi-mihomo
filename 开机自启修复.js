@@ -927,10 +927,11 @@
       FIX=${shellQuote(FIX_SCRIPT)}
       BEGIN=${shellQuote(BOOT_BEGIN)}
       END=${shellQuote(BOOT_END)}
-      begin_count=$(grep -cxF "$BEGIN" "$BOOT" 2>/dev/null || true)
-      end_count=$(grep -cxF "$END" "$BOOT" 2>/dev/null || true)
-      manager_count=$(grep -cF "$FIX" "$BOOT" 2>/dev/null || true)
-      last_line=$(awk 'NF { line=$0 } END { print line }' "$BOOT" 2>/dev/null || true)
+      BOOT_NORM=$(tr -d '\\r' < "$BOOT" 2>/dev/null || true)
+      begin_count=$(printf '%s\\n' "$BOOT_NORM" | grep -cxF "$BEGIN" 2>/dev/null || true)
+      end_count=$(printf '%s\\n' "$BOOT_NORM" | grep -cxF "$END" 2>/dev/null || true)
+      manager_count=$(printf '%s\\n' "$BOOT_NORM" | grep -cF "$FIX" 2>/dev/null || true)
+      last_line=$(printf '%s\\n' "$BOOT_NORM" | awk 'NF { line=$0 } END { print line }' 2>/dev/null || true)
       [ -n "$begin_count" ] || begin_count=0
       [ -n "$end_count" ] || end_count=0
       [ -n "$manager_count" ] || manager_count=0
@@ -1134,7 +1135,6 @@ F50_BOOT_GATE_EOF
       esac
       chmod "$boot_mode" "$BOOT_NEW" 2>/dev/null || true
       # 处理期间别的插件可能刚好往同一个文件追加了自己的自启行，写回去会把它吞掉。
-      boot_size_now=$(wc -c < "$BOOT" 2>/dev/null | tr -d ' ' || true)
       if ! cmp -s "$BOOT" "$BOOT_ORIG"; then
         echo "F50_ABORT: 启动文件在处理过程中被其它插件改动，已中止且未改动原文件，请重新点击一次；备份：$MANAGER_BACKUP"
         exit 1
@@ -1200,8 +1200,10 @@ F50_SERVICE_D_EOF
 ${rejectIfManagerActiveCmd()}
       touch "$BOOT"
       cat "$BOOT" > "$BOOT_ORIG"
-      cat "$BOOT_ORIG" > "$ROLLING_BACKUP"
-      chmod 600 "$ROLLING_BACKUP" 2>/dev/null || true
+      if [ -d "$FIX_DIR" ]; then
+        cat "$BOOT_ORIG" > "$ROLLING_BACKUP"
+        chmod 600 "$ROLLING_BACKUP" 2>/dev/null || true
+      fi
       sed 's/\\r$//' "$BOOT_ORIG" > "$SRC"
       begin_count=$(grep -cxF "$BEGIN" "$SRC" 2>/dev/null || true)
       end_count=$(grep -cxF "$END" "$SRC" 2>/dev/null || true)
@@ -1381,6 +1383,7 @@ ${rejectIfManagerActiveCmd()}
     if (!managerOk) warnings.push('增强管理器不可用。UFI 原生启动不受影响；点击「安装 / 修复」恢复重试和日志。');
     if (managerOk && begin === '0') warnings.push('启动尾钩缺失，可能被其他插件重写。点击「安装 / 修复」恢复。');
     if (begin !== end) warnings.push(`启动尾钩标记异常（${escapeHtml(String(gate))}）。点击「安装 / 修复」修正。`);
+    else if (Number(begin) > 1) warnings.push(`检测到重复启动尾钩（${escapeHtml(String(gate))}）。请手动检查启动文件后重试。`);
     if (installed && !tailLast) warnings.push('尾钩不在启动文件末尾。点击「安装 / 修复」重排。');
     if (managerOk && version !== MANAGER_VERSION) {
       warnings.push(version

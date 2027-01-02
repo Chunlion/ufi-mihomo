@@ -737,6 +737,27 @@ const gateOf = (text) => {
     assert(result.status === 0, '缺少工具时逐内容比较，工具失败不会误报相同');
   });
 
+  await test('T30 状态检查兼容 CRLF 启动文件，不会误报尾钩缺失', async () => {
+    await freshInstall(MULTI);
+    sbx.writeBoot(sbx.readBoot().replace(/\r?\n/g, '\r\n'));
+    const app = loadPlugin(sbx);
+    await app.click('status');
+    const stateText = app.elements.get('#f50_boot_fix_standalone_state').textContent;
+    const detail = app.elements.get('#f50_boot_fix_standalone_detail').innerHTML;
+    assert(stateText === '已安装', `CRLF 启动文件仍应识别为已安装，实际: ${stateText}`);
+    assert(!/启动尾钩缺失|尾钩不在启动文件末尾/.test(detail), 'CRLF 不应触发尾钩缺失或位置误报');
+  });
+
+  await test('T31 管理器目录已缺失时，卸载仍能清理启动文件尾钩而不报错', async () => {
+    await freshInstall(MULTI);
+    fs.rmSync(sbx.p('data/f50_boot_fix'), { recursive: true, force: true });
+    const app = loadPlugin(sbx);
+    await app.click('uninstall');
+    const after = sbx.readBoot();
+    assert(!after.includes('# F50_BOOT_FIX_BEGIN') && !after.includes('# F50_BOOT_FIX_END'), '残留尾钩已清除');
+    assert(after.includes('a1_cleanup') && after.includes('c2_mine'), '原有插件启动行完整保留');
+  });
+
   // -------------------------------------------------------------------------
   const passed = results.filter((r) => r.ok).length;
   console.log(`\n=== 结果: ${passed}/${results.length} 通过 ===`);

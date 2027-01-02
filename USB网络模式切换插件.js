@@ -18,7 +18,6 @@
   let opening = false;
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   const sq = s => "'" + String(s).replace(/'/g, "'\\''") + "'";
-  const escape = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const env = text => {
     const result = Object.create(null);
     String(text || '').split(/\r?\n/).forEach(line => {
@@ -194,6 +193,7 @@ done
 [ ! -d ${sq(BASE)} ] || : > ${sq(BASE + '/stop')}
 ` + legacyScan(true)), '\u505c\u6b62\u65e7\u5b88\u62a4\u5931\u8d25');
     for (let i = 0; i < 55; i++) {
+      if (session.closed) throw new Error('插件已关闭，已停止等待旧守护退出。');
       const res = await rpc(legacyScan(false), 20000, { transientRetries: 1 });
       requireOK(res, '\u8bfb\u53d6\u8fdb\u7a0b\u5931\u8d25');
       if (!res.text.includes('_BUSY=')) return;
@@ -282,6 +282,7 @@ echo "JOB_PID=$!"`), '\u4efb\u52a1\u672a\u6210\u529f\u542f\u52a8');
     showProgress(submitted ? label + '\uff1bUSB \u53ef\u80fd\u77ed\u6682\u91cd\u8fde\u3002\u8bf7\u4f7f\u7528 F50 \u81ea\u8eab Wi-Fi \u67e5\u770b\u7ed3\u679c\u3002' : '未收到启动确认，正在查询本次任务结果…');
     for (let i = 0; i < 85; i++) {
       await delay(2000);
+      if (session.closed) throw new Error('插件已关闭，已停止轮询任务状态。');
       let res;
       try { res = await rpc(`[ -f ${sq(status)} ] && { printf 'JOB_DONE='; cat ${sq(status)}; cat ${sq(output)}; } || echo JOB_RUNNING=1`, 12000, { transientRetries: 1 }); }
       catch (e) {
@@ -461,13 +462,13 @@ echo "JOB_PID=$!"`), '\u4efb\u52a1\u672a\u6210\u529f\u542f\u52a8');
       stopStatusRefresh();
       if (session.modal) session.modal.remove();
       if (typeof createModal === 'function' && typeof showModal === 'function') {
-        const modal = createModal({name:'kunm3_modal',title:TITLE+' v'+VERSION,maxWidth:'1000px',showConfirm:false,onClose:()=>{ stopStatusRefresh(); return true; },contentStyle:'max-height:80vh;overflow:auto;',content:html()});
+        const modal = createModal({name:'kunm3_modal',title:TITLE+' v'+VERSION,maxWidth:'1000px',showConfirm:false,onClose:()=>{ stopStatusRefresh(); session.modal = null; return true; },contentStyle:'max-height:80vh;overflow:auto;',content:html()});
         session.modal = modal.el; showModal(modal.id);
       } else {
         const overlay = document.createElement('div'); overlay.id='kunm3_modal';
         overlay.style.cssText='position:fixed;inset:0;z-index:2147483000;background:#0009;display:flex;align-items:center;justify-content:center;padding:15px';
         const panel=document.createElement('div'); panel.style.cssText='background:#222;color:#eee;max-width:1000px;width:100%;max-height:90vh;overflow:auto;padding:18px;border-radius:14px';
-        const close=document.createElement('button'); close.textContent='\u5173\u95ed'; close.onclick=()=>{ stopStatusRefresh(); overlay.remove(); }; panel.appendChild(close);
+        const close=document.createElement('button'); close.textContent='\u5173\u95ed'; close.onclick=()=>{ stopStatusRefresh(); overlay.remove(); if (session.modal === overlay) session.modal = null; }; panel.appendChild(close);
         const content=document.createElement('div'); content.innerHTML=html(); panel.appendChild(content); overlay.appendChild(panel); document.body.appendChild(overlay); session.modal=overlay;
       }
       bind();

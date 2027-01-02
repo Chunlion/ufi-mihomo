@@ -2,7 +2,7 @@ tests/boot-fix/sbx/
 tests/boot-fix/sbxc/
 tests/boot-fix/compat/
 node_modules/
-scripts/__pycache__/
+**/__pycache__/
 .cache/
 build/
 

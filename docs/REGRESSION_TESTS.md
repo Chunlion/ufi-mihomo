@@ -5,7 +5,7 @@
 修改 `src/plugin/` 或 Gist 片段后先运行 `node scripts/build_plugin.js`。以下两个 npm 入口都会先用 `--check` 核对根目录合并版，发现差异时直接报错。
 
 - `npm run test:fast` 运行 `compact.test.js`、`release_consistency.test.js` 和两个伴生插件套件。
-- `npm run test:full` 运行 `verify_plugin.js`、两个伴生插件套件、两套 Go 测试和 Python 镜像同步测试。请在 Linux 或 WSL 中准备好下文的真实测试工具、组件包、构建目录及 `scripts/requirements.txt` 依赖，使用可读取 ZIP 的 `tar`。环境变量见 [回归工作流](../.github/workflows/regression.yml)。
+- `npm run test:full` 运行 `verify_plugin.js`、两个伴生插件套件、两套 Go 测试和 Python 镜像同步测试（仅使用标准库）。请在 Linux 或 WSL 中准备好下文的真实测试工具、组件包与构建目录，使用可读取 ZIP 的 `tar`。环境变量见 [回归工作流](../.github/workflows/regression.yml)。
 
 汇总脚本对每个文件或分片限时 120 秒。本机可用 `F50_TEMPLATE_SHARD=0/8` 至 `7/8` 单独调试 `tests/tproxy/real_templates.test.js`。
 
